@@ -255,6 +255,10 @@ export class Store implements Repositories {
     save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
     /** Newest first. */
     list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
+    recentCompleted: (limit: number): Ticket[] => this.db.prepare(
+      `SELECT value FROM ticket WHERE open IS NULL AND value ->> '$.ended.outcome' IN ('completed', 'merged')
+       ORDER BY value ->> '$.ended.at' DESC, rowid DESC LIMIT ?`,
+    ).all(limit).map(row => JSON.parse(String(row.value)) as Ticket),
     /** Newest first. */
     open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
     /** Newest first. */

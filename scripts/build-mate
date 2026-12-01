@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+package="$root/desktop/mate"
+artifacts="$root/.artifacts"
+scratch="$artifacts/mate-swift"
+swift build --package-path "$package" --scratch-path "$scratch"
+binary_dir=$(swift build --package-path "$package" --scratch-path "$scratch" --show-bin-path)
+
+staging=$(mktemp -d "$artifacts/mate-package.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+app="$staging/Mate.app"
+mkdir -p "$app/Contents/MacOS"
+cp "$package/Info.plist" "$app/Contents/Info.plist"
+cp "$binary_dir/Mate" "$app/Contents/MacOS/Mate"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+destination="$artifacts/Mate.app"
+if [[ -e "$destination" ]]; then
+  mv "$destination" "$staging/previous.app"
+fi
+if ! mv "$app" "$destination"; then
+  [[ ! -e "$staging/previous.app" ]] || mv "$staging/previous.app" "$destination"
+  exit 1
+fi
+printf '%s\n' "$destination"

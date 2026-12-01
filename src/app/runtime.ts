@@ -42,6 +42,7 @@ import { collectOpenVikingAudit } from './dreaming/audit.ts'
 import { openVikingMemory } from './dreaming/memory.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { publishMateEndpoint } from './mate.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -626,6 +627,8 @@ export class Runtime extends Service implements SourceHost {
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    try { this.disposers.push(publishMateEndpoint(this.machine.stateDir, this.ctx.webServer.port)) }
+    catch (error) { this.ctx.logger.warn('Could not publish the Mate desktop endpoint: %s', String(error)) }
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return

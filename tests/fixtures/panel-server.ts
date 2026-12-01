@@ -315,6 +315,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST dreaming/batches/:id/memory/correct': { answer: () => ({ status: 'no_match' }) },
   'POST memory/codex/backfill': { body: true, answer: () => ({ scanned: 0, queued: 0 }) },
   'GET state': { answer: stateView },
+  'GET mate/snapshot': { answer: () => ({ tickets: [], results: [] }) },
   'GET hifox/listener': { answer: () => server.hifox.listener ?? { state: 'unavailable' } },
   'GET hifox/agents': { answer: () => ({ agents: [] }) },
   'POST hifox/listener/start': { answer: () => server.listenerStartProblem

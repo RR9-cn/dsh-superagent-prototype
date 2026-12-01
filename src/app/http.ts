@@ -26,6 +26,7 @@ import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import type { HiFoxAgent } from '../executor/hifox-port.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
+import { mateSnapshot } from './mate.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -237,6 +238,7 @@ function routes(runtime: HttpHost): Routes {
       return runtime.backfillCodexMatters(day)
     },
     'GET state': () => stateView(runtime),
+    'GET mate/snapshot': () => mateSnapshot(runtime.store),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),

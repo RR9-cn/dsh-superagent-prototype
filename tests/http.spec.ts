@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Dreaming, type DreamingAgentPort, type DreamingEvidencePack } from '../src/app/dreaming/dreaming.ts'
@@ -11,6 +11,8 @@ import { Effects } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { registerHttp } from '../src/app/http.ts'
+import { publishMateEndpoint } from '../src/app/mate.ts'
+import type { Ticket } from '../src/core/index.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
@@ -40,6 +42,54 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
+
+it('serves a read-only Mate snapshot with open work and successful results', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mate-http-'))
+  const store = new Store(join(directory, 'db.sqlite'))
+  const at = '2026-12-02T00:00:00.000Z'
+  const ticket: Ticket = { id: 'active', title: 'Export', decisionId: 'd', createdAt: at, updatedAt: at,
+    origin: { triggerId: 'message', triggerIds: ['message'] },
+    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' },
+      actor: { source: 'dingtalk', id: 'operator' }, scope: 'Run tests' },
+    inputs: [], assignments: [], channels: [], undelivered: [], executionTarget: 'codex' }
+  try {
+    store.tickets.save(ticket)
+    store.tickets.save({ ...ticket, id: 'blocked', assignments: [{ id: 'a', state: 'running', createdAt: at,
+      report: { state: 'blocked', summary: 'Waiting for permission', at } }] })
+    store.tickets.save({ ...ticket, id: 'completed', ended: { by: 'human', outcome: 'completed', at } })
+    store.tickets.save({ ...ticket, id: 'stopped', ended: { by: 'human', outcome: 'stopped', at } })
+    const call = serve({ store })
+    expect(await call('GET', 'mate/snapshot')).toEqual({ status: 200, body: {
+      tickets: [
+        { id: 'blocked', title: 'Export', stage: 'person', action: 'blocked', executionTarget: 'codex', source: 'dingtalk',
+          updatedAt: at, reportAt: at, summary: 'Waiting for permission' },
+        { id: 'active', title: 'Export', stage: 'working', action: 'queued', executionTarget: 'codex', source: 'dingtalk',
+          updatedAt: at, summary: '' },
+      ],
+      results: [{ id: 'completed', title: 'Export', stage: 'ended', executionTarget: 'codex', source: 'dingtalk',
+        endedAt: at, updatedAt: at, summary: '' }],
+    } })
+    expect((await call('GET', 'mate/snapshot', undefined, { origin: 'https://example.invalid' })).status).toBe(403)
+    expect((await call('POST', 'mate/snapshot')).status).toBe(404)
+  } finally {
+    store.close()
+    rmSync(directory, { force: true, recursive: true })
+  }
+})
+
+it('announces the actual Mate endpoint privately and removes it on shutdown', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'mate-endpoint-'))
+  const path = join(directory, 'mate-endpoint.json')
+  try {
+    const dispose = publishMateEndpoint(directory, 14567)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ version: 1, port: 14567 })
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    dispose()
+    expect(existsSync(path)).toBe(false)
+  } finally {
+    rmSync(directory, { force: true, recursive: true })
+  }
+})
 
 it('resumes a queued Dreaming Agent batch after restart and publishes only its approved result', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dreaming-'))

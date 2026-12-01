@@ -23,6 +23,7 @@ interface Paged { offset?: number; limit?: number }
 type Delivery = 'injected' | 'pending'
 
 export interface Api {
+  'GET mate/snapshot': { response: ReturnType<typeof import('./mate.ts').mateSnapshot> }
   'GET dreaming': { response: ReturnType<Dreaming['view']> & { canStart: boolean; openViking?: true } }
   'GET dreaming/archives': { response: Awaited<ReturnType<typeof listOpenVikingArchives>> }
   'POST dreaming/duplicates/scan': { response: ReturnType<Dreaming['scanDuplicates']> }
