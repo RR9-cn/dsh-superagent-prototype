@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>超级助手 · 它的一天</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="mate.css">
+</head>
+<body>
+<div class="menubar">
+  <b>Codex</b><span>文件</span><span>编辑</span><span>视图</span>
+  <span class="sp"></span>
+  <span class="mb-mate" id="mbMate" data-s="idle" role="button" tabindex="0" title="超级助手"><span id="mbIcon"></span><i></i><span class="t" id="mbText">在旁边</span></span>
+  <span>周三</span><span class="mono" id="clock">09:00</span>
+</div>
+
+<div class="win front" id="wCodex">
+  <div class="win-bar"><span class="lights"><i></i><i></i><i></i></span><b>Codex</b> — dsh-app</div>
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-file="export">export/split.ts</button>
+    <button role="tab" aria-selected="false" data-file="auth">auth/callback.ts</button>
+  </div>
+  <pre class="code" id="code"></pre>
+</div>
+
+<div class="win" id="wDing">
+  <div class="win-bar"><span class="lights"><i></i><i></i><i></i></span><b>钉钉</b></div>
+  <div class="ding"><nav id="rooms"></nav><div class="room"><h3 id="roomTitle"></h3><div class="msgs" id="msgs"></div></div></div>
+</div>
+
+<div class="notes" id="notes"></div>
+<div class="bubbles" id="bubbles" aria-live="polite"></div>
+
+<div class="panel" id="panel" aria-label="超级助手">
+  <div class="p-head"><span id="pAvatar"></span><div><b>超级助手</b><small id="pStatus"></small></div><button class="btn" id="dnd" type="button" aria-pressed="false"></button></div>
+  <section><h4 id="hNeed"></h4><ul id="pNeed"></ul></section>
+  <section><h4 id="hDoing"></h4><ul id="pDoing"></ul></section>
+  <section><h4 id="hWatch"></h4><ul id="pWatch"></ul></section>
+  <section><h4 id="hMatter"></h4><ul id="pMatter"></ul></section>
+  <section><h4 id="hQueue"></h4><ul id="pQueue"></ul></section>
+  <section><h4 id="hAuto"></h4><div class="auto" id="pAuto"></div></section>
+  <form class="talk" id="talk"><input id="talkIn" placeholder="跟它说一句,比如“导出那件先别动”" autocomplete="off"><button class="btn go">说</button></form>
+</div>
+
+<div class="dock" id="dock" data-s="idle">
+  <svg class="ring" viewBox="0 0 76 76"><circle class="track" cx="38" cy="38" r="35"/><circle class="arc" id="arc" cx="38" cy="38" r="35"/></svg>
+  <span id="dockMate"></span>
+  <span class="badge" id="badge">0</span>
+  <button class="dock-btn" id="dockBtn" aria-label="超级助手:点开跟它说话" aria-expanded="false"></button>
+</div>
+
+<div class="demo" aria-label="演示控制">
+  <span class="lbl">演示</span><span class="t" id="demoT">09:00</span>
+  <button id="play" aria-pressed="true">暂停</button>
+  <button data-speed="1" aria-pressed="true">1×</button><button data-speed="3" aria-pressed="false">3×</button>
+  <button id="meet" aria-pressed="false">我在开会</button>
+  <button id="restart">重来</button>
+  <a href="system.html">设计规范</a>
+</div>
+
+<script src="assets.js"></script>
+<script src="mate.js"></script>
+<script src="day.js"></script>
+</body>
+</html>

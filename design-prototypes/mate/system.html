@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>超级助手 · 设计规范</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<style>
+body { margin: 0; background: var(--n-100); }
+.page { max-width: 1120px; margin: 0 auto; padding: 56px 40px 120px; }
+.hero { display: grid; grid-template-columns: auto 1fr; gap: 32px; align-items: center; padding-bottom: 40px; border-bottom: 1px solid var(--n-200); }
+.hero .stage-dark { width: 200px; height: 200px; border-radius: 24px; background: var(--desk); display: grid; place-items: center; }
+.hero h1 { margin: 0; font-size: 32px; letter-spacing: .01em; }
+.hero p { margin: 8px 0 0; font-size: var(--fs-15); color: var(--n-600); max-width: 560px; }
+.hero nav { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: var(--fs-12); }
+.hero nav a { color: var(--n-600); }
+section.s { padding: 48px 0 8px; }
+section.s > h2 { margin: 0; font-size: var(--fs-18); display: flex; align-items: baseline; gap: 10px; }
+section.s > h2 small { font: var(--fs-12) var(--mono); color: var(--n-500); font-weight: 400; }
+section.s > p.lead { margin: 6px 0 20px; color: var(--n-600); max-width: 720px; }
+h3 { margin: 28px 0 10px; font-size: var(--fs-13); color: var(--n-600); }
+.grid { display: grid; gap: 12px; }
+.card { background: var(--n-0); border-radius: 10px; padding: 16px; box-shadow: 0 0 0 1px var(--n-200); }
+.states { grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); }
+.state { display: flex; flex-direction: column; gap: 8px; }
+.state .pad { height: 108px; border-radius: 8px; background: var(--desk); display: grid; place-items: center; position: relative; }
+.state .pad .ring { position: absolute; width: 84px; height: 84px; transform: rotate(-90deg); }
+.state .pad .ring circle { fill: none; stroke-width: 3; stroke-linecap: round; }
+.state b { font-size: var(--fs-13); }
+.state b code { margin-left: 6px; font: var(--fs-11) var(--mono); color: var(--n-500); font-weight: 400; }
+.state p { margin: 0; font-size: var(--fs-12); color: var(--n-600); }
+.state small { font-size: var(--fs-11); color: var(--n-500); }
+.sizes { display: flex; align-items: flex-end; gap: 32px; }
+.sizes figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: var(--fs-11); color: var(--n-500); }
+.dont { grid-template-columns: repeat(4, 1fr); }
+.dont .card { font-size: var(--fs-12); color: var(--n-600); }
+.dont .card b { display: block; color: var(--fail-ink); margin-bottom: 4px; }
+.swatches { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.sw { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.sw .chip { height: 72px; display: flex; align-items: flex-end; padding: 8px 10px; gap: 6px; }
+.sw .chip i { width: 22px; height: 22px; border-radius: 4px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .06); }
+.sw .info { padding: 10px 12px 12px; }
+.sw .info b { display: block; font-size: var(--fs-13); }
+.sw .info code { font: var(--fs-11) var(--mono); color: var(--n-500); }
+.sw .info p { margin: 4px 0 0; font-size: var(--fs-12); color: var(--n-600); }
+.neutrals { display: flex; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 1px var(--n-200); }
+.neutrals div { flex: 1; height: 56px; padding: 6px; font: 10px var(--mono); display: flex; align-items: flex-end; }
+.type { grid-template-columns: 1fr 1fr; }
+.type .row { display: grid; grid-template-columns: 64px 1fr; align-items: baseline; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--n-150); }
+.type .row code { font: var(--fs-11) var(--mono); color: var(--n-500); }
+.icons { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); }
+.icon-cell { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 8px 12px; }
+.icon-cell .ic { width: 24px; height: 24px; stroke-width: 1.5; }
+.icon-cell span { font-size: var(--fs-12); }
+.icon-cell code { font: 10px var(--mono); color: var(--n-500); }
+.icon-rules { display: grid; grid-template-columns: auto 1fr; gap: 24px; align-items: center; }
+.icon-big { width: 128px; height: 128px; background: var(--n-0); border-radius: 8px; box-shadow: 0 0 0 1px var(--n-200); position: relative; display: grid; place-items: center; background-image: linear-gradient(var(--n-150) 1px, transparent 1px), linear-gradient(90deg, var(--n-150) 1px, transparent 1px); background-size: 8px 8px; }
+.icon-big .ic { width: 112px; height: 112px; stroke-width: .19; color: var(--n-900); }
+.rows { display: flex; flex-direction: column; gap: 10px; }
+.row-t { display: grid; grid-template-columns: 140px 1fr; gap: 16px; align-items: start; padding: 10px 0; border-bottom: 1px solid var(--n-150); }
+.row-t > b { font-size: var(--fs-12); color: var(--n-600); font-weight: 500; padding-top: 2px; }
+.row-t .items { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.row-t .items figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.row-t .items figcaption { font-size: 10px; color: var(--n-500); }
+.comps { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); align-items: start; }
+.comp { background: var(--desk); border-radius: 10px; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
+.comp > span { font-size: var(--fs-11); color: #C9C6BF; }
+.comp .bub { animation: none; }
+.comp .bub .bar { animation: none; transform: scaleX(.6); }
+.desk-notes { display: flex; gap: 16px; padding: 16px; background: var(--desk); border-radius: 10px; }
+table.t { width: 100%; border-collapse: collapse; font-size: var(--fs-12); background: var(--n-0); border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px var(--n-200); }
+table.t th, table.t td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--n-150); vertical-align: top; }
+table.t th { font-weight: 500; color: var(--n-500); background: var(--n-50); }
+table.t code { font: var(--fs-11) var(--mono); }
+.demo-motion { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.voice { grid-template-columns: 1fr 1fr; }
+.voice .card h4 { margin: 0 0 8px; font-size: var(--fs-12); }
+.voice .card.bad h4 { color: var(--fail-ink); } .voice .card.good h4 { color: var(--work-ink); }
+.voice ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-13); }
+@media (max-width: 820px) { .hero { grid-template-columns: 1fr; } .type, .voice, .dont { grid-template-columns: 1fr; } .row-t { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="hero">
+    <div class="stage-dark" id="heroMate"></div>
+    <div>
+      <h1>超级助手</h1>
+      <p>坐在你旁边的同事。它自己往前推进,到点提醒你,替你去推别人;你只需要在它越界时拦一下,或在它问你时点一下头。</p>
+      <nav><a href="#s-mate">形象</a><a href="#s-color">颜色</a><a href="#s-type">字体与形状</a><a href="#s-icon">图标</a><a href="#s-tag">标签</a><a href="#s-comp">组件</a><a href="#s-motion">动效</a><a href="#s-voice">说话方式</a><a href="index.html">→ 看它的一天</a></nav>
+    </div>
+  </header>
+
+  <section class="s" id="s-mate">
+    <h2>形象 <small>mate</small></h2>
+    <p class="lead">一块深灰圆角方身体,两只竖眼。没有嘴、没有天线、不发光。所有情绪都靠眼睛的方向和形状,再加一只柿橙色的“手”表示它想开口。九种状态覆盖它一天里的全部样子。</p>
+    <div class="grid states" id="states"></div>
+    <h3>尺寸</h3>
+    <div class="card sizes" id="sizes"></div>
+    <h3>不要这样做</h3>
+    <div class="grid dont">
+      <div class="card"><b>不画嘴和表情符号</b>笑脸、哭脸会把它变成玩具。开心用眼睛弯成弧线就够了。</div>
+      <div class="card"><b>不发光、不渐变</b>它是桌上的一个实物,不是屏幕上的特效。</div>
+      <div class="card"><b>不一直动</b>举手只跳一次,不循环。连续动画会持续抢你的注意力。</div>
+      <div class="card"><b>不换颜色表达情绪</b>身体永远是炭灰。颜色只出现在手、环和标签上,并且只有固定含义。</div>
+    </div>
+  </section>
+
+  <section class="s" id="s-color">
+    <h2>颜色 <small>tokens.css</small></h2>
+    <p class="lead">一种颜色只有一个意思,界面上看到柿橙就是“要你”,看到苔绿就是“它在干活”。除了它自己的炭灰,其余全是暖灰。</p>
+    <div class="grid swatches" id="swatches"></div>
+    <h3>中性色</h3>
+    <div class="neutrals" id="neutrals"></div>
+  </section>
+
+  <section class="s" id="s-type">
+    <h2>字体与形状</h2>
+    <div class="grid type">
+      <div class="card" id="typeScale"></div>
+      <div class="card">
+        <div class="row"><code>16px</code><span>它的身体圆角。是形象的一部分,别处不用。</span></div>
+        <div class="row"><code>14px</code><span>气泡。靠它那一角收成 4px,像从它身上冒出来。</span></div>
+        <div class="row"><code>6px</code><span>按钮、输入框、主动程度选择。</span></div>
+        <div class="row"><code>4px</code><span>标签和范围框。</span></div>
+        <div class="row"><code>2px</code><span>便签。纸片几乎没有圆角。</span></div>
+        <div class="row"><code>等宽</code><span>只给时间、编号、PR 号、权限名这类要逐字核对的东西。</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="s" id="s-icon">
+    <h2>图标 <small>assets.js · ICONS</small></h2>
+    <p class="lead">16 格画布,1.5 描边,圆头圆角,只用线,不填色。分四组:它从哪里知道、业务概念、报告状态、它的动作。</p>
+    <div class="icon-rules"><div class="icon-big"><svg class="ic"><use href="#i-matter"/></svg></div>
+      <div class="rows"><div><b>网格</b> 16×16,内容落在 2 到 14 之间,留 2 格呼吸。</div><div><b>描边</b> 1.5;12px 小号用 1.6,避免发虚。</div><div><b>颜色</b> 继承文字颜色。图标本身不带语义色,由所在的标签上色。</div></div></div>
+    <div id="iconGroups"></div>
+  </section>
+
+  <section class="s" id="s-tag">
+    <h2>标签 <small>stageTag · judgeTag · autoTag · lvTag</small></h2>
+    <p class="lead">同一个业务状态在哪里出现都长一样。实心底表示状态,描边表示判断,虚线框表示边界。</p>
+    <div class="rows" id="tags"></div>
+  </section>
+
+  <section class="s" id="s-comp">
+    <h2>组件</h2>
+    <p class="lead">气泡按打扰程度分三档。“要你”档一定写清范围和依据,让你不用追问就能决定。</p>
+    <div class="grid comps" id="comps"></div>
+    <h3>便签:放你桌上的成果</h3>
+    <div class="desk-notes" id="notesDemo"></div>
+  </section>
+
+  <section class="s" id="s-motion">
+    <h2>动效</h2>
+    <p class="lead">动效只说明“刚刚发生了什么”或“它的注意力在哪”。点下面的按钮看它在状态之间切换。</p>
+    <div class="demo-motion" id="motionDemo"></div>
+    <table class="t" id="motionTable"></table>
+  </section>
+
+  <section class="s" id="s-voice">
+    <h2>说话方式</h2>
+    <p class="lead">它说话像一个靠谱的同事:第一人称,说具体的事和数字,先说结论,一次只问一件。</p>
+    <div class="grid voice">
+      <div class="card good"><h4>这样说</h4><ul>
+        <li>6 秒后我开始补导出测试。不用回我,要拦就点“等等”。</li>
+        <li>你在看登录回调。王静上午问的还没回她。</li>
+        <li>李想两小时没动静,我在发布群问了一句。</li>
+        <li>卡住了:缺 contact:user.base:readonly 权限。开好我接着做。</li>
+        <li>开会时攒了 2 件,一次说完。</li>
+      </ul></div>
+      <div class="card bad"><h4>不这样说</h4><ul>
+        <li>我检测到一个可能与您相关的任务,是否需要我为您处理?</li>
+        <li>温馨提示:您有新的待办事项哦~</li>
+        <li>任务执行遇到了一些问题,请稍后重试。</li>
+        <li>我已经为您智能完成了以下工作!</li>
+        <li>请问还有什么可以帮您的吗?</li>
+      </ul></div>
+    </div>
+  </section>
+</div>
+
+<script src="assets.js"></script>
+<script src="system.js"></script>
+</body>
+</html>

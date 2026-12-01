@@ -1,0 +1,40 @@
+/* 超级助手 · 设计令牌。原型和规范页共用。 */
+:root {
+  /* 中性:暖灰,从纸到墨 */
+  --n-0: #FFFFFF; --n-50: #FBFAF8; --n-100: #F3F2EF; --n-150: #EFEDE9; --n-200: #E3E1DC; --n-300: #C9C6BF;
+  --n-500: #90949B; --n-600: #5B5F66; --n-800: #33363B; --n-900: #1F2124;
+  --desk: #3D4249;
+
+  /* 它自己:炭灰身体,米白眼睛 */
+  --mate-body: #24272C; --mate-eye: #F2EFE8;
+
+  /* 语义色:每种颜色只有一个意思 */
+  --attn: #E2683C; --attn-soft: #FBE6DC; --attn-ink: #B44A22;      /* 柿橙 · 要你 */
+  --work: #4C9A6A; --work-soft: #E1F0E6; --work-ink: #2F6E48;      /* 苔绿 · 它在干活 */
+  --wait: #5C7CA3; --wait-soft: #E4EBF3; --wait-ink: #3D5A80;      /* 雾蓝 · 在等别人或等变化 */
+  --fail: #B83A2E; --fail-soft: #F6DEDA; --fail-ink: #8F2A20;      /* 砖红 · 做失败了 */
+  --note: #F6E7A8; --note-ink: #3B3520;                            /* 便签黄 · 放你桌上的成果 */
+
+  /* 字体 */
+  --sans: -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --fs-11: 11px; --fs-12: 12px; --fs-13: 13px; --fs-15: 15px; --fs-18: 18px; --fs-24: 24px;
+
+  /* 圆角:它的身体是 16,气泡 14,控件 6,标签 4 */
+  --r-body: 16px; --r-bubble: 14px; --r-ctl: 6px; --r-tag: 4px;
+
+  /* 阴影:只给浮在桌面上的东西 */
+  --sh-float: 0 14px 30px -10px rgba(0, 0, 0, .5);
+  --sh-mate: 0 8px 14px rgba(0, 0, 0, .35);
+  --sh-note: 0 6px 14px -6px rgba(0, 0, 0, .5);
+
+  /* 动效 */
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --spring: cubic-bezier(.3, 1.5, .5, 1);
+  --t-fast: 120ms; --t-base: 220ms; --t-slow: 400ms;
+}
+* { box-sizing: border-box; }
+body { font: var(--fs-13)/1.5 var(--sans); color: var(--n-900); -webkit-font-smoothing: antialiased; }
+button, input { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
