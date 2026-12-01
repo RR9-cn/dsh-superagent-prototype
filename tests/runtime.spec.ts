@@ -683,6 +683,32 @@ const lastPilotReport = (ticketId: string) => runtime.store.tickets.get(ticketId
 const hasPythonBridgeRuntime = typeof process.getuid === 'function'
   && spawnSync('python3', ['-B', '-c', 'import sys; raise SystemExit(sys.version_info < (3, 9))']).status === 0
 
+it('archives only settled internal Dreaming and matter sessions while preserving user histories', async () => {
+  const ctx = new Context()
+  const background = new DreamingAgent(ctx, directory, new AbortController().signal)
+  const done = background.sessionId('matters-done', 1)
+  const queued = background.sessionId('audit-queued', 1)
+  const user = 'my-working-session'
+  const cwd = (id: string) => join(directory, 'dreaming-workspaces', id)
+  const rows = [
+    { id: done, cwd: cwd(done), agentPreset: 'dsh-superagent-dreaming' },
+    { id: queued, cwd: cwd(queued), agentPreset: 'dsh-superagent-dreaming' },
+    { id: user, cwd: cwd(user), agentPreset: 'standard' },
+  ]
+  const archived: string[] = []
+  const collect = vi.fn(async (id: string) => { archived.push(id) })
+  const drop = vi.fn(async () => true)
+  const workspace = (id: string) => ({ id, path: cwd(id), title: id, sessionIds: [id] })
+  ctx.reflect.provide('agents', new Map())
+  ctx.reflect.provide('sessionPersistence', { list: async () => rows.map(header => ({ header })) })
+  ctx.reflect.provide('workspaceRegistry', { archivedSessionIds: archived, archiveSession: collect, delete: drop,
+    list: () => [workspace(done), workspace(queued), workspace(user)] })
+  await background.archiveFinished(new Set([queued]))
+  expect(collect.mock.calls).toEqual([[done]])
+  expect(drop.mock.calls).toEqual([[done]])
+  expect(archived).not.toContain(user)
+})
+
 it('accepts a formal DingTalk ticket directly into Codex and continues its original conversation', async () => {
   const codingRoot = join(realpathSync(directory), 'coding')
   const workspace = join(codingRoot, 'fubei-payment- callback')

@@ -206,6 +206,11 @@ export class Runtime extends Service implements SourceHost {
       }
       this.dreamingAgent = new DreamingAgent(ctx, machine.stateDir, this.lifetime)
       this.dreaming = new Dreaming(store, effects, this.dreamingAgent, this.lifetime)
+      effects.handle('dreaming-session-archive', async () => {
+        const more = await this.dreamingAgent.archiveFinished(this.dreaming.activeSessionIds())
+        throw new PollAgain('Next background session archive check', more ? 250 : 15_000)
+      }, { limit: () => this.closing() ? 0 : 1 })
+      if (!effects.pending('dreaming-session-archive', 'background')) effects.enqueue('dreaming-session-archive', 'background', {})
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)

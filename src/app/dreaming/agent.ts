@@ -4,7 +4,8 @@ import { scopeOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { WorkspaceActiveSessionError, WorkspaceUnknownSessionError } from '@deepseek-ai/dsh-workspace'
 import { setTimeout as wait } from 'node:timers/promises'
 import { z } from 'zod'
 import { key } from '../../core/ids.ts'
@@ -48,6 +49,8 @@ export class DreamingAgent implements DreamingAgentPort {
   private readonly bindings = new Map<Agent, Binding>()
   private readonly submissions = new Map<string, (value: unknown) => void>()
   private readonly disposers: (() => void)[] = []
+  private readonly archiveCandidates = new Set<SessionId>()
+  private archiveScanned = false
   constructor(private readonly ctx: Context, private readonly stateDir: string, private readonly lifetime: AbortSignal) {
     this.prefix = `dreaming-${key(stateDir).slice(0, 12)}-`
     this.delivery = new AgentDelivery(ctx)
@@ -56,7 +59,61 @@ export class DreamingAgent implements DreamingAgentPort {
   install(): void {
     this.disposers.push(this.ctx.on('agent/created', ({ agent }) => {
       if (agent.id.startsWith(this.prefix)) this.bind(agent)
-    }), this.ctx.on('agent/disposed', ({ agent }) => this.release(agent)))
+    }), this.ctx.on('agent/disposed', ({ agent }) => this.release(agent)),
+    this.ctx.on('agent/status', ({ agent, status }) => {
+      if (status !== 'idle' || !agent.id.startsWith(this.prefix) || !this.ownsSession(agent.session.header)
+        || agent.inbox.nextTurn.length || agent.inbox.nextStep.length
+        || !agent.session.snapshotEvents().some(event => event.type === 'turn/end')) return
+      this.submissions.delete(agent.id)
+      this.archiveCandidates.add(agent.session.id)
+    }))
+  }
+
+  private ownsSession(header: Pick<Agent['session']['header'], 'id' | 'cwd' | 'agentPreset'>): boolean {
+    return header.id.startsWith(this.prefix) && header.agentPreset === DREAMING_PRESET
+      && header.cwd === join(this.stateDir, 'dreaming-workspaces', header.id)
+  }
+
+  /** Hides completed internal sessions through the host archive and retires only their generated workspace entries. */
+  async archiveFinished(keep: ReadonlySet<string>, limit = 30): Promise<boolean> {
+    const registry = this.ctx.workspaceRegistry
+    if (typeof registry.archiveSession !== 'function' || typeof this.ctx.sessionPersistence.list !== 'function') return false
+    if (!this.archiveScanned) {
+      const sessions = await this.ctx.sessionPersistence.list({ signal: this.lifetime })
+      const archived = new Set(registry.archivedSessionIds)
+      for (const { header } of sessions) {
+        if (this.ownsSession(header) && !archived.has(header.id)) this.archiveCandidates.add(header.id)
+      }
+      this.archiveScanned = true
+    }
+    let processed = 0
+    for (const id of this.archiveCandidates) {
+      if (processed >= limit) break
+      this.lifetime.throwIfAborted()
+      const agent = this.ctx.agents.get(id)
+      if (keep.has(id) || this.submissions.has(id)
+        || (agent && (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length))) continue
+      try {
+        await registry.archiveSession(id)
+        this.archiveCandidates.delete(id)
+        processed++
+      } catch (error) {
+        if (error instanceof WorkspaceUnknownSessionError) this.archiveCandidates.delete(id)
+        else if (!(error instanceof WorkspaceActiveSessionError)) throw error
+      }
+    }
+    const archived = new Set(registry.archivedSessionIds)
+    const legacy = join(this.stateDir, 'dreaming-workspaces')
+    let removed = 0
+    for (const workspace of registry.list()) {
+      if (removed >= limit) break
+      const name = basename(workspace.path)
+      if (!name.startsWith(this.prefix) || workspace.path !== join(legacy, name) || workspace.title !== name
+        || !workspace.sessionIds.every(id => id === name && archived.has(id))) continue
+      this.lifetime.throwIfAborted()
+      if (await registry.delete(workspace.id)) removed++
+    }
+    return processed >= limit || removed >= limit
   }
 
   sessionId(batchId: string, attempt: number): string { return `${this.prefix}${batchId}-${attempt}` }
@@ -183,9 +240,8 @@ export class DreamingAgent implements DreamingAgentPort {
     if ('error' in resolved && resolved.error.code === 'session/not-found') {
       const cwd = join(this.stateDir, 'dreaming-workspaces', id)
       mkdirSync(cwd, { recursive: true, mode: 0o700 })
-      const workspace = await this.ctx.workspaceRegistry.create(cwd)
       this.lifetime.throwIfAborted()
-      await this.ctx.sessionController.create({ sessionId: id, workspaceId: workspace.id, agentPreset: DREAMING_PRESET })
+      await this.ctx.sessionController.create({ sessionId: id, cwd, agentPreset: DREAMING_PRESET })
       await this.ctx.sessionController.rename({ sessionId: id, title })
       resolved = await this.ctx.sessionController.resolveAgent(id)
     }
@@ -210,6 +266,7 @@ export class DreamingAgent implements DreamingAgentPort {
   cancel(sessionId: string): boolean {
     const agent = this.ctx.agents.get(sessionId as SessionId)
     this.submissions.delete(sessionId)
+    if (agent && agent.id.startsWith(this.prefix) && this.ownsSession(agent.session.header)) this.archiveCandidates.add(agent.session.id)
     if (!agent || (agent.status === 'idle' && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length)) return true
     agent.cancel({ kind: 'user' }, { keepInbox: false })
     return false

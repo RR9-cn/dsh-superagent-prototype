@@ -146,6 +146,13 @@ export class Dreaming {
     return pack?.evidence.length ? pack : null
   }
 
+  activeSessionIds(): ReadonlySet<string> {
+    return new Set(this.store.keys(batches).flatMap(name => {
+      const batch = this.store.get(name)
+      return batch && (batch.status === 'queued' || batch.status === 'running') ? [batch.sessionId] : []
+    }))
+  }
+
   view() {
     const scan = this.store.get(duplicateScan)
     const maintenance = this.store.get(maintenanceRun)

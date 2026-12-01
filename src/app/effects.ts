@@ -20,6 +20,7 @@ export interface EffectPayloads {
   /** Recurring OpenViking audit, writeback, and duplicate cleanup for this profile. */
   /** Assess and apply one complementary memory merge, keyed by the input versions. */
   'dreaming-merge': { id: string }
+  'dreaming-session-archive': Record<string, never>
   'dreaming-maintenance': Record<string, never>
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
   assessment: { triggerId: string }

@@ -135,6 +135,7 @@ const TEXT = {
   'tab.dreaming': ['Dreaming', 'Dreaming'],
   'health.dreaming': ['Dreaming 整理队列', 'Dreaming queue'],
   'health.dreaming-merge': ['Dreaming 自动合并', 'Dreaming automatic merging'],
+  'health.dreaming-session-archive': ['后台会话归档', 'Background session archival'],
   'health.dreaming-maintenance': ['Dreaming 自动维护', 'Dreaming automatic maintenance'],
   'dreaming.dailyResults': ['每日 Dreaming 结果', 'Daily Dreaming results'],
   'dreaming.maintenanceActive': ['正在处理本轮记忆。', 'Processing this run.'],
