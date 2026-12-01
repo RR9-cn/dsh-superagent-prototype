@@ -31,12 +31,14 @@ export const MatterUpdate = z.object({
   reason: z.string().trim().max(350),
 }).strict()
 
+const optionalReference = z.string().nullable().transform(value => value ?? undefined).optional()
+
 export const MatterReviewResult = z.object({
   decisions: z.array(z.discriminatedUnion('kind', [
-    MatterUpdate.extend({ kind: z.literal('update'), advance_ticket_id: z.string().optional(),
-      same_as_evidence_id: z.string().optional() }).strict(),
+    MatterUpdate.extend({ kind: z.literal('update'), id: optionalReference, merge_from_id: optionalReference,
+      advance_ticket_id: optionalReference, same_as_evidence_id: optionalReference }).strict(),
     z.object({ kind: z.literal('ignore'), evidence_id: z.string() }).strict(),
-    z.object({ kind: z.literal('close'), evidence_id: z.string(), id: z.string(), close_ticket_id: z.string().optional() }).strict(),
+    z.object({ kind: z.literal('close'), evidence_id: z.string(), id: z.string(), close_ticket_id: optionalReference }).strict(),
   ])).min(1).max(12),
 }).strict()
 

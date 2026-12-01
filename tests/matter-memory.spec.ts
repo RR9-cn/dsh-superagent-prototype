@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { MatterMemory } from '../src/app/matter-memory.ts'
+import { MatterMemory, MatterReviewResult } from '../src/app/matter-memory.ts'
 import { ObsidianMemory } from '../src/app/obsidian-memory.ts'
 import { Store } from '../src/app/store.ts'
 
@@ -58,4 +58,13 @@ it('keeps separate Codex and DingTalk matters, combines evidence for the same ma
     store.close()
     rmSync(root, { force: true, recursive: true })
   }
+})
+
+it('accepts null optional references in a model result and validates required update fields', () => {
+  const update = { kind: 'update', evidence_id: 'full-evidence-id', id: null, merge_from_id: null,
+    same_as_evidence_id: null, advance_ticket_id: null, title: '排查接口', background: '504',
+    progress: '正在查日志', next: '核对日志', action: 'wait', reason: '待日志结果' }
+  expect(MatterReviewResult.parse({ decisions: [update] }).decisions[0])
+    .toMatchObject({ id: undefined, same_as_evidence_id: undefined })
+  expect(MatterReviewResult.safeParse({ decisions: [{ kind: 'update', evidence_id: 'full-evidence-id' }] }).success).toBe(false)
 })
