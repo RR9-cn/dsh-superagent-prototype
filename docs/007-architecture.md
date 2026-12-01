@@ -304,6 +304,10 @@ The app still has a few channel-specific integrations:
 | `src/app/hifox-desktop.ts` | Builds the standard desktop's HiFox adapter and managed DingTalk listener from host configuration |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
+| `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and an open-ticket evidence review queue |
+| `src/app/dingtalk-memory-signal.ts` | Classifies short-term progress, tentative judgments and pending confirmations from source text |
+| `src/app/obsidian-memory.ts` | Dedicated local Vault storage for ticket checkpoints and reusable orchestration lessons |
+| `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/dingtalk-clarifications.ts` | Sends open HiFox clarification questions and records verified DingTalk replies as ticket notes |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
@@ -348,8 +352,11 @@ The app still has a few channel-specific integrations:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/ticket-context.ts` | Trigger and input formatting, plus references for historical ticket sessions |
+| `src/executor/codex-bridge.ts` | Local stdio MCP client and exact Codex continuation turn matching |
+| `src/executor/codex-executor.ts` | Direct Codex ticket dispatch, durable execution binding and turn verification |
 | `src/executor/codex-desktop.ts` | Reads local Codex Desktop projects and sessions and opens a session in a verified project through the Desktop tasks relay |
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
+| `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
 | `src/executor/hifox.ts` | The only ticket executor, with durable HiFox write intents, Run reconciliation and linked Codex execution |
 | `src/executor/hifox-port.ts` | HiFox pilot scope, transport and independent evidence contracts |
 | `src/infra/repository.ts` | Bounded assessment reads from the committed HEAD of the configured local Git worktree |
@@ -409,6 +416,8 @@ The bundle patch inserts the main plugin and its router and Dreaming presets. Di
 
 | Test | Covers |
 | --- | --- |
+| `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
+| `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |

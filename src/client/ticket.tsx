@@ -141,6 +141,13 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
+    {data.requesterCompletion && <Section title={t('requesterCompletion')}>
+      <KeyValues rows={[
+        [t('ticketActorLabel'), `${actorName(t, data.requesterCompletion.actor)} · ${when(data.requesterCompletion.at, t('lang'))}`],
+        [t('requesterCompletionQuote'), data.requesterCompletion.text],
+        ...(data.requesterCompletion.evidenceGaps ? [[t('requesterCompletionEvidenceGaps'), data.requesterCompletion.evidenceGaps] as [string, ReactNode]] : []),
+      ]} />
+    </Section>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">
@@ -153,6 +160,15 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.codex && <Section title="Codex">
+      <KeyValues rows={[
+        [t('codexWorkspace'), <span className="dt-mono">{data.codex.workspace}</span>],
+        ...(data.codex.threadId ? [[t('codexThread'), <ExternalLink href={`codex://threads/${data.codex.threadId}`}>
+          <span className="dt-mono">{data.codex.threadId}</span></ExternalLink>] as [string, ReactNode]] : []),
+        ...(data.codex.turnId ? [[t('codexTurn'), <span className="dt-mono">{data.codex.turnId}</span>] as [string, ReactNode]] : []),
+        [t('hifoxState'), t(`codexState.${data.codex.state}`)],
+      ]} />
+    </Section>}
     {data.hifox && <Section title="HiFox">
       <KeyValues rows={[
         ...(data.hifox.agentId ? [[t('hifoxAssignedAgent'), <span title={data.hifox.agentId}>

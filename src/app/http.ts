@@ -1,4 +1,5 @@
 import { hiFoxTicket } from '../executor/hifox.ts'
+import { codexTicket } from '../executor/codex-executor.ts'
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -58,6 +59,7 @@ export interface HttpHost {
     state: 'configured' | 'paused'; ingress: 'socket' | 'direct' | 'offline'; space: string
   }) & { listener: DingTalkListenerStatus }
   hiFoxAgentRoster?(): Promise<{ agents: HiFoxAgent[] }>
+  backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
   listenerStop?(): DingTalkListenerStatus
@@ -123,6 +125,7 @@ export function stateView(runtime: HttpHost) {
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: 1 },
     hifox: runtime.hiFoxStatus?.() ?? { state: 'unconfigured' as const, listener: { state: 'unavailable' as const } },
+    ...(runtime.machine.codexExecutor ? { codexExecution: true as const } : {}),
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
@@ -133,7 +136,8 @@ export type StateView = ReturnType<typeof stateView>
 function ticketPage(runtime: HttpHost, id: string) {
   const detail = ticketDetail(views(runtime), id), ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
-  return { ...detail, hifox: hiFoxTicket(runtime.store, ticket) ?? null, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
+  const codex = codexTicket(runtime.store, ticket)
+  return { ...detail, ...(codex ? { codex } : {}), hifox: hiFoxTicket(runtime.store, ticket) ?? null, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
 }
 export type TicketPageView = ReturnType<typeof ticketPage>
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
@@ -227,6 +231,11 @@ function routes(runtime: HttpHost): Routes {
       memoryPatch.parse(await body(110_000)), memory()),
     'POST dreaming/batches/:id/memory/write': ({ params }) => runtime.dreaming.updateMemory(params.id, memory()),
     'POST dreaming/batches/:id/memory/correct': ({ params }) => runtime.dreaming.correctMemory(params.id, memory()),
+    'POST memory/codex/backfill': async ({ body }) => {
+      const { day } = z.object({ day: z.iso.date() }).strict().parse(await body())
+      if (!runtime.backfillCodexMatters) throw new RouteError(400, 'Matter memory is unavailable')
+      return runtime.backfillCodexMatters(day)
+    },
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem),
@@ -265,6 +274,12 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
+    'POST tickets/:id/confirm-completion': async ({ params, body }) => {
+      const { triggerId } = z.object({ triggerId: z.string().min(1).max(160) }).strict().parse(await body())
+      runtime.engine.confirmRequesterCompletion(ticket(params.id), triggerId)
+      runtime.requestPass()
+      return { completed: true }
+    },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     'PUT settings/:block': async ({ params, body }) => {

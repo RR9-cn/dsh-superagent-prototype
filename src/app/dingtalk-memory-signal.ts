@@ -1,0 +1,16 @@
+/** Keep source claims and questions separate from verified ticket outcomes. */
+export const signalLabel = { progress: '新进展', hypothesis: '临时判断', pending: '待确认' } as const
+export type MemorySignal = keyof typeof signalLabel
+
+export function routineAcknowledgement(text: string): boolean {
+  const value = text.normalize('NFKC').replace(/[，,。.!！\s]/gu, '')
+  return /^(?:收到|好的?|明白|谢谢|辛苦了?|嗯|OK|了解|没问题)+$/iu.test(value)
+}
+
+export function memorySignal(text: string): MemorySignal | undefined {
+  const value = text.normalize('NFKC').trim()
+  if (routineAcknowledgement(value)) return
+  if (/(?:请确认|待确认|待发布|待验收|等待|还缺|尚未|未通过|待核实|待验证|能否|是否|什么时候|卡在|blocked|pending|waiting for|needs? verification)/iu.test(value)) return 'pending'
+  if (/(?:怀疑|可能|初步判断|猜测|推测|暂定|初步定位|suspect|possibly|hypothesis)/iu.test(value)) return 'hypothesis'
+  if (/(?:上线|发布|回滚|恢复|故障|报错|复现|排查|修复|验证|验收|通过|成功|失败|完成|完结|结案|进展|推进|下一步|任务号|release|deployed|rolled back|verified|resolved|reproduced|completed|succeeded|failed|close (?:this|the) ticket)/iu.test(value)) return 'progress'
+}

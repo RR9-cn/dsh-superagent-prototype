@@ -1,13 +1,47 @@
 /** Read-only Store queries for views, tools, and Source polling. */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Decision, Thread, Trigger } from '../core/index.ts'
+import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
+
+export type ConversationEvidence = Pick<Trigger, 'id' | 'at' | 'text' | 'meta'> & { kind?: 'group' | 'direct'; truncated?: boolean }
 
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
+  dingTalkPulledMessage: (id: string): ConversationEvidence | undefined =>
+    values<ConversationEvidence>('SELECT value FROM dingtalk_memory_pull WHERE id = ?', id)[0],
+  dingTalkPulledProgress: (ticketId: string, limit: number): ConversationEvidence[] => values(`
+    SELECT p.value FROM ticket_memory_link l JOIN dingtalk_memory_pull p ON p.id = l.trigger_id
+    WHERE l.ticket = ? AND NOT EXISTS (SELECT 1 FROM trigger t WHERE t.id = p.id)
+    ORDER BY p.at DESC, p.id DESC LIMIT ?`, ticketId, limit),
+  /** Recent valid messages from one native DingTalk conversation, across its issue threads. */
+  dingTalkConversation: (conversationId: string, limit: number): ConversationEvidence[] => values(`
+    SELECT value FROM (
+      SELECT t.id, t.at, t.value FROM trigger t JOIN disposition d ON d.id = t.id
+      WHERE t.value ->> '$.source' = 'dingtalk' AND t.value ->> '$.meta.conversationId' = ? AND d.value -> '$.filtered' IS NULL
+      UNION ALL
+      SELECT id, at, value FROM dingtalk_memory_pull p WHERE p.conversation = ?
+        AND NOT EXISTS (SELECT 1 FROM trigger t WHERE t.id = p.id)
+    ) ORDER BY at DESC, id DESC LIMIT ?`, conversationId, conversationId, limit),
+  openDingTalkTickets: (conversationId: string, at: string): Ticket[] => values(`SELECT t.value FROM ticket t
+    JOIN trigger origin ON origin.id = t.value ->> '$.origin.triggerId'
+    WHERE t.open = 1 AND origin.value ->> '$.source' = 'dingtalk'
+      AND origin.value ->> '$.meta.conversationId' = ? AND origin.at <= ?`, conversationId, at),
+  /** Direct ticket inputs take precedence over note-only links to the same message. */
+  ticketMemoryProgress: (ticketId: string, limit: number): { trigger: Trigger; assigned: boolean }[] => db.prepare(`
+    WITH links(id, assigned) AS (
+      SELECT i.value ->> '$.triggerId', 1 FROM ticket w, json_each(w.value, '$.inputs') i
+      WHERE w.id = ? AND i.value ->> '$.kind' = 'trigger' AND COALESCE(i.value ->> '$.context', 0) = 0
+      UNION ALL
+      SELECT trigger_id, 0 FROM ticket_memory_link WHERE ticket = ?
+    )
+    SELECT t.value, MAX(l.assigned) AS assigned FROM links l JOIN trigger t ON t.id = l.id JOIN disposition d ON d.id = t.id
+    WHERE t.value ->> '$.source' = 'dingtalk' AND d.value -> '$.filtered' IS NULL
+      AND NOT EXISTS (SELECT 1 FROM json_each(d.value, '$.handbacks') h WHERE h.value ->> '$.ticketId' = ?)
+    GROUP BY t.id ORDER BY t.at DESC, t.id DESC LIMIT ?
+  `).all(ticketId, ticketId, ticketId, limit).map(row => ({ trigger: JSON.parse(String(row.value)) as Trigger, assigned: row.assigned === 1 })),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

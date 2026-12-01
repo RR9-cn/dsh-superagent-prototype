@@ -37,6 +37,22 @@ function schema10(path: string, records: Record<string, unknown>, rows: { ticket
 const actor = { source: 'feishu', id: 'ou_alice' }
 const mandate = (basis: object) => ({ strength: 'explicit', policyVersion: 'v1', basis, actor, scope: 'small' })
 
+it('drops pending single-task Codex follow-up effects on reopen while retaining their history', () => {
+  const path = join(directory, 'db.sqlite')
+  const previous = new Store(path)
+  previous.db.exec("CREATE TABLE codex_followup (id TEXT PRIMARY KEY); INSERT INTO codex_followup VALUES ('poster')")
+  const enqueue = previous.db.prepare("INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, '{}', ?, 0, '')")
+  for (const [index, kind] of ['codex-followup-memory', 'codex-followup-task', 'codex-executor'].entries()) {
+    enqueue.run(kind, 'poster', index)
+  }
+  previous.close()
+  const upgraded = new Store(path)
+  try {
+    expect(upgraded.db.prepare('SELECT kind FROM effect').all()).toEqual([{ kind: 'codex-executor' }])
+    expect(upgraded.db.prepare('SELECT id FROM codex_followup').get()).toMatchObject({ id: 'poster' })
+  } finally { upgraded.close() }
+})
+
 it('refuses a database older than schema 10 and asks for a new state directory', () => {
   const path = join(directory, 'db.sqlite')
   new Store(path).close()

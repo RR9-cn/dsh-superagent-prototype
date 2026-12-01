@@ -44,6 +44,8 @@ export interface TriggerDisposition {
   filtered?: Reason
   evalId?: string
   decisionId?: string
+  /** DSH applied this requester confirmation directly to the named ticket. */
+  requesterCompletionFor?: string
   /**
    * The tickets it reached, by subscription fan-out or attached by the main Session; a ticket that ended or could not resume
    * without its worker taking it up no longer counts.
@@ -283,6 +285,8 @@ export interface Ticket {
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */
   ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  /** Original requester confirmation, with the executor's outstanding verification record preserved separately. */
+  requesterCompletion?: { triggerId: string; actor: ActorRef; text: string; at: string; evidenceGaps?: string }
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
   assignments: Assignment[]
@@ -304,7 +308,8 @@ export interface Ticket {
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
   /** Accepted executor route. Absent on historical local tickets. */
-  executionTarget?: 'hifox'
+  executionTarget?: 'hifox' | 'codex'
+  codexTarget?: { workspace: string; threadId?: string }
   /** Assigned by DSH when it accepts a DingTalk candidate. Follow-ups retain this destination. */
   hiFoxAgent?: { space: string; agentId: string; agentName?: string }
   hiFoxQuote?: { messageId: string; text: string }

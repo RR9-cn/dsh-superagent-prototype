@@ -73,8 +73,13 @@ export class Store implements Repositories {
           this.db.exec(`
             CREATE TABLE IF NOT EXISTS trigger (id TEXT PRIMARY KEY, value TEXT NOT NULL, at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS disposition (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dingtalk_memory_pull (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, at TEXT NOT NULL, value TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS dingtalk_memory_pull_recent ON dingtalk_memory_pull(conversation, at, id);
             CREATE TABLE IF NOT EXISTS thread (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS codex_ticket_binding (ticket TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ticket_memory_link (ticket TEXT NOT NULL, trigger_id TEXT NOT NULL, at TEXT NOT NULL,
+              PRIMARY KEY (ticket, trigger_id));
             CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, thread TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS trigger_thread (thread TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, human INTEGER NOT NULL,
@@ -88,8 +93,15 @@ export class Store implements Repositories {
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `)
           this.addColumns()
+          this.db.exec(`CREATE INDEX IF NOT EXISTS trigger_dingtalk_recent
+            ON trigger((value ->> '$.meta.conversationId'), at, id) WHERE value ->> '$.source' = 'dingtalk'`)
           if (version === 10) migrateTo11(this)
           if (migrating) retireFeishu(this)
+          // Retire obsolete memory projections and follow-ups while retaining original source records.
+          this.db.exec("DELETE FROM effect WHERE kind IN ('codex-followup-memory', 'codex-followup-task', 'obsidian-conversation')")
+          this.db.prepare(`DELETE FROM effect WHERE kind = 'relay' AND
+            (instr(json_extract(value, '$.text'), '[Current matters]') = 1
+              OR instr(json_extract(value, '$.text'), '[Task Run · DingTalk memory]') = 1)`).run()
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
         })
       } catch (error) {
@@ -255,6 +267,18 @@ export class Store implements Repositories {
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
+
+  /** Keeps only the most recent note-only matches for this ticket. */
+  rememberTicketProgress(ticketId: string, trigger: Pick<Trigger, 'id' | 'at'>, limit: number): void {
+    this.db.prepare('INSERT OR IGNORE INTO ticket_memory_link (ticket, trigger_id, at) VALUES (?, ?, ?)').run(ticketId, trigger.id, trigger.at)
+    this.db.prepare(`DELETE FROM ticket_memory_link WHERE ticket = ? AND trigger_id IN (
+      SELECT trigger_id FROM ticket_memory_link WHERE ticket = ? ORDER BY at DESC, trigger_id DESC LIMIT -1 OFFSET ?
+    )`).run(ticketId, ticketId, limit)
+  }
+
+  forgetTicketProgress(ticketId: string): void {
+    this.db.prepare('DELETE FROM ticket_memory_link WHERE ticket = ?').run(ticketId)
+  }
 
   /** Delivery status of a queued message; receipts are retained permanently so message IDs are idempotent. */
   replyStatus(id: string): ReplyStatus | undefined { return this.receipts.get(id)?.status }

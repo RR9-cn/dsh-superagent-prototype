@@ -1,0 +1,102 @@
+import { realpathSync } from 'node:fs'
+import { delimiter } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { z } from 'zod'
+import { localCodexDispatchTurns } from './codex-history.ts'
+
+const message = z.object({
+  type: z.enum(['userMessage', 'agentMessage']),
+  content: z.array(z.object({ text: z.string().optional() })).optional(),
+  text: z.string().optional(),
+  phase: z.string().optional(),
+})
+const thread = z.object({
+  thread: z.object({ id: z.string(), hostId: z.literal('local'), cwd: z.string(), status: z.object({ type: z.string() }) }),
+  turns: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) })),
+})
+const receipt = z.object({ threadId: z.string(), deliveryId: z.string().uuid(), deliveryStatus: z.enum(['accepted', 'unconfirmed']) })
+
+export interface CodexFollowupBridge {
+  read(threadId: string): Promise<z.infer<typeof thread>>
+  dispatchTurns?(threadId: string, prompt: string): Promise<string[]>
+  send(threadId: string, prompt: string): Promise<z.infer<typeof receipt>>
+}
+
+export interface CodexTicketBridge extends CodexFollowupBridge {
+  projects(): Promise<{ path: string; label: string }[]>
+  create(title: string, prompt: string, requestId: string): Promise<string>
+  creationTurns(id: string, prompt: string): Promise<string[]>
+}
+
+export function codexBridge(node: string, launcher: string, workspace: string, signal: AbortSignal, requestTimeoutMs = 45_000, allowedWorkspaces?: readonly string[]): CodexTicketBridge {
+  workspace = realpathSync(workspace)
+  let connection: Promise<Client> | undefined
+  const close = (client: Client) => { void client.close().catch(() => {}) }
+  signal.addEventListener('abort', () => { if (connection) void connection.then(close, () => {}) }, { once: true })
+
+  function connect() {
+    const client = new Client({ name: 'dsh-superagent', version: '0.1.0' })
+    const transport = new StdioClientTransport({
+      command: node, args: [launcher], cwd: workspace, stderr: 'ignore',
+      env: {
+        ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+        CODEX_BRIDGE_ALLOWED_ROOTS: allowedWorkspaces?.join(delimiter) ?? workspace,
+      },
+    })
+    client.onclose = () => { if (connection === opening) connection = undefined }
+    const opening = client.connect(transport, { signal, timeout: 12_000 }).then(() => client, error => {
+      if (connection === opening) connection = undefined
+      close(client)
+      throw error
+    })
+    return opening
+  }
+
+  async function call(name: string, args: Record<string, unknown>) {
+    signal.throwIfAborted()
+    const open = connection ??= connect()
+    const client = await open
+    let result
+    try {
+      result = await client.callTool({ name, arguments: args }, undefined, { signal, timeout: requestTimeoutMs })
+    } catch (error) {
+      if (connection === open) connection = undefined
+      close(client)
+      throw error
+    }
+    if (result.isError) throw new Error(`Codex Bridge could not confirm ${name}`)
+    return result.structuredContent
+  }
+
+  return {
+    async projects() {
+      return z.object({ projects: z.array(z.object({ path: z.string(), label: z.string() })) })
+        .parse(await call('list_codex_projects', {})).projects
+    },
+    async create(title, prompt, requestId) {
+      const result = z.object({ threadId: z.string().uuid() })
+        .parse(await call('start_codex_thread', { cwd: workspace, title, prompt, requestId }))
+      return result.threadId
+    },
+    creationTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal, undefined, 'create_thread'),
+    dispatchTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal),
+    async read(id) {
+      return thread.parse(await call('read_codex_thread', { threadId: id, turnLimit: 10 }))
+    },
+    async send(threadId, prompt) {
+      return receipt.parse(await call('send_to_codex_thread', { threadId, prompt }))
+    },
+  }
+}
+
+/** Match the exact submitted user input and only a final response from that same turn. */
+export function codexFollowupTurns(history: Awaited<ReturnType<CodexFollowupBridge['read']>>, prompt: string, nativeTurns: readonly string[] = []) {
+  return history.turns.flatMap(turn => {
+    const messages = turn.items.flatMap(item => message.safeParse(item).data ?? [])
+    if (!nativeTurns.includes(turn.id)
+      && !messages.some(item => item.type === 'userMessage' && item.content?.map(part => part.text ?? '').join('') === prompt)) return []
+    const final = messages.reverse().find(item => item.type === 'agentMessage' && item.phase === 'final_answer')?.text
+    return [{ id: turn.id, status: turn.status, final }]
+  })
+}

@@ -1,3 +1,4 @@
+import { DreamingAgent } from '../src/app/dreaming/agent.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { execFile, spawnSync } from 'node:child_process'
@@ -50,7 +51,14 @@ async function api(method: string, path: string): Promise<{ status: number; body
   await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
   return { status, body: JSON.parse(text) }
 }
-let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
+let agents: Map<string, {
+  id: string
+  status: string
+  inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
+  cancel: ReturnType<typeof vi.fn>
+  inject: ReturnType<typeof vi.fn>
+  session: { requestHeader(): unknown }
+}>
 const runTool = async (sessionId: string, name: string, args: unknown) => {
   const tool = tools.get(sessionId)?.get(name)
   if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
@@ -675,7 +683,283 @@ const lastPilotReport = (ticketId: string) => runtime.store.tickets.get(ticketId
 const hasPythonBridgeRuntime = typeof process.getuid === 'function'
   && spawnSync('python3', ['-B', '-c', 'import sys; raise SystemExit(sys.version_info < (3, 9))']).status === 0
 
+it('accepts a formal DingTalk ticket directly into Codex and continues its original conversation', async () => {
+  const codingRoot = join(realpathSync(directory), 'coding')
+  const workspace = join(codingRoot, 'fubei-payment- callback')
+  const outside = join(realpathSync(directory), 'coding-outside')
+  mkdirSync(workspace, { recursive: true })
+  mkdirSync(outside)
+  const threadId = '61c4102d-7e8a-4bbb-9935-126ec5aee398'
+  const launcher = join(directory, 'codex-fixture.mjs')
+  const calls = join(directory, 'codex-calls.jsonl')
+  const code = `
+    import { appendFileSync, readFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const file = ${JSON.stringify(calls)}
+    const workspace = ${JSON.stringify(workspace)}
+    const threadId = ${JSON.stringify(threadId)}
+    const result = (id, value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: value }) + '\\n')
+    for await (const line of createInterface({ input: process.stdin })) {
+      const {id, method, params} = JSON.parse(line)
+      if (method === 'initialize') {
+        result(id, {protocolVersion: params.protocolVersion, capabilities: {tools: {}}, serverInfo: {name:'fixture',version:'1'}})
+        continue
+      }
+      if (method !== 'tools/call') continue
+      const { name, arguments: args } = params
+      let value
+      if (name === 'list_codex_projects') value = { projects: [{ path: workspace, label: 'Fixture' }, { path: ${JSON.stringify(outside)}, label: 'Outside' }] }
+      if (name === 'start_codex_thread' || name === 'send_to_codex_thread') {
+        appendFileSync(file, JSON.stringify({ name, prompt: args.prompt }) + '\\n')
+        value = { threadId, deliveryId: threadId, deliveryStatus: 'accepted' }
+      }
+      if (name === 'read_codex_thread') {
+        let requests = []
+        try { requests = readFileSync(file, 'utf8').trim().split('\\n').map(JSON.parse) } catch {}
+        value = { thread: { id: threadId, hostId:'local', cwd: workspace, status: {type:'idle'} },
+          turns: requests.map(({prompt}, i) => ({id: 'turn-' + i, status:'completed', items:[
+            {type:'userMessage',content:[{text:prompt}]},
+            {type:'agentMessage',phase:'final_answer',text:'DSH_RESULT ' + JSON.stringify(i === 0 ? {outcome:'completed',summary:'核验完成',evidence:['测试结果已读回']}
+              : {outcome:'blocked',summary:'尚缺生产复测任务号',evidence:[]})}
+          ]})) }
+      }
+      result(id,{content:[],structuredContent:value})
+    }
+  `
+  writeFileSync(launcher, code)
+  const vault = join(directory, 'memory-vault')
+  for (const name of ['.obsidian', 'short-term/tasks', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
+  writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
+  const conversationNote = (conversationId: string) =>
+    join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
+  const machine = { memoryVaultPath: vault, codexExecutor: { node: process.execPath, launcher, workspaces: [codingRoot],
+    dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:codex-executor' } }
+  await restart(machine)
+  await runtime.ready
+  expect(tools.get(runtime.masterId)?.has('orchestrator_hifox_agents')).toBe(false)
+  for (let index = 0; index < 22; index++) {
+    expect(runtime.receiveDingTalk(dingTalkMessage(`rolling-${index}`, { conversationId: 'busy-group',
+      addressed: undefined, at: new Date(Date.parse(from) + index * 1000).toISOString(), text: `群聊记录 ${index}` }))).toBe('stored')
+  }
+  expect(runtime.receiveDingTalk(dingTalkMessage('private', { conversationId: 'private-chat',
+    addressed: 'direct', text: '私聊记录' }))).toBe('stored')
+  const initial = dingTalkMessage('codex-direct')
+  const triggerId = key('dingtalk', initial.conversationId, initial.messageId)
+  const { addressed: _, ...ordinary } = initial
+  expect(runtime.receiveDingTalk(ordinary)).toBe('stored')
+  await runtime.idle()
+  expect(existsSync(conversationNote('busy-group'))).toBe(false)
+  expect(existsSync(conversationNote('private-chat'))).toBe(false)
+  expect(runtime.store.triggers.get(triggerId)).not.toHaveProperty('addressed')
+  expect(runtime.engine.candidate(triggerId)).toBeUndefined()
+  expect(runtime.store.tickets.list()).toHaveLength(0)
+  expect(runtime.store.read.dingTalkConversation('busy-group', 3)).toHaveLength(3)
+  mkdirSync(join(vault, 'short-term/conversations'))
+  writeFileSync(join(vault, 'short-term/conversations/私人笔记.md'), '保留我自己的笔记')
+  writeFileSync(conversationNote('busy-group'), '---\nsource: dingtalk\nconversation_id: busy-group\n---\n\n# 钉钉会话短期记忆\n\n群聊记录 21')
+  await restart(machine)
+  await runtime.ready
+  await runtime.idle()
+  expect(existsSync(conversationNote('busy-group'))).toBe(false)
+  expect(readFileSync(join(vault, 'short-term/conversations/私人笔记.md'), 'utf8')).toBe('保留我自己的笔记')
+  expect(runtime.store.read.dingTalkConversation('busy-group', 3)).toHaveLength(3)
+  expect(runtime.receiveDingTalk({ ...initial, senderId: 'different-sender' })).toBe('duplicate')
+  expect(runtime.receiveDingTalk(initial)).toBe('stored')
+  expect(runtime.receiveDingTalk(initial)).toBe('duplicate')
+  expect(runtime.receiveDingTalk(ordinary)).toBe('duplicate')
+  await runtime.idle()
+  expect(runtime.engine.candidate(triggerId)?.strength).toBe('explicit')
+  const memory = await runTool(runtime.masterId, 'orchestrator_matters', {})
+  const privateEvidence = (memory.evidence as { id: string; reference: string }[]).find(item => item.reference === 'private')
+  expect(privateEvidence).toBeDefined()
+  expect(runtime.store.tickets.list()).toHaveLength(0)
+  await runTool(runtime.masterId, 'orchestrator_matter_update', { evidence_id: privateEvidence!.id, title: '单聊协调测试',
+    background: '使用单聊协调测试', progress: '同事准备测试', next: '等结果', action: 'wait', reason: '同事在处理' })
+  await runtime.effects.idle('matter-memory-project')
+  expect(readFileSync(join(vault, 'short-term/当前事项.md'), 'utf8')).toContain('单聊协调测试')
+  expect(await runTool(runtime.masterId, 'orchestrator_codex_projects', { trigger_id: triggerId }))
+    .toEqual({ projects: [{ path: workspace, label: 'Fixture' }] })
+  const decided = await route({ kind: 'accept', trigger_id: triggerId, codex_workspace: workspace,
+    title: '测试 Codex 发布验收', acknowledgement: '核对 Codex 项目并检查证据。' })
+  const ticketId = (decided.ticket as { ticket_id: string }).ticket_id
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ executionTarget: 'codex', ended: { outcome: 'completed' } })
+  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({ hifox: null, codex: { workspace, threadId, turnId: 'turn-0' } })
+  const followup = dingTalkMessage('codex-continue', { replyToMessageId: initial.messageId, text: '继续核对另一个样本。' })
+  const { addressed: _mention, ...ordinaryFollowup } = followup
+  expect(runtime.receiveDingTalk(ordinaryFollowup)).toBe('stored')
+  expect(runtime.receiveDingTalk(followup)).toBe('stored')
+  expect(runtime.receiveDingTalk(followup)).toBe('duplicate')
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ assignments: [{ state: 'ended' }, { report: { state: 'blocked' } }] })
+  expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
+  const taskPath = join(vault, 'short-term/tasks', `${ticketId}.md`)
+  expect(readFileSync(taskPath, 'utf8').match(/继续核对另一个样本/g)).toHaveLength(1)
+  const workingNote = await runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId })
+  await runTool(runtime.masterId, 'orchestrator_memory_checkpoint', {
+    ticket_id: ticketId, input_revision: workingNote.input_revision, note_revision: workingNote.note_revision,
+    note: { recent: ['人工保留的事实'], hypotheses: [], pending: ['等待原回执'], next: '核对原委派' },
+  })
+  const progress = dingTalkMessage('codex-progress', { addressed: undefined, text: '测试 Codex 发布验收：构建通过，等待生产窗口' })
+  expect(runtime.receiveDingTalk(progress)).toBe('stored')
+  expect(runtime.receiveDingTalk(progress)).toBe('duplicate')
+  expect(runtime.receiveDingTalk({ ...progress, conversationId: 'another-group', text: '测试 Codex 发布验收：外群无关反馈' })).toBe('stored')
+  await runtime.idle()
+  const synchronized = readFileSync(taskPath, 'utf8')
+  expect(synchronized).toContain('人工保留的事实')
+  expect(synchronized).toContain('等待原回执')
+  expect(synchronized).not.toContain('外群无关反馈')
+  expect(synchronized.match(/构建通过，等待生产窗口/g)).toHaveLength(1)
+  expect(synchronized).toContain('同会话线索')
+  const poll = (messageId: string, text: string, senderId = initial.senderId) => {
+    const id = key('dingtalk', initial.conversationId, messageId)
+    const at = new Date().toISOString()
+    runtime.store.db.prepare('INSERT INTO dingtalk_memory_pull (id, conversation, at, value) VALUES (?, ?, ?, ?)')
+      .run(id, initial.conversationId, at, JSON.stringify({ id, at, text, kind: 'group',
+        meta: { conversationId: initial.conversationId, messageId, senderId, threadRootId: messageId, quotedMessageId: initial.messageId } }))
+    runtime.effects.enqueue('dingtalk-memory-review', id, { messageId: id })
+    return id
+  }
+  const applyMemory = (evidenceId: string, action: 'continue' | 'close') => runTool(runtime.masterId, 'orchestrator_memory_decide',
+    { ticket_id: ticketId, evidence_id: evidenceId, action })
+  const evidence = '线上已发布，生产复测任务号验收-42。'
+  const proof = poll('codex-pulled', evidence)
+  await runtime.idle()
+  expect(deliveries.mock.calls.some(([delivery]) => /\[Current matters\]|\[Task Run · DingTalk memory\]/u.test(delivery.text))).toBe(false)
+  expect(runtime.effects.pending('matter-memory-review', 'current')).toBe(true)
+  expect(readFileSync(taskPath, 'utf8')).toContain('消息 codex-pulled')
+  expect(await runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId }))
+    .toMatchObject({ polling_evidence: [{ id: proof, signal: 'progress', text: evidence }] })
+  expect(await applyMemory(proof, 'close')).toEqual({ result: 'ineligible' })
+  const matterProgress = await runTool(runtime.masterId, 'orchestrator_matters', {})
+  const reviewed = (matterProgress.evidence as { id: string; reference: string }[]).find(item => item.reference === 'codex-pulled')
+  expect(reviewed).toBeDefined()
+  const update = { evidence_id: reviewed!.id, title: '核对发布', background: '需核对生产复测',
+    progress: evidence, next: '核对验收任务号', action: 'act', reason: '已有复测任务号', advance_ticket_id: ticketId }
+  expect(await runTool(runtime.masterId, 'orchestrator_matter_update', update)).toMatchObject({ execution: 'queued' })
+  await expect(runTool(runtime.masterId, 'orchestrator_matter_update', update)).rejects.toThrow('already reviewed')
+  expect(await applyMemory(proof, 'continue')).toEqual({ result: 'already_received' })
+  expect(runtime.receiveDingTalk(dingTalkMessage('codex-pulled', { addressed: undefined, text: evidence }))).toBe('duplicate')
+  await runtime.idle()
+  const directEvidence = dingTalkMessage('matter-direct-proof', { addressed: 'direct',
+    at: new Date().toISOString(), text: '第二笔复测任务号是验收-43。' })
+  expect(runtime.receiveDingTalk(directEvidence)).toBe('stored')
+  const currentMatter = await runTool(runtime.masterId, 'orchestrator_matters', {})
+  const directProof = (currentMatter.evidence as { id: string; reference: string }[])
+    .find(item => item.reference === directEvidence.messageId)
+  expect(directProof).toBeDefined()
+  expect(await runTool(runtime.masterId, 'orchestrator_matter_update', { ...update,
+    evidence_id: directProof!.id, progress: directEvidence.text })).toMatchObject({ execution: 'queued' })
+  await runtime.idle()
+  const confirmation = '我确认了，正式成功了'
+  const otherId = poll('different-requester', confirmation, 'different-sender')
+  const completionId = poll('codex-confirm', confirmation)
+  await runtime.idle()
+  expect(await applyMemory(otherId, 'close')).toEqual({ result: 'ineligible' })
+  expect(await applyMemory(completionId, 'close')).toEqual({ result: 'closed' })
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'completed' },
+    requesterCompletion: { triggerId: completionId, text: confirmation, evidenceGaps: '尚缺生产复测任务号' } })
+  expect(await runTool(runtime.masterId, 'orchestrator_trigger_requeue', { trigger_id: completionId })).toMatchObject({ queued: false })
+  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({
+    requesterCompletion: { text: confirmation }, codex: { threadId, state: 'completed', turnId: 'turn-3' },
+  })
+  expect(existsSync(taskPath)).toBe(false)
+  const writes = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(writes.map(write => write.name)).toEqual(['start_codex_thread', 'send_to_codex_thread', 'send_to_codex_thread', 'send_to_codex_thread'])
+  expect(writes[1].prompt).toContain('继续核对另一个样本。')
+  expect(writes[2].prompt).toContain('验收-42')
+  expect(writes[3].prompt).toContain('验收-43')
+  const batchReview = vi.spyOn(DreamingAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
+    const batch = pack as { evidence: { id: string; reference: string }[] }
+    const first = batch.evidence.find(item => item.reference === 'review-context')
+    const second = batch.evidence.find(item => item.reference === 'review-progress')
+    expect(first).toBeDefined()
+    expect(second).toBeDefined()
+    const fields = { kind: 'update' as const, title: '外部验收跟踪', background: '同事负责验收',
+      progress: '等待验收', action: 'wait' as const, next: '等待验收结果', reason: '无需重复执行' }
+    return { decisions: batch.evidence.map(item => item.id === first?.id ? { ...fields, evidence_id: item.id }
+      : item.id === second?.id ? { ...fields, evidence_id: item.id, same_as_evidence_id: first!.id, progress: '同事已开始验收' }
+      : { kind: 'ignore', evidence_id: item.id }) }
+  })
+  const moment = Date.now()
+  for (const [id, offset, text] of [['review-context', 0, '另一个功能准备验收'], ['review-progress', 1, '同事已开始验收']] as const) {
+    expect(runtime.receiveDingTalk(dingTalkMessage(id, { conversationId: 'private-chat', addressed: 'direct',
+      at: new Date(moment + offset).toISOString(), text }))).toBe('stored')
+  }
+  vi.spyOn(agents.get(runtime.masterId)!.session, 'requestHeader').mockReturnValue({
+    config: { provider: 'deepseek-account', model: 'deepseek-flash' },
+  })
+  vi.spyOn(Date, 'now').mockReturnValue(moment + 31_000)
+  await runtime.effects.idle('matter-memory-review')
+  await runtime.effects.idle('matter-memory-project')
+  expect(batchReview).toHaveBeenCalledTimes(1)
+  expect(batchReview.mock.calls[0]?.[0]).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash' })
+  const snapshot = await runTool(runtime.masterId, 'orchestrator_matters', {})
+  const saved = (snapshot.items as { title: string; progress: string; sources: unknown[] }[]).filter(item => item.title === '外部验收跟踪')
+  expect(saved).toMatchObject([{ progress: '同事已开始验收', sources: [expect.any(Object), expect.any(Object)] }])
+})
+
 describe('DingTalk HiFox pilot', () => {
+  it('uses a dedicated Obsidian vault for checkpoint, resume, close and long-term recall', async () => {
+    const vault = join(directory, 'memory-vault')
+    for (const name of ['.obsidian', 'short-term/tasks', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
+    writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
+    const remote = fakeHiFox()
+    await restart({ memoryVaultPath: vault }, {}, remote.pilot)
+    await runtime.ready
+    const ticketId = await acceptPilot()
+    const file = join(vault, 'short-term/tasks', `${ticketId}.md`)
+    expect(readFileSync(file, 'utf8')).toContain('测试环境排障')
+    const readNote = () => runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId })
+    const current = await readNote()
+    const save = () => runTool(runtime.masterId, 'orchestrator_memory_checkpoint', {
+      ticket_id: ticketId, input_revision: current.input_revision, note_revision: current.note_revision,
+      note: { recent: ['修订已验证'], hypotheses: ['可能正在重跑'], pending: ['等待原回执'], next: '核对原委派' },
+    })
+    expect(await save()).toMatchObject({ saved: true, stale: false })
+    await expect(save()).rejects.toThrow('Task note changed')
+    const lesson = { stages: ['verification'], trigger: '恢复与修复', conditions: ['同时要求两个结果'],
+      action: '分别收集恢复与修复的证据', verify: '两份证据均匹配当前输入' }
+    const remember = () => runTool(runtime.masterId, 'orchestrator_memory_remember', { ticket_id: ticketId, lesson })
+    await expect(remember()).rejects.toThrow('completed ticket')
+
+    await restart({ memoryVaultPath: vault }, {}, remote.pilot)
+    await runtime.ready
+    expect(await readNote()).toMatchObject({ stale: false, note: expect.stringContaining('等待原回执') })
+    remote.finish(0)
+    await advancePilot()
+    await runtime.effects.idle('obsidian-memory')
+    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
+    expect(existsSync(file)).toBe(false)
+
+    expect(await remember()).toMatchObject({ created: true })
+    expect(await remember()).toMatchObject({ created: false })
+    expect(readdirSync(join(vault, 'long-term/entries'))).toHaveLength(1)
+    expect(await runTool(runtime.masterId, 'orchestrator_memory_recall', { stage: 'verification', query: '恢复与修复' }))
+      .toMatchObject({ entries: [{ action: lesson.action, evidence: `ticket/${ticketId}` }] })
+    expect(await runTool(runtime.masterId, 'orchestrator_memory_recall', { stage: 'routing', query: '恢复与修复' }))
+      .toEqual({ entries: [] })
+
+    const projectDir = join(vault, 'long-term/projects')
+    mkdirSync(projectDir)
+    for (const [id, summary, alias] of [
+      ['storemate-merchant', '商户端', '旺宝商户端'],
+      ['storemate-merchant-entry-h5', '商户进件', '商户进件'],
+    ]) {
+      writeFileSync(join(projectDir, `${id}.md`), [
+        '---', `id: ${id}`, `workspace: /coding/${id}`, `summary: ${summary}`,
+        `keywords: [${alias}]`, 'sources: [README.md]', '---', '', `# ${summary}`,
+      ].join('\n'))
+    }
+    const search = (stage: string, query: string) => runTool(runtime.masterId, 'orchestrator_memory_recall', { stage, query })
+    expect(await search('routing', '请定位 storemate-merchant-entry-h5')).toMatchObject({
+      projects: [{ id: 'storemate-merchant-entry-h5', workspace: '/coding/storemate-merchant-entry-h5' }],
+    })
+    expect(await search('delegation', '商户进件 H5')).toMatchObject({ projects: [{ id: 'storemate-merchant-entry-h5' }] })
+    expect(await search('verification', '商户进件 H5')).toEqual({ entries: [] })
+
+  })
+
   it.each([
     { paused: false, enabled: true, starts: true },
     { paused: true, enabled: true, starts: false },

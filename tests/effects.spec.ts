@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Effects, Later } from '../src/app/effects.ts'
+import { dingTalkMemoryPull } from '../src/app/dingtalk-memory-pull.ts'
+import type { PilotCommand } from '../src/infra/pilot-cli.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { deferred } from './fixtures/async.ts'
@@ -204,4 +206,57 @@ it('reports a failure of the queue itself under its kind, until a dispatch of th
 it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
+})
+
+it('pulls DingTalk into conversation memory on a five-minute schedule without creating a trigger', async () => {
+  clock = Date.parse('2026-11-29T01:30:00Z')
+  const command = vi.fn<PilotCommand>(async () => ({
+    code: 0, stderr: '', stdout: JSON.stringify({ success: true, paging: { hasMore: false, truncated: false },
+      result: { conversationMessagesList: [{ singleChat: false, openConversationId: 'group-1', messages: [{
+        openConversationId: 'group-1', openMessageId: 'msg1', senderOpenDingTalkId: 'operator',
+        createTime: '2026-11-29 09:29:45', content: '验收进入下一阶段',
+      }, {
+        openConversationId: 'group-1', openMessageId: 'noise', senderOpenDingTalkId: 'operator',
+        createTime: '2026-11-29 09:29:46', content: '收到，谢谢',
+      }] }] } }),
+  }))
+  const review = vi.fn()
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review,
+    enabled: () => true, signal: new AbortController().signal, now: () => clock })
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(1)
+  expect(store.read.dingTalkConversation('group-1', 20)).toMatchObject([{ text: '验收进入下一阶段', kind: 'group' }])
+  expect(store.read.recentTriggers()).toEqual([])
+  clock += 299_999
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(1)
+  clock += 1
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(2)
+  expect(review).toHaveBeenCalledTimes(1)
+})
+
+it('pauses proactive DingTalk memory reads from 21:00 to 09:00 Beijing time', async () => {
+  clock = Date.parse('2026-11-28T20:59:00+08:00')
+  const command = vi.fn<PilotCommand>(async () => ({
+    code: 0, stderr: '', stdout: JSON.stringify({ success: true, paging: { hasMore: false, truncated: false },
+      result: { conversationMessagesList: [] } }),
+  }))
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review: vi.fn(),
+    enabled: () => true, signal: new AbortController().signal, now: () => clock })
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(1)
+  clock = Date.parse('2026-11-28T21:00:00+08:00')
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(1)
+  const due = store.db.prepare("SELECT due FROM effect WHERE kind = 'dingtalk-memory-pull'")
+  expect(due.get()?.due).toBe(Date.parse('2026-11-29T09:00:00+08:00'))
+  clock = Date.parse('2026-11-29T08:59:59+08:00')
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(1)
+  clock = Date.parse('2026-11-29T09:00:01+08:00')
+  await effects.idle()
+  expect(command).toHaveBeenCalledTimes(2)
+  const args = command.mock.calls[1]![1]
+  expect(args[args.indexOf('--start') + 1]).toBe('2026-11-29T01:00:00.000Z')
 })

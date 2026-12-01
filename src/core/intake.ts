@@ -31,6 +31,7 @@ export class Intake extends EnginePart {
     const keys = trigger.threads.map(threadKey)
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()
+    const previouslyConfirmed = new Map<string, Ticket>()
     for (const ref of trigger.threads) {
       const thread = this.thread(ref)
       if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at
@@ -40,11 +41,21 @@ export class Intake extends EnginePart {
         // Only a person's message on a non-context thread resumes an ended ticket; bots and CI do not (the Executor re-reads
         // threads when it resumes), and a human-stopped ticket receives nothing because its Mandate was withdrawn.
         const followed = !!thread.context?.includes(ticketId)
+        if (ticket?.requesterCompletion && !followed) previouslyConfirmed.set(ticketId, ticket)
         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
       }
       this.repo.threads.save(thread)
+    }
+    if (this.options.requesterConfirmation) {
+      const open = [...reached.values()].filter(({ ticket, context }) => !context && liveTicket(ticket))
+      const eligible = open.length ? open.map(({ ticket }) => ticket) : [...previouslyConfirmed.values()]
+      if (eligible.length === 1 && this.tickets.canConfirmCompletion(eligible[0]!, trigger)) {
+        this.tickets.confirmCompletion(eligible[0]!, trigger)
+        this.emit('trigger.received', { triggerId: trigger.id, threads: keys })
+        return 'stored'
+      }
     }
     for (const [ticketId, { ticket, context: followed }] of reached) {
       this.tickets.addInput(ticket, { id: key('input', ticketId, 'trigger', trigger.id), kind: 'trigger', triggerId: trigger.id, at,

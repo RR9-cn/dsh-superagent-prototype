@@ -6,6 +6,7 @@ export const REASONS = {
   said: '{text}',
   timeout: 'Assessment timed out',
   policyChanged: 'Policy changed during assessment',
+  mentionConfirmed: 'An authenticated mention superseded the unaddressed assessment',
   noAdmissible: 'No admissible trigger',
   startedTicket: 'Already started ticket {ticket}',
   acceptedBefore: 'Trigger {trigger} was accepted before',

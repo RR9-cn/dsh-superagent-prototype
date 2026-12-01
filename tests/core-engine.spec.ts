@@ -11,8 +11,9 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
 interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
+  requesterConfirmation?: EngineOptions['requesterConfirmation']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, requesterConfirmation }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -41,7 +42,8 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
-    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
+    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {},
+    ...requesterConfirmation ? { requesterConfirmation } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
     for (;;) {
@@ -70,6 +72,47 @@ function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
   h.settle()
   return decision
 }
+
+it('supersedes an in-flight inferred evaluation when a verified mention arrives', () => {
+  const h = harness({ gate: message => message.addressed
+    ? { admissible: true, strength: 'explicit', basis: { via: 'addressed', addressed: message.addressed } }
+    : { admissible: true, strength: 'inferred', basis: { via: 'listed' } } })
+  h.engine.receive(trigger('1'))
+  h.pump()
+  const inferred = h.requests[0]!
+  expect(inferred.strength).toBe('inferred')
+  expect(h.engine.confirmMention('1')).toBe(true)
+  expect(h.engine.confirmMention('1')).toBe(false)
+  h.pump()
+  const explicit = h.requests[1]!
+  expect(explicit).toMatchObject({ strength: 'explicit', triggers: [{ id: '1', addressed: 'mention' }] })
+  expect(explicit.evalId).not.toBe(inferred.evalId)
+  expect(() => h.decide(inferred, { kind: 'ignore', reason: 'superseded' })).toThrow(UserError)
+  expect(h.assessor.release).toHaveBeenCalledWith(inferred.evalId)
+})
+
+it('applies existing requester confirmation only after verifying its original ticket and latest input', () => {
+  let recognize = false
+  const h = harness({}, { requesterConfirmation: (_ticket, message) => recognize && message.text === '请结案' })
+  const ticket = accepted(h).ticketId!
+  h.tick(1)
+  h.engine.receive(trigger('2', { text: '请结案', actor: guest }))
+  h.engine.receive(trigger('3', { text: '请结案' }))
+  h.engine.receive(trigger('4', { text: '请结案' }))
+  h.pump()
+  h.read(ticket)
+  h.engine.report(ticket, { state: 'blocked', summary: '尚缺回执' })
+  recognize = true
+  expect(() => h.engine.confirmRequesterCompletion(ticket, '2')).toThrow('original requester')
+  expect(() => h.engine.confirmRequesterCompletion(ticket, '3')).toThrow('latest explicit')
+  vi.mocked(h.executor.deliver).mockClear()
+  const closed = h.engine.confirmRequesterCompletion(ticket, '4')
+  expect(closed).toMatchObject({ ended: { by: 'human', outcome: 'completed' },
+    requesterCompletion: { triggerId: '4', text: '请结案', evidenceGaps: '尚缺回执' } })
+  expect(h.engine.confirmRequesterCompletion(ticket, '4')).toEqual(closed)
+  expect(h.engine.reevaluate('4')).toBe(false)
+  expect(h.executor.deliver).not.toHaveBeenCalled()
+})
 
 describe('intake', () => {
   it('stores a trigger once and records source filtering', () => {

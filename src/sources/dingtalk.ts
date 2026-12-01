@@ -48,6 +48,20 @@ export function pilotTrigger(trigger: Trigger, pilot: DingTalkPilotScope): DingT
   return meta
 }
 
+/** Recognize standalone, affirmative close commands from validated DingTalk messages. */
+export function dingTalkRequesterConfirmation(trigger: Trigger): boolean {
+  if (!pilotTrigger(trigger, {})) return false
+  const message = trigger.text.normalize('NFKC').trim().replace(/[。.!]+$/u, '').trim()
+  const chinese = message.replace(/\s/g, '')
+  const explicit = /^(?:(?:我|本人)?(?:已经|已)?确认了?[,，:：]?)?(?:本工单|这单|该工单)?(?:正式成功|生产验收通过|线上验收通过|验收通过|可以算成功|可以结案|成功)(?:了)?(?:[,，](?:请|可以)?(?:直接)?结案)?$/
+  return /^(?:请|麻烦)?(?:把|将)?(?:本|这个|该|这张)?工单(?:标记|改|设)(?:成|为)(?:成功|已完成|完成)了?$/.test(chinese)
+    || /^(?:现在|这单|这个工单|本工单)?(?:请|可以|麻烦)?(?:直接)?(?:结案|完结)(?:吧|了)?$/.test(chinese)
+    || /^(?:请|麻烦)(?:把|将)(?:本|这张|该|这个)?工单(?:结案|完结)$/.test(chinese)
+    || /^(?:可以)(?:改成|算)(?:成功|完成)了?$/.test(chinese)
+    || (explicit.test(chinese) && !/^成功了?$/.test(chinese))
+    || /^(?:I confirm (?:this ticket is complete|the task succeeded)|(?:please )?close (?:this|the) ticket|(?:production )?acceptance passed)$/i.test(message)
+}
+
 export type DingTalkIntakeResult = ReceiveResult
   | { manual: 'invalid_message' | 'outside_pilot' }
 export interface DingTalkIntake {
@@ -55,6 +69,7 @@ export interface DingTalkIntake {
   getTrigger(id: string): Trigger | undefined
   getReference(id: string): Trigger | undefined
   receive(trigger: Trigger): ReceiveResult
+  confirmMention(id: string): boolean
 }
 
 /** A transport verifies DingTalk identity and reply metadata before calling this entry point. */
@@ -64,8 +79,16 @@ export function receiveDingTalk(host: DingTalkIntake, input: unknown): DingTalkI
   const { scope } = host
   if (!sameScope(scope, event.conversationId)) return { manual: 'outside_pilot' }
   const id = messageKey(event.conversationId, event.messageId)
-  if (host.getTrigger(id)) return host.getReference(id) ? 'duplicate' : 'filtered'
   if (event.replyToMessageId === event.messageId) return { manual: 'invalid_message' }
+  const existing = host.getTrigger(id)
+  if (existing) {
+    if (!host.getReference(id)) return 'filtered'
+    // The all-group stream carries the message without a trustworthy mention marker.
+    // The independent @ stream can establish that fact later, including after a restart.
+    if (event.addressed === 'mention' && !existing.addressed && existing.actor.id === event.senderId
+      && pilotTrigger(existing, scope) && host.confirmMention(id)) return 'stored'
+    return 'duplicate'
+  }
   const parent = event.replyToMessageId ? host.getReference(messageKey(event.conversationId, event.replyToMessageId)) : undefined
   const previous = parent && pilotTrigger(parent, scope)
   const meta: DingTalkMeta = {
@@ -86,8 +109,8 @@ export function receiveDingTalk(host: DingTalkIntake, input: unknown): DingTalkI
 export function dingTalkKind(pilot: DingTalkPilotScope,
   send: (message: OutboundMessage) => Promise<'sent' | 'gone'>): SourceKind {
   return {
-    kind: DINGTALK, title: { zh: '钉钉试点', en: 'DingTalk pilot' },
-    description: { zh: '接收群聊 @ 和单聊请求', en: 'DingTalk group mentions and direct requests' },
+    kind: DINGTALK, title: { zh: '钉钉', en: 'DingTalk' },
+    description: { zh: '接收群聊、单聊和独立 @ 事件', en: 'Receives group messages, direct messages, and mentions' },
     schema: z.object({}), fields: [], health: [],
     acceptsAnyAddressedSender: true,
     policy: {
@@ -98,7 +121,7 @@ export function dingTalkKind(pilot: DingTalkPilotScope,
     scope: ({ meta }) => {
       const message = dingTalkMeta(meta)
       return message && sameScope(pilot, message.conversationId)
-        ? { listened: true, observed: false, row: message.conversationId }
+        ? { listened: true, observed: true, row: message.conversationId }
         : { listened: false, reason: 'outside_dingtalk_pilot' }
     },
     repliesTo: trigger => {
@@ -109,7 +132,7 @@ export function dingTalkKind(pilot: DingTalkPilotScope,
       allowed: address => !!address.conversationId && nativeId.safeParse(address.conversationId).success
         && sameScope(pilot, address.conversationId) && nativeId.safeParse(address.messageId).success,
       send: (_, message) => send(message),
-      link: () => ({ url: '', label: { zh: '钉钉试点会话', en: 'DingTalk pilot conversation' } }),
+      link: () => ({ url: '', label: { zh: '钉钉会话', en: 'DingTalk conversation' } }),
     },
   }
 }

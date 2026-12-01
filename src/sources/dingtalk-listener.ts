@@ -38,10 +38,10 @@ function isoTime(value?: string | number): string | undefined {
   const epoch = Number(value)
   return new Date(epoch < 1e12 ? epoch * 1000 : epoch).toISOString()
 }
-export function decodeDwsRequest(value: unknown, scope: DingTalkPilotScope, subscription: string, kind: 'at-me' | 'all-direct'): DingTalkMessage | undefined {
+export function decodeDwsRequest(value: unknown, scope: DingTalkPilotScope, subscription: string, kind: Stream['kind']): DingTalkMessage | undefined {
   const identity = envelope.safeParse(value).data
-  const eventName = kind === 'at-me' ? streams[0].event : streams[1].event
-  if (identity?.type !== eventName || identity.subscribe_id !== subscription) return
+  const eventName = streams.find(stream => stream.kind === kind)?.event
+  if (!identity || identity.type !== eventName || identity.subscribe_id !== subscription) return
   const event = dwsEvent.safeParse(value).data
   if (!event || (scope.conversationId && event.conversation_id !== scope.conversationId) || event.forward_messages?.length) return
   const at = isoTime(event.create_time) ?? isoTime(event.event_time)
@@ -49,7 +49,8 @@ export function decodeDwsRequest(value: unknown, scope: DingTalkPilotScope, subs
   const parent = event.quoted_message
   if (parent && (parent.conversation_id !== event.conversation_id || parent.message_id === event.message_id)) return
   return { conversationId: event.conversation_id, messageId: event.message_id, senderId: event.sender_open_dingtalk_id,
-    addressed: kind === 'at-me' ? 'mention' : 'direct', human: true, text: event.content, at,
+    ...(kind !== 'all-group' ? { addressed: kind === 'at-me' ? 'mention' : 'direct' } : {}),
+    human: true, text: event.content, at,
     ...(parent ? { replyToMessageId: parent.message_id } : {}) }
 }
 
@@ -216,8 +217,7 @@ export class DingTalkListener {
         const identity = envelope.safeParse(event).data
         if (identity?.type !== stream.event || identity.subscribe_id !== subscription) return
         try {
-          // All-group events do not carry a trustworthy mention marker. The separate @me subscription is authoritative.
-          receive(stream.kind === 'all-group' ? undefined : decodeDwsRequest(event, this.scope, subscription, stream.kind))
+          receive(decodeDwsRequest(event, this.scope, subscription, stream.kind))
         } catch { fail('The DSH journal could not accept a DingTalk event') }
       }
       child.stdout.setEncoding('utf8').on('data', readLines(accept))

@@ -104,7 +104,7 @@ export class Evals extends EnginePart {
       this.repo.threads.save(thread)
       return
     }
-    const evalId = key('eval', thread.key, policy.version, at, ...thread.pending)
+    const evalId = key('eval', thread.key, policy.version, at, strongest.strength, ...thread.pending)
     const deadline = new Date(Date.parse(at) + policy.evalTimeoutMs).toISOString()
     const { strength, trigger: { actor }, basis } = strongest
     thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: thread.pending, primary: strongest.trigger.id, strength, actor, basis,
@@ -167,10 +167,29 @@ export class Evals extends EnginePart {
   private requeue(triggerId: string): boolean {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
-    if (this.holding(triggerId)) return false
+    if (this.holding(triggerId) || this.repo.triggers.disposition(triggerId)?.requesterCompletionFor) return false
     this.queueForEval(trigger)
     const disposition = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at: this.now() }
     this.repo.triggers.saveDisposition(triggerId, { ...disposition, requeued: true })
+    return true
+  }
+  /** Reconsider an unaddressed message when its authenticated mention event arrives on another stream. */
+  confirmMention(triggerId: string): boolean {
+    const trigger = this.repo.triggers.get(triggerId)
+    const disposition = this.repo.triggers.disposition(triggerId)
+    if (!trigger?.human || trigger.addressed || !disposition || disposition.filtered
+      || !this.options.scope.scope(trigger).listened) return false
+    const addressed = { ...trigger, addressed: 'mention' as const }
+    this.repo.triggers.save(addressed)
+    const decision = disposition.decisionId && this.repo.decisions.get(disposition.decisionId)
+    if (disposition.requesterCompletionFor || disposition.fanout.some(ticketId => !disposition.context?.includes(ticketId))
+      || (decision && (decision.ticketId || decision.kind === 'accept' || decision.kind === 'stop'))) return true
+    const held = this.holding(triggerId)
+    if (held) {
+      if (held.evaluating!.strength !== 'explicit') this.reassess(held, { code: 'mentionConfirmed' }, [], 'ignore')
+    } else {
+      this.queueForEval(addressed)
+    }
     return true
   }
   /**
@@ -219,10 +238,10 @@ export class Evals extends EnginePart {
     for (const thread of this.repo.threads.active()) if (thread.evaluating) this.reassess(thread, { code: 'policyChanged' })
     this.emit('policy.changed', { from, to })
   }
-  /** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
-  private reassess(thread: Thread, reason: Reason, without: string[] = []): Decision {
+  /** End a Thread's Eval and queue its Triggers, except `without`, for a new Eval ahead of the others. */
+  private reassess(thread: Thread, reason: Reason, without: string[] = [], kind: 'unavailable' | 'ignore' = 'unavailable'): Decision {
     const ids = thread.evaluating!.triggerIds.filter(id => !without.includes(id))
-    const decision = this.finish(thread, thread.evaluating!, { kind: 'unavailable', reason: [reason] })
+    const decision = this.finish(thread, thread.evaluating!, { kind, reason: [reason] })
     const current = this.repo.threads.get(thread.key)!
     current.pending = [...ids, ...current.pending.filter(id => !ids.includes(id))]
     this.repo.threads.save(current)

@@ -25,6 +25,24 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
 - For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
 
+## Optional Obsidian memory
+
+Set `memoryVaultPath` on the `dsh-superagent` profile entry to the absolute path of a dedicated Obsidian vault. Initialize a new vault with `.obsidian/`, `short-term/tasks/`, `long-term/entries/`, and a `.superagent-memory-v1` file containing `SuperAgent Memory v1`. The plugin opens only the configured directory. It reads Markdown directly, including while Obsidian is closed. It writes the current matters index and item notes under `short-term/`. Recent DingTalk conversation context stays available in SQLite for matter review. Ticket notes keep up to eight recent DingTalk inputs or source references.
+
+The main Session can read and update a ticket checkpoint and recall verified orchestration lessons. Closing a ticket clears its checkpoint. A completed ticket can be cited when explicitly saving a lesson. An optional `long-term/projects/<id>.md` catalog can record a workspace, summary, keywords, and source references for routing and delegation. Project matches are hints for the current decision. SQLite remains authoritative for operational state. For an existing profile, reload DSH after setting the path.
+
+With an authenticated DingTalk profile and a configured Vault, direct Codex deployments query DingTalk for conversation memory every five minutes from 09:00 to 21:00 Beijing time by default. Live message reception continues overnight. Set `dingTalkMemoryPull: false` to disable readback. The persisted cursor catches up in bounded windows within the current day’s polling hours after a restart. A poll-only signal with a verified quote, unique full title, or full ticket ID in the same conversation is linked to the open ticket when Policy still authorizes it. The main Session reviews evidence in task memory and can continue the existing assignment or record explicit requester confirmation. Repeated reads and later delivery of the same source message use the original message ID to prevent redispatch.
+
+With `memoryVaultPath` and `codexProjectPaths` configured, Memory Run checks the local Codex SQLite index and original rollout tails on the same five-minute daytime schedule. It writes `short-term/codex.md` with active tasks, pending confirmations and exact conversation links from the configured workspaces. A successful poll drops completed, cancelled and expired entries. The reader uses the local Codex home and runs independently of the Bridge and DingTalk readback.
+
+## Direct Codex Desktop execution
+
+Set `codexBridgeNode` and `codexBridgeLauncher` to absolute paths and `codexProjectPaths` to authorized directories. Saved local Codex projects anywhere under those real paths become available for routing as soon as the Bridge lists them. A project can also be configured as its own root. Set the existing `dingTalkCli` and `dingTalkProfile` for intake. With these settings the runtime routes new admitted tickets directly to Codex, using the project from the live Bridge roster. An explicitly linked existing chat can be used when it is in the same verified workspace. Later inputs on the ticket retain its chat binding. Stop or complete legacy HiFox tickets before switching; their card IDs remain readable in history.
+
+Codex results require a correlated turn and a structured completion report with evidence. Uncertain writes stay in reconciliation. The normal read/write loop uses Codex Desktop through the local Bridge. Ending the DSH ticket stops further dispatch; use Codex Desktop if a running turn also needs interruption. This profile leaves automatic DingTalk replies disabled.
+
+The DingTalk listener sends group messages, direct messages, and verified mentions through the same intake. An unaddressed group message is evaluated using the configured admission policy. A verified mention can strengthen the same message's admission even if the group copy arrived first. Existing profiles can still load with the retired `codexFollowupPath` field. It can be removed from the profile.
+
 ## Accounts
 
 ### Feishu bot (optional)

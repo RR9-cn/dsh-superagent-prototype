@@ -20,7 +20,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
   const lifetime = new AbortController()
-  const { pilot, detail } = await desktopHiFox(config, lifetime.signal)
+  const { pilot, detail } = machine.codexExecutor ? {} : await desktopHiFox(config, lifetime.signal)
   const runtime = new Runtime(ctx, machine, restart, pilot, detail)
   ctx.effect(() => async () => { lifetime.abort(); await runtime.stop() })
   await runtime.ready

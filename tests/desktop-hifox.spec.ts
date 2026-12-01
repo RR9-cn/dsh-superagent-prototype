@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { desktopHiFox } from '../src/app/hifox-desktop.ts'
 import { Config } from '../src/deployment.ts'
 import { DingTalkListener, decodeDwsRequest } from '../src/sources/dingtalk-listener.ts'
+import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { dingTalkTerminalSender } from '../src/sources/dingtalk-reply.ts'
 import { hiFoxCliGateway } from '../src/executor/hifox-cli.ts'
 import type { HiFoxScope, HiFoxWorkOrder } from '../src/executor/hifox-port.ts'
@@ -65,6 +66,9 @@ describe('DWS pilot listener', () => {
     } })).toMatchObject({ replyToMessageId: 'old' })
     expect(decodeDwsRequest({ ...mention, type: 'user_im_message_receive_o2o_all', conversation_id: 'direct-chat' },
       {}, 'sub-1', 'all-direct')).toMatchObject({ conversationId: 'direct-chat', addressed: 'direct' })
+    const group = decodeDwsRequest({ ...mention, type: 'user_im_message_receive_group_all' }, {}, 'sub-1', 'all-group')
+    expect(group).toMatchObject({ messageId: 'original', conversationId: mention.conversation_id, text: mention.content })
+    expect(group).not.toHaveProperty('addressed')
   })
 
   it('waits for all streams, observes ambient group messages, and releases the shared lease after graceful child exit', async () => {
@@ -72,7 +76,7 @@ describe('DWS pilot listener', () => {
     const cli = join(dir, 'dws')
     const release = vi.fn()
     const lock = vi.fn(() => release)
-    const receive = vi.fn(() => 'stored' as const)
+    const receive = vi.fn((_message: DingTalkMessage) => 'stored' as const)
     // The fake child sends output from stdout before ready appears on stderr.
     writeFileSync(cli, `#!${process.execPath}
 process.on('SIGTERM', () => setTimeout(() => process.exit(0), 80))
@@ -92,8 +96,9 @@ setInterval(() => {}, 1000)
       expect(listener.start().state).toBe('starting')
       expect(listener.start().state).toBe('starting')
       await vi.waitFor(() => expect(listener.status()).toEqual({ state: 'listening', received: { group: 1, direct: 1, mentions: 1 } }), { timeout: 7000 })
-      expect(receive).toHaveBeenCalledTimes(2)
+      expect(receive).toHaveBeenCalledTimes(3)
       expect(receive).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'direct-chat', addressed: 'direct' }))
+      expect(receive.mock.calls.map(([message]) => message?.addressed)).toEqual(['mention', 'direct', undefined])
       expect(command.mock.calls[0]?.[1]).toContain('status')
       expect(listener.stop().state).toBe('stopping')
       expect(listener.start().state).toBe('stopping')

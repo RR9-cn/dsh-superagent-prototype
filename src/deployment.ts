@@ -15,6 +15,12 @@ const absolute = (description: string) => s.string().pattern(/^\//).description(
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   repositoryPath: absolute('Optional local Git worktree for read-only assessment context.'),
+  memoryVaultPath: absolute('Dedicated Obsidian vault for SuperAgent short- and long-term memory.'),
+  // Accept the retired field when loading existing desktop profiles.
+  codexFollowupPath: s.string(),
+  dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
+  codexBridgeNode: absolute('Node executable for the local Codex Bridge.'),
+  codexBridgeLauncher: absolute('Local Codex Bridge MCP launcher. Enables direct Codex ticket execution with registered project paths.'),
   dreamingOpenVikingCli: absolute('OpenViking CLI for Dreaming archives.'),
   dreamingAutoMaintenance: s.boolean().default(false).description('Authorize daily automatic Dreaming corrections and confirmed duplicate cleanup.'),
   // Accept the retired single-project configuration when loading existing profiles.
@@ -23,7 +29,7 @@ export const Config = s.object({
   hiFoxEnabled: s.boolean().default(false).description('Mount the scoped HiFox pilot.'),
   hiFoxCli: s.string().default('hifox'),
   hiFoxSpace: s.string(),
-  codexProjectPaths: s.array(absolute('Local workspace to check for committed delivery and original Codex session evidence.')),
+  codexProjectPaths: s.array(absolute('Local root containing Codex projects eligible for dispatch and session evidence.')),
   // Retired pilot fields are accepted so existing DSH profiles can still load.
   hiFoxAgent: s.string(),
   hiFoxComputer: s.string(),
@@ -52,6 +58,10 @@ type HiFoxSettings = Pick<DeploymentConfig, 'hiFoxEnabled' | 'hiFoxCli' | 'hiFox
 export interface Machine {
   stateDir: string
   repositoryPath?: string
+  memoryVaultPath?: string
+  dingTalkMemoryPull?: boolean
+  codexProjectPaths?: string[]
+  codexExecutor?: { node: string; launcher: string; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
   dreamingOpenViking?: { cli: string; automatic?: boolean }
   hiFoxSettings?: HiFoxSettings
   promptMaxChars: Volatile<number>
@@ -68,11 +78,18 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, repositoryPath, dreamingOpenVikingCli, dreamingAutoMaintenance, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+  const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, codexBridgeNode, codexBridgeLauncher, dreamingOpenVikingCli, dreamingAutoMaintenance, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
     hiFoxEnabled, hiFoxCli, hiFoxSpace, codexProjectPaths, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled } = config
   const hiFoxSettings = { hiFoxEnabled, hiFoxCli, hiFoxSpace, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled,
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}) }
-  return { stateDir, ...(repositoryPath ? { repositoryPath } : {}), hiFoxSettings,
+  if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
+    throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
+  }
+  return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}), hiFoxSettings,
+    ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
+    ...(memoryVaultPath ? { memoryVaultPath } : {}),
+    ...(codexBridgeLauncher && codexBridgeNode && codexProjectPaths?.length && dingTalkProfile
+      ? { codexExecutor: { node: codexBridgeNode, launcher: codexBridgeLauncher, workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile } } : {}),
     ...(dreamingOpenVikingCli ? { dreamingOpenViking: { cli: dreamingOpenVikingCli, automatic: dreamingAutoMaintenance } } : {}),
     promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }

@@ -27,6 +27,15 @@ export interface EffectPayloads {
   launch: { ticketId: string; assignmentId: string }
   /** Legacy queue kind read during upgrades. The key is the Ticket ID. */
   delivery: { ticketId: string }
+  /** Reconcile a ticket note in the configured Obsidian Vault. */
+  'obsidian-memory': { ticketId: string }
+  'dingtalk-memory-pull': Record<string, never>
+  'dingtalk-memory-review': { messageId: string }
+  'matter-memory-review': Record<string, never>
+  'matter-memory-project': Record<string, never>
+  'codex-memory-pull': Record<string, never>
+  /** Send and verify the current assignment in the bound Codex Desktop chat. */
+  'codex-executor': { ticketId: string }
   /** Advance a HiFox ticket or reconcile its outstanding external write, keyed by ticket ID. */
   hifox: { ticketId: string }
   /** Send open HiFox clarification questions and collect verified replies in the configured group. */

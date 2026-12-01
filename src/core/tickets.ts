@@ -161,6 +161,27 @@ export class Tickets extends EnginePart {
     this.end(ticketId, 'human', 'stopped', this.now(), reason)
     return this.require(ticketId)
   }
+  /** Check the authenticated actor and the original mandate before applying a source-specific confirmation. */
+  canConfirmCompletion(ticket: Ticket, trigger: Trigger): boolean {
+    return trigger.human && ticket.mandate.strength === 'explicit'
+      && trigger.actor.id === ticket.mandate.actor.id && trigger.actor.source === ticket.mandate.actor.source
+      && trigger.at >= ticket.createdAt && this.policy().revalidate(ticket.mandate)
+      && this.options.requesterConfirmation?.(ticket, trigger) === true
+  }
+
+  /** Record this human decision without treating it as a worker result or submitting an executor input. */
+  confirmCompletion(ticket: Ticket, trigger: Trigger): void {
+    const disposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
+    this.repo.triggers.saveDisposition(trigger.id, { ...disposition, requesterCompletionFor: ticket.id,
+      fanout: [...new Set([...disposition.fanout, ticket.id])] })
+    if (!liveTicket(ticket)) return
+    const report = latestAssignment(ticket)?.report
+    ticket.requesterCompletion = { triggerId: trigger.id, actor: trigger.actor, text: trigger.text, at: trigger.at,
+      ...(report && report.state !== 'ready' ? { evidenceGaps: report.summary } : {}) }
+    this.repo.tickets.save(ticket)
+    this.end(ticket.id, 'human', 'completed', this.now(), 'Requester confirmed completion')
+  }
+
   /**
    * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new one.
    * @throws UserError when the ticket is unknown or not retryable.
@@ -235,10 +256,11 @@ export class Tickets extends EnginePart {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
     // HiFox records notes on the original Task even while the executor is waiting for an answer.
-    const hiFoxNote = ticket.executionTarget === 'hifox' && input.kind === 'note'
-    const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket) && !hiFoxNote
+    const executorNote = !!ticket.executionTarget && input.kind === 'note'
+    const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket) && !executorNote
     if (!held) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
+    if (input.kind === 'trigger' && !input.context) this.emit('ticket.progress.changed', { ticketId: ticket.id })
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
@@ -349,8 +371,9 @@ export class Tickets extends EnginePart {
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
     const until = readUntil(ticket)
-    const waiting = this.triggersOf(ticket, ticket.undelivered)
-    const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger'
+    const confirmed = ticket.requesterCompletion?.triggerId
+    const waiting = this.triggersOf(ticket, ticket.undelivered).filter(trigger => trigger.id !== confirmed)
+    const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && input.triggerId !== confirmed
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()

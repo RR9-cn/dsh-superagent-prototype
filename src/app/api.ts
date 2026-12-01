@@ -35,6 +35,7 @@ export interface Api {
   'PUT dreaming/batches/:id/memory': { body: MemoryPatch; response: Awaited<ReturnType<Dreaming['stageMemory']>> }
   'POST dreaming/batches/:id/memory/write': { response: Awaited<ReturnType<Dreaming['updateMemory']>> }
   'POST dreaming/batches/:id/memory/correct': { response: Awaited<ReturnType<Dreaming['correctMemory']>> }
+  'POST memory/codex/backfill': { body: { day: string }; response: { scanned: number; queued: number } }
   'GET state': { response: StateView }
   'GET hifox/listener': { response: DingTalkListenerStatus }
   'GET hifox/agents': { response: { agents: HiFoxAgent[] } }
@@ -54,6 +55,7 @@ export interface Api {
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
+  'POST tickets/:id/confirm-completion': { body: { triggerId: string }; response: { completed: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
