@@ -24,7 +24,10 @@ type Delivery = 'injected' | 'pending'
 
 export interface Api {
   'GET mate/snapshot': { response: ReturnType<typeof import('./mate.ts').mateSnapshot> }
+  'POST mate/tickets/:id/accept-review': { body: { updatedAtMs: number }; response: { completed: true } }
   'GET dreaming': { response: ReturnType<Dreaming['view']> & { canStart: boolean; openViking?: true } }
+  'POST dreaming/maintenance/start': { response: ReturnType<Dreaming['startMaintenanceNow']> }
+  'POST dreaming/batches/:id/event/retry': { response: Awaited<ReturnType<Dreaming['retryEventMigration']>> }
   'GET dreaming/archives': { response: Awaited<ReturnType<typeof listOpenVikingArchives>> }
   'POST dreaming/duplicates/scan': { response: ReturnType<Dreaming['scanDuplicates']> }
   'POST dreaming/duplicates/:id/remove': { response: Awaited<ReturnType<Dreaming['removeDuplicate']>> }

@@ -116,12 +116,13 @@ export function dingTalkKind(pilot: DingTalkPilotScope,
     policy: {
       schema: z.object({ allowed: z.array(z.object({id: nativeId, name: z.string().optional()})).default([]) }),
       fields: [],
-      explicit: { zh: '任何发送者均可通过群聊 @ 或单聊发起请求', en: 'Any sender can address DSH in a group mention or direct message' },
+      explicit: { zh: '任何发送者都可以通过群聊 @ 或单聊发起请求。普通群消息默认仅记录。',
+        en: 'Any sender can make an explicit request in a group mention or direct message. Ordinary group messages are kept as context.' },
     },
     scope: ({ meta }) => {
       const message = dingTalkMeta(meta)
       return message && sameScope(pilot, message.conversationId)
-        ? { listened: true, observed: true, row: message.conversationId }
+        ? { listened: true, observed: true, observesAnySender: true, row: message.conversationId }
         : { listened: false, reason: 'outside_dingtalk_pilot' }
     },
     repliesTo: trigger => {

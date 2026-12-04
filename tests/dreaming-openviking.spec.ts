@@ -109,6 +109,47 @@ it('uses current memories as audit targets and reads archive evidence across all
   expect(audit.packs.find(pack => pack.target?.uri === untouched)?.evidence).toEqual([])
 })
 
+it('finds meaningful nightly evidence without treating generic words or another project as a trigger', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dreaming-incremental-collector-'))
+  const config = join(directory, 'ovcli.conf')
+  writeFileSync(config, JSON.stringify({ url: 'https://fixture.example', api_key: 'fixture' }))
+  vi.stubEnv('OPENVIKING_CLI_CONFIG_FILE', config)
+  const peer = 'viking://~/peers/project'
+  const target = `${peer}/memories/experience.md`
+  const archiveUri = (sid: string) => `viking://~/sessions/${sid}/history/archive_001`
+  const stories = new Map([
+    ['generic', { peer: 'project', text: '测试环境接口已经发布验收。' }],
+    ['other', { peer: 'other', text: 'PAY-810 was confirmed on the test environment.' }],
+    ['valid', { peer: 'project', text: 'PAY-810 was confirmed on the test environment.' }],
+    ['cited', { peer: 'project', text: 'The archived observation was reproducible.' }],
+  ])
+  const run: PilotCommand = async (_cli, args) => {
+    if (args[1] === 'list') return response([...stories.keys()].map(session_id => ({ session_id })))
+    if (args[0] === 'ls') {
+      const dir = args[1]
+      if (dir === 'viking://~/peers') return response([{ uri: peer, isDir: true }])
+      if (dir === `${peer}/memories`) return response([{ uri: target, isDir: false }])
+      const sid = [...stories.keys()].find(sid => dir === `viking://~/sessions/${sid}/history`)
+      return response(sid ? [{ uri: archiveUri(sid), isDir: true, modTime: '2026-12-02T19:00:00Z' }] : [])
+    }
+    const story = stories.get(args[2]!)!
+    return response({ archive_id: args[3], status: 'completed', messages: [
+      { role: 'user', peer_id: story.peer, parts: [{ type: 'text', text: story.text }] },
+    ] })
+  }
+  try {
+    const audit = await collectOpenVikingAudit(cli, async uri => ({ uri, digest: 'version',
+      content: `PAY-810 测试环境接口发布验收。\n${archiveUri('cited')}/messages.jsonl#L1` }), signal, run, undefined, 'incremental')
+    const signals = audit.incremental?.signals.get(target)
+    expect(signals?.map(({ item }) => item.source).sort()).toEqual(
+      ['cited', 'valid'].map(sid => `${archiveUri(sid)}/messages.jsonl#L1`))
+    expect(signals?.every(value => value.modifiedAt === '2026-12-02T19:00:00Z')).toBe(true)
+  } finally {
+    vi.unstubAllEnvs()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 it('checks the completion marker on older servers and extracts bounded, locatable evidence without tool inputs', async () => {
   const run = vi.fn<PilotCommand>().mockResolvedValueOnce(response({ archive_id: 'archive_001', messages: [
     { role: 'user', peer_id: 'repo-peer', parts: [{ type: 'text', text: 'The tests failed after the directory changed.' }] },
@@ -159,6 +200,21 @@ it('uses a bounded transcript window when the full archive exceeds the CLI limit
   expect(run.mock.calls.slice(2).map(([, args]) => [args[3], args[5]])).toEqual([
     ['0', '64'], ['0', '32'], ['32', '32'], ['64', '32'],
   ])
+})
+
+it('reads an event for cleanup without building it a historical audit pack', async () => {
+  const root = 'viking://~/memories'
+  const event = `${root}/events/2026/12/03/completed.md`
+  const run = vi.fn<PilotCommand>(async (_cli, args) => {
+    if (args[0] !== 'ls') throw new Error('Event cleanup should not read session archives')
+    const parent = args[1]
+    if (parent === 'viking://~/peers' || !parent || !event.startsWith(`${parent}/`)) return response([])
+    const child = `${parent}/${event.slice(parent.length + 1).split('/')[0]}`
+    return response([{ uri: child, isDir: child !== event }])
+  })
+  const audit = await collectOpenVikingAudit(cli, async uri => ({ uri, digest: 'original', content: 'The runtime was reloaded.' }), signal, run)
+  expect(audit.packs).toMatchObject([{ target: { uri: event }, evidence: [] }])
+  expect(run.mock.calls.every(([, args]) => args[0] === 'ls' && !args[1]?.includes('/sessions'))).toBe(true)
 })
 
 it('selects mid-archive proof and nearby cited context without exceeding the per-memory budget', async () => {

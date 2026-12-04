@@ -11,8 +11,9 @@ import { key, said, type Decision, type Thread, type Ticket, type Trigger } from
  * Words no text may use, tool names and schema options are checked in tests/model-surface.spec.ts.
  */
 const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
-  ['A message attaches to a ticket only on an explicit pointer', 'dispatch',
-    ['Attach only when the message points at that ticket explicitly', 'A message on a similar subject is a new request: accept or ignore it, never attach it.']],
+  ['Codex dispatch compares open work and requires evidence for continuation', 'dispatch',
+    ['compare the request with open_dingtalk_work', 'Shared vocabulary or a similar topic alone is insufficient',
+      'use manual if the target remains unclear or the host cannot attach it']],
   ['An Executor drops an attached thread it finds unrelated, without replying there', 'work',
     ['call orchestrator_thread_unrelated with the thread key and a one-sentence reason; do not acknowledge it or reply there.']],
   ['A located element or a few CSS lines settle no design', 'team/scope',
@@ -150,7 +151,10 @@ it('shows a trigger and a ticket as cards with a short preview and references to
 it('shows a ticket card\'s state from a closed set: the open ticket\'s stage, the ended ticket\'s outcome', () => {
   const report = (state: string) => ({ ...ticket, assignments: [{ ...ticket.assignments[0]!, report: { state, summary: '', at: '' } }] }) as Ticket
   const cases: [Ticket, string][] = [
-    [ticket, 'person/review'], [report('blocked'), 'person/blocked'], [report('failed'), 'person/failed'], [report('waiting'), 'idle'], [report('progress'), 'working'],
+    [ticket, 'person/review'], [report('blocked'), 'person/blocked'], [report('failed'), 'person/failed'],
+    [{ ...report('failed'), assignments: [{ ...ticket.assignments[0]!, report: {
+      state: 'failed', summary: '自动验收未通过\nMissing receiver', at: '', origin: 'acceptance' } }] }, 'person/acceptance_failed'],
+    [report('waiting'), 'idle'], [report('progress'), 'working'],
     [{ ...ticket, attention: { id: 'q', question: 'Desktop too?' } }, 'person/answer'], [{ ...ticket, delivery: { error: 'gone', at: '' } }, 'person/delivery'],
     [{ ...ticket, assignments: [{ ...ticket.assignments[0]!, state: 'pending', report: undefined }] }, 'working/queued'],
     [{ ...ticket, ended: { at: 'e', by: 'human', reason: 'Not needed after all', outcome: 'stopped' } }, 'stopped'],
@@ -158,7 +162,7 @@ it('shows a ticket card\'s state from a closed set: the open ticket\'s stage, th
   ]
   for (const [item, state] of cases) expect(ticketCard(item).state).toBe(state)
   expect(cases.map(([item]) => ticketCard(item).state).every(state => (TICKET_STATES as readonly string[]).includes(state))).toBe(true)
-  expect(ticketCard(cases[8]![0])).toMatchObject({ ended: { at: 'e', by: 'human', reason: 'Not needed after all' } })
+  expect(ticketCard(cases[9]![0])).toMatchObject({ ended: { at: 'e', by: 'human', reason: 'Not needed after all' } })
   expect(ticketCard(ticket)).toMatchObject({ ticket_id: 'ticket-1', strength: 'explicit' })
   expect(ticketCard(ticket)).not.toHaveProperty('attention')
   expect(ticketCard({ ...ticket, attention: { id: 'q', question: 'Desktop too?' } })).toMatchObject({ attention: { question: 'Desktop too?' } })

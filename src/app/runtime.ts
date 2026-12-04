@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, UserError, key, latestAssignment, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, UserError, key, latestAssignment, ticketStage, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { RoleModelSchema, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -48,10 +48,10 @@ import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { retireSources } from './retired-sources.ts'
 import { HealthBoard } from '../infra/health.ts'
-import { beijingPollingWindow, dingTalkMemoryPull } from './dingtalk-memory-pull.ts'
+import { dingTalkMemoryPull } from './dingtalk-memory-pull.ts'
 import { ObsidianMemory } from './obsidian-memory.ts'
-import { MatterMemory, type MatterEvidence } from './matter-memory.ts'
-import { memorySignal, routineAcknowledgement } from './dingtalk-memory-signal.ts'
+import { MatterMemory, matterTicketRevision, type MatterEvidence } from './matter-memory.ts'
+import { routineAcknowledgement, waitingDingTalkResult } from './dingtalk-memory-signal.ts'
 import { Outbox } from './outbox.ts'
 import { dingTalkClarifications } from './dingtalk-clarifications.ts'
 import { Passes } from './passes.ts'
@@ -137,20 +137,15 @@ export class Runtime extends Service implements SourceHost {
       if (machine.memoryVaultPath) {
         try {
           memory = new ObsidianMemory(machine.memoryVaultPath, store)
-          const vault = memory
-          effects.handle('obsidian-memory', async ({ ticketId }) => { vault.sync(ticketId) })
+          board.claim('obsidian-memory', { state: 'ready', detail: 'Obsidian memory Vault is available' })
         } catch (error) {
           board.claim('obsidian-memory', { state: 'error', detail: String(error) })
           report(error)
         }
       }
-      const matters = memory && new MatterMemory(store)
-      const projectMatters = () => effects.enqueue('matter-memory-project', 'current', {})
-      if (memory && matters) {
-        const vault = memory
-        effects.handle('matter-memory-project', async () => { vault.syncMatters(matters.list()) })
-        projectMatters()
-      }
+      const matters = new MatterMemory(store)
+      effects.cancel('matter-memory-project', 'current')
+      effects.cancel('codex-memory-pull', 'codex-memory-pull')
       const observeCodexMatters = (activities: readonly CodexActivity[], historical = false) => store.atomic(() => {
         if (!matters) return 0
         const originForThread = store.db.prepare(`SELECT tr.value, t.value ->> '$.title' AS ticket_title FROM codex_ticket_binding b
@@ -181,30 +176,6 @@ export class Runtime extends Service implements SourceHost {
         return { scanned: activities.length, queued: observeCodexMatters(activities, true) }
       }
       const codexMemoryRoots = machine.codexProjectPaths
-      if (memory && codexMemoryRoots?.length) {
-        const vault = memory
-        const run = 'codex-memory-pull'
-        effects.handle(run, async () => {
-          const now = Date.now()
-          const window = beijingPollingWindow(now)
-          if (now < window.start || now >= window.end) {
-            throw new PollAgain('Codex memory polling resumes at 09:00 Beijing time', window.next - now)
-          }
-          const activities = await localCodexActivity(codexMemoryRoots, this.lifetime, now, undefined, !!matters)
-          this.lifetime.throwIfAborted()
-          if (this.paused() || this.closing()) throw new PollAgain('Codex memory polling is paused', 300_000)
-          const bindings = new Map<string, string[]>()
-          for (const ticket of store.tickets.open()) {
-            const threadId = codexTicket(store, ticket)?.threadId
-            if (threadId) bindings.set(threadId, [...bindings.get(threadId) ?? [], ticket.id])
-          }
-          vault.syncCodex(activities.filter(activity => activity.state !== 'finished')
-            .map(activity => ({ ...activity, ticketIds: bindings.get(activity.threadId) })))
-          observeCodexMatters(activities)
-          throw new PollAgain('Codex memory checked', Math.max(0, Math.min(300_000, window.end - Date.now())))
-        }, { limit: () => this.paused() || this.closing() ? 0 : 1 })
-        if (!effects.pending(run, run)) effects.enqueue(run, run, {})
-      }
       this.dreamingAgent = new DreamingAgent(ctx, machine.stateDir, this.lifetime)
       this.dreaming = new Dreaming(store, effects, this.dreamingAgent, this.lifetime)
       effects.handle('dreaming-session-archive', async () => {
@@ -227,7 +198,7 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(),
         memoryEnabled: !!memory,
-        codexMemoryEnabled: !!memory && !!codexMemoryRoots?.length,
+        codexMemoryEnabled: !!codexMemoryRoots?.length,
         codexExecution: !!machine.codexExecutor,
         tools: agent => mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
@@ -277,7 +248,12 @@ export class Runtime extends Service implements SourceHost {
       }
       const direct = machine.codexExecutor
       const codex = direct ? new CodexExecutor(store, effects, direct, () => runtime.engine,
-        ticket => policy().revalidate(ticket.mandate), () => this.paused() || this.closing(), this.lifetime) : undefined
+        ticket => policy().revalidate(ticket.mandate), () => this.paused() || this.closing(), this.lifetime, undefined,
+        input => {
+          const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
+          const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
+          return this.dreamingAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
+        }) : undefined
       if (direct) {
         const scope = {}
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
@@ -317,20 +293,18 @@ export class Runtime extends Service implements SourceHost {
         activeCount: () => 0,
         resume() {},
       }
-      const reviewDingTalkMatter = (message: { id: string; at: string; text: string; meta?: unknown }, addressed?: 'direct' | 'mention') => {
-        const meta = dingTalkMeta(message.meta)
-        if (!matters || !meta || !message.text.trim() || routineAcknowledgement(message.text)) return
-        if (!addressed && !matters.linked('DingTalk', meta.conversationId) && !memorySignal(message.text)) return
-        const context = store.read.dingTalkConversation(meta.conversationId, 12)
-          .filter(item => item.id !== message.id && item.at <= message.at).slice(0, 4)
-          .reverse().map(item => item.text.slice(0, 400))
-        const id = key('matter-dingtalk', message.id)
-        matters.observe(id, { source: 'DingTalk', at: message.at, group: meta.conversationId,
-          reference: meta.messageId, content: message.text.slice(0, 1500), context,
-          sender: meta.senderId, addressed, quoted: meta.quotedMessageId, triggerId: message.id })
+      const syncTicketMatter = (ticket: Ticket, trigger?: Trigger, summary?: { progress?: string; next?: string }) => {
+        const source = trigger ?? sourceTrigger({ store }, ticket)
+        const meta = source?.source === DINGTALK && dingTalkMeta(source.meta)
+        matters.syncTicket(ticket, source && meta ? {
+          source: 'DingTalk', at: source.at, reference: meta.messageId, group: meta.conversationId, triggerId: source.id, content: '',
+        } : undefined, summary)
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: this.executor,
-        outbox, requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
+        outbox,
+        assessOnIntake: trigger => trigger.source !== DINGTALK || !!trigger.addressed
+          || (store.settings().eval.mode !== 'off' && !!waitingDingTalkResult(store, trigger)),
+        requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
         prepareTicket: (ticket, outcome) => {
           if (codex) {
             if (sourceTrigger({ store }, ticket)?.source !== DINGTALK || !outcome.codexTarget || !codex.accepts(outcome.codexTarget.workspace)) {
@@ -348,27 +322,18 @@ export class Runtime extends Service implements SourceHost {
             ...(outcome.hiFoxQuote ? { hiFoxQuote: outcome.hiFoxQuote } : {}),
             ...(outcome.note ? { hiFoxRoutingNote: outcome.note } : {}) }
         }, emit: event => {
-          if (memory) {
-            if (event.type === 'ticket.created' || event.type === 'ticket.resumed' || event.type === 'ticket.ended' || event.type === 'ticket.progress.changed') {
-              const { ticketId } = event.data
-              if (event.type === 'ticket.ended') store.forgetTicketProgress(ticketId)
-              effects.enqueue('obsidian-memory', ticketId, { ticketId })
-            } else if (event.type === 'trigger.received') {
-              const trigger = store.triggers.get(event.data.triggerId)
-              const meta = trigger?.source === DINGTALK ? dingTalkMeta(trigger.meta) : undefined
-              if (trigger && meta) {
-                if (!store.triggers.disposition(trigger.id)?.filtered) reviewDingTalkMatter(trigger, trigger.addressed)
-                const ticketId = memory.discoverProgress(trigger, ticket => policy().revalidate(ticket.mandate))
-                if (ticketId) effects.enqueue('obsidian-memory', ticketId, { ticketId })
-              }
-            }
+          if (event.type === 'ticket.created' || event.type === 'ticket.resumed') {
+            const ticket = store.tickets.get(event.data.ticketId)
+            if (ticket) syncTicketMatter(ticket)
           }
+          if (memory && event.type === 'ticket.ended') store.forgetTicketProgress(event.data.ticketId)
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
           // A person's message that reached an open ticket is the ticket's; the main Session hears of it in the same transaction,
           // and of one for an ended ticket once it resumes, unless it routed the message there itself.
-          const followed = !this.quiet && (event.type === 'trigger.received' || event.type === 'ticket.resumed' || event.type === 'trigger.followup')
+          const followed = !this.quiet && (event.type === 'trigger.received' || event.type === 'trigger.mentionConfirmed'
+            || event.type === 'ticket.resumed' || event.type === 'trigger.followup')
           const followup = followed ? followupNotice(store, sources, event.data.triggerId) : undefined
           if (followup) sessions.relay(followup.id, followup.text)
         } })
@@ -377,11 +342,9 @@ export class Runtime extends Service implements SourceHost {
       if (memory && direct && machine.dingTalkMemoryPull !== false) {
         effects.handle('dingtalk-memory-review', async ({ messageId }) => {
           const message = store.read.dingTalkPulledMessage(messageId)
-          if (message && !store.triggers.get(messageId)) store.atomic(() => reviewDingTalkMatter(message, message.kind === 'direct' ? 'direct' : undefined))
           const ticket = message && memory.matchPulledProgress(message, authorized)
           if (!message || !ticket) return
           store.atomic(() => { memory.rememberPulledProgress(ticket.id, message) })
-          memory.sync(ticket.id)
         }, { limit: () => allowMemoryReview() ? 1 : 0 })
       }
       if (hiFoxPilot?.clarifications) {
@@ -411,7 +374,6 @@ export class Runtime extends Service implements SourceHost {
           },
         }, { conversationId: meta.conversationId, messageId: meta.messageId, senderId: meta.senderId,
           replyToMessageId: meta.quotedMessageId, at: message.at, text: message.text, human: true })
-        if (result !== 'ineligible') effects.enqueue('obsidian-memory', ticketId, { ticketId })
         return result
       }
       const advanceMatter = (ticketId: string, evidence: MatterEvidence) => {
@@ -419,7 +381,7 @@ export class Runtime extends Service implements SourceHost {
         const ticket = store.tickets.get(ticketId)
         if (!ticket || ticket.ended || ticket.executionTarget !== 'codex' || !authorized(ticket)) return 'ineligible'
         const report = latestAssignment(ticket)?.report
-        if (!report || !['blocked', 'failed', 'waiting'].includes(report.state)) return 'not_waiting'
+        if (!report || !['blocked', 'failed', 'waiting', 'review'].includes(report.state)) return 'not_waiting'
         if (evidence.at <= report.at) return 'ineligible'
         const origin = sourceTrigger({ store }, ticket)
         if (evidence.source === 'Codex') {
@@ -466,67 +428,124 @@ export class Runtime extends Service implements SourceHost {
         }
         return 'queued'
       }
-      if (matters) {
-        const interval = 30_000
-        const startsAt = Date.now() + interval
-        effects.handle('matter-memory-review', async () => {
-          if (Date.now() < startsAt) throw new PollAgain('Accumulating matter evidence', startsAt - Date.now())
-          const batch = matters.batch(12)
-          if (batch.evidence.length) {
-            const waiting = store.tickets.open().flatMap(ticket => {
-              const report = latestAssignment(ticket)?.report
-              if (ticket.executionTarget !== 'codex' || !report || !['blocked', 'failed', 'waiting'].includes(report.state)
-                || !authorized(ticket)) return []
-              const source = sourceTrigger({ store }, ticket)
-              const meta = source && dingTalkMeta(source.meta)
-              if (!meta || !batch.evidence.some(item => item.group === meta.conversationId
-                || source.text.includes(`codex://threads/${item.group}`))) return []
-              return [{ id: ticket.id, title: ticket.title, scope: ticket.mandate.scope, blocker: report.summary,
-                conversation: meta.conversationId, message: meta.messageId }]
-            })
-            const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-            const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
-            const model = store.settings().eval.model ?? inherited ?? null
-            const review = await this.dreamingAgent.reviewMatters(model, { ...batch, waiting })
-            this.lifetime.throwIfAborted()
-            if (this.paused() || this.closing()) throw new PollAgain('Matter review paused', interval)
-            const decisions = new Map(review.decisions.map(decision => [decision.evidence_id, decision]))
-            if (decisions.size !== review.decisions.length || decisions.size !== batch.evidence.length
-              || batch.evidence.some(item => !decisions.has(item.id))) throw new Error('Matter review must uniquely account for every evidence ID')
-            store.atomic(() => {
-              const saved = new Map<string, string>()
-              for (const item of batch.evidence) {
-                const decision = decisions.get(item.id)!
-                const source = matters.pending(decision.evidence_id)
-                if (!source) continue
-                if (decision.kind === 'ignore') matters.review(decision.evidence_id)
-                else if (decision.kind === 'close') {
-                  matters.close(decision.id, decision.evidence_id)
-                  if (memory && decision.close_ticket_id && source.source === 'DingTalk' && !source.historical
-                    && source.triggerId && !store.triggers.get(source.triggerId) && allowMemoryReview()) {
-                    const message = store.read.dingTalkPulledMessage(source.triggerId)
-                    if (message && !message.truncated && memory.matchPulledProgress(message, authorized)?.id === decision.close_ticket_id) {
-                      applyPulledMatter(decision.close_ticket_id, message, 'close')
-                    }
-                  }
-                } else {
-                  const { kind: _kind, advance_ticket_id, same_as_evidence_id, ...update } = decision
-                  if (same_as_evidence_id) {
-                    const id = saved.get(same_as_evidence_id)
-                    if (!id) continue
-                    update.id = id
-                  }
-                  saved.set(decision.evidence_id, matters.save(update))
-                  if (advance_ticket_id && update.action === 'act') advanceMatter(advance_ticket_id, source)
-                }
-              }
-              projectMatters()
-            })
-          }
-          throw new PollAgain('Next matter review batch', interval)
-        }, { limit: () => this.paused() || this.closing() ? 0 : 1, retry: [300_000, 3_600_000] })
-        if (!effects.pending('matter-memory-review', 'current')) effects.enqueue('matter-memory-review', 'current', {})
+      const lastMatterReview = family<string>('matter-review-schedule:')
+      const matterReviewTime = (now: number) => {
+        const day = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10)
+        return Date.parse(`${day}T02:00:00+08:00`)
       }
+      effects.handle('matter-memory-review', async () => {
+        const now = Date.now()
+        const atTwo = matterReviewTime(now)
+        const due = now >= atTwo ? atTwo : atTwo - 86_400_000
+        const schedule = new Date(due).toISOString()
+        const finished = lastMatterReview('finished')
+        const running = lastMatterReview('running')
+        const alreadyFinished = store.get(finished)
+        if (!store.get(running) && alreadyFinished && alreadyFinished >= schedule) {
+          throw new PollAgain('Next matter calibration at 02:00 Beijing time', due + 86_400_000 - now)
+        }
+        const activeSchedule = store.get(running) ?? schedule
+        const open = store.tickets.open()
+        const claims = new Map<string, Set<string>>()
+        const sourceKeys = (source: MatterEvidence) => [
+          ...(source.triggerId ? [source.triggerId] : []),
+          ...(source.source === 'DingTalk' ? [key(DINGTALK, source.group, source.reference)] : [key('codex-thread', source.group)]),
+          ...(source.related ? [key(DINGTALK, source.related.conversation, source.related.message)] : []),
+        ]
+        for (const ticket of open) {
+          const binding = codexTicket(store, ticket)
+          const refs = new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds,
+            ...ticket.inputs.flatMap(input => input.kind === 'trigger' && !input.context ? [input.triggerId] : []),
+            ...(binding?.threadId ? [key('codex-thread', binding.threadId)] : [])])
+          for (const ref of refs) {
+            const ids = claims.get(ref) ?? new Set<string>()
+            ids.add(ticket.id)
+            claims.set(ref, ids)
+          }
+        }
+        const owners = (matter: ReturnType<typeof matters.list>[number]) =>
+          new Set(matter.sources.flatMap(source => sourceKeys(source).flatMap(ref => [...claims.get(ref) ?? []])))
+        store.atomic(() => {
+          store.set(running, activeSchedule)
+          for (const matter of matters.list(true)) {
+            if (matter.ticketId) {
+              if (store.tickets.get(matter.ticketId)?.ended) matters.retireTicketNote(matter)
+              continue
+            }
+            if (matter.closed) continue
+            const ids = owners(matter)
+            const ticket = ids.size === 1 ? store.tickets.get([...ids][0]!) : undefined
+            if (ticket) matters.bindLegacy(matter, ticket)
+          }
+          for (const ticket of open) syncTicketMatter(ticket)
+        })
+        const linkedTicket = (matter: ReturnType<typeof matters.list>[number]) => matter.ticketId
+          ? store.tickets.get(matter.ticketId) : undefined
+        const protectedWork = (matter: ReturnType<typeof matters.list>[number]) => {
+          const ticket = linkedTicket(matter)
+          return ticket ? !ticket.ended : owners(matter).size > 0
+        }
+        const cleanup = matters.cleanupBatch(8, protectedWork)
+        if (!cleanup.length) {
+          store.atomic(() => { store.set(finished, activeSchedule); store.delete(running) })
+          throw new PollAgain('Next matter calibration at 02:00 Beijing time',
+            activeSchedule === schedule ? Math.max(0, due + 86_400_000 - Date.now()) : 0)
+        }
+        const batch = matters.batch(0, cleanup)
+        const peerIds = new Set(batch.items.map(matter => matter.id))
+        const snapshots = new Map([...cleanup, ...matters.list().filter(matter => peerIds.has(matter.id))].map(matter => [matter.id, matter]))
+        const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
+        const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
+        const textOf = (source: MatterEvidence) => {
+          const trigger = source.triggerId && (store.triggers.get(source.triggerId) ?? store.read.dingTalkPulledMessage(source.triggerId))
+          return trigger ? trigger.text.slice(0, 800) : source.content
+        }
+        const review = await this.dreamingAgent.reviewMatters(store.settings().eval.model ?? inherited ?? null, {
+          ...batch, cleanup: cleanup.map(matter => {
+            const ticket = linkedTicket(matter)
+            const report = ticket && latestAssignment(ticket)?.report
+            return { ...matter, protected_work: protectedWork(matter),
+              ...(ticket && { ticket: { stage: ticketStage(ticket).stage,
+                ...(report && { report: { ...report, summary: report.summary.slice(0, 500) } }) } }),
+              sources: matter.sources.slice(0, 4).map(source => ({ ...source, content: textOf(source) })),
+              entries: matter.entries?.map(({ id, type, versions }) => ({ ...versions[0], id, type, revisions: versions.length })),
+            }
+          }),
+        })
+        this.lifetime.throwIfAborted()
+        if (this.paused() || this.closing()) throw new PollAgain('Matter calibration paused', 300_000)
+        const eligible = new Set(cleanup.map(matter => matter.id))
+        if (review.decisions.length || (review.cleanup ?? []).some(decision => !eligible.delete(decision.id)) || eligible.size) {
+          throw new Error('Matter calibration must decide once for each selected note')
+        }
+        store.atomic(() => {
+          for (const decision of review.cleanup ?? []) {
+            const snapshot = snapshots.get(decision.id)!
+            const target = decision.kind === 'merge' ? snapshots.get(decision.into_id) : undefined
+            const ticket = linkedTicket(snapshot)
+            if (ticket && matterTicketRevision(ticket) !== snapshot.ticketRevision) continue
+            const targetTicket = target && linkedTicket(target)
+            if (targetTicket && matterTicketRevision(targetTicket) !== target?.ticketRevision) continue
+            const protectedNow = protectedWork(snapshot)
+            if (!matters.cleanup(decision, snapshot, target, protectedNow, textOf)) {
+              matters.cleanup({ kind: 'keep', id: decision.id }, snapshot, undefined, protectedNow)
+            }
+          }
+        })
+        throw new PollAgain('Continue matter calibration', 0)
+      }, { limit: () => this.paused() || this.closing() ? 0 : 1, retry: [300_000, 3_600_000] })
+      if (!store.get(lastMatterReview('finished')) && !store.get(lastMatterReview('running'))) {
+        const now = Date.now()
+        const atTwo = matterReviewTime(now)
+        const previousSlot = now >= atTwo ? atTwo : atTwo - 86_400_000
+        store.atomic(() => {
+          // Retire the pre-calibration cadence; the first nightly run starts at the next 02:00.
+          store.set(lastMatterReview('finished'), new Date(previousSlot).toISOString())
+          for (const ticket of store.tickets.open()) syncTicketMatter(ticket)
+          effects.enqueue('matter-memory-review', 'current', {})
+        })
+      }
+      if (!effects.pending('matter-memory-review', 'current')) effects.enqueue('matter-memory-review', 'current', {})
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         ...(codex ? {
           codexProjects: async (triggerId: string) => { this.dingTalkOrigin(triggerId); return codex.projects() },
@@ -542,12 +561,22 @@ export class Runtime extends Service implements SourceHost {
           const nearby = await this.readDingTalkContext?.({ conversationId: room.conversationId, messageId: room.messageId,
             ...(room.quotedMessageId ? { quotedMessageId: room.quotedMessageId } : {}), at: origin.trigger.at },
           AbortSignal.any([this.lifetime, signal]))
+          const remoteMessages = nearby?.preceding_messages
+          const preceding = Array.isArray(remoteMessages) && remoteMessages.length ? []
+            : store.read.dingTalkConversation(room.conversationId, 13, origin.trigger.at).flatMap(message => {
+              const meta = dingTalkMeta(message.meta)
+              return meta && meta.messageId !== room.quotedMessageId ? [{ message_id: meta.messageId, sender: meta.senderId,
+                at: message.at, text: message.text.slice(0, 1000) }] : []
+            }).slice(0, 12).reverse()
           return { original: { conversationId: room.conversationId, messageId: room.messageId,
-            text: origin.trigger.text, at: origin.trigger.at }, ...(nearby ?? {}) }
+            text: origin.trigger.text, at: origin.trigger.at }, ...(nearby ?? {}),
+            ...(preceding.length ? { preceding_messages: preceding, preceding_messages_unavailable: false } : {}) }
         },
         ...(memory ? { memory } : {}),
-        ...(matters ? { matters, projectMatters, advanceMatter } : {}),
-        ...(memory && codexMemoryRoots?.length ? { codexMemory: () => memory.readCodex() } : {}),
+        matters, syncTicketMatter, advanceMatter,
+        ...(codexMemoryRoots?.length ? { codexMemory: async (signal: AbortSignal) => ({
+          activities: await localCodexActivity(codexMemoryRoots, AbortSignal.any([this.lifetime, signal])),
+        }) } : {}),
         ...(memory && direct && machine.dingTalkMemoryPull !== false ? {
           decideMemory: (ticketId: string, evidenceId: string, action: 'continue' | 'close') => store.atomic(() => {
             if (!allowMemoryReview()) return 'ineligible'
@@ -562,13 +591,6 @@ export class Runtime extends Service implements SourceHost {
         } : {}),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
-      if (memory && this.dingTalk && sources.instance(DINGTALK)?.enabled) {
-        store.atomic(() => {
-          for (const ticket of store.tickets.open()) {
-            if (sourceTrigger({ store }, ticket)?.source === DINGTALK) effects.enqueue('obsidian-memory', ticket.id, { ticketId: ticket.id })
-          }
-        })
-      }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -650,8 +672,8 @@ export class Runtime extends Service implements SourceHost {
     const dreaming = this.machine.dreamingOpenViking
     if (dreaming?.automatic) {
       this.dreaming.enableMaintenance(openVikingMemory(dreaming.cli, this.lifetime), () => {
-        const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(180_000)])
-        return collectOpenVikingAudit(dreaming.cli, openVikingMemory(dreaming.cli, signal).snapshot, signal, undefined, this.store)
+        const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(15 * 60_000)])
+        return collectOpenVikingAudit(dreaming.cli, openVikingMemory(dreaming.cli, signal).snapshot, signal, undefined, this.store, 'incremental')
       }, () => this.paused() || this.closing())
     }
     this.passes.start()

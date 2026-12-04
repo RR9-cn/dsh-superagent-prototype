@@ -1,4 +1,6 @@
+import * as codexHistory from '../src/executor/codex-history.ts'
 import { DreamingAgent } from '../src/app/dreaming/agent.ts'
+import { MatterMemory } from '../src/app/matter-memory.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { execFile, spawnSync } from 'node:child_process'
@@ -30,6 +32,7 @@ import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
 import { matchCodexWork } from '../src/executor/codex-desktop.ts'
 import { localCodexHistory } from '../src/executor/codex-history.ts'
+import * as codexActivity from '../src/executor/codex-activity.ts'
 import { terminalTask, type CommentReceipt, type HiFoxGateway, type HiFoxPilot, type HiFoxTaskStatus, type HiFoxWorkOrder,
   type RunObservation, type TaskReceipt } from '../src/executor/hifox-port.ts'
 
@@ -45,14 +48,16 @@ let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
-async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
+async function api(method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
   let status = 0, text = ''
-  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } }
+  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+    async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(JSON.stringify(body)) } }
   await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
   return { status, body: JSON.parse(text) }
 }
 let agents: Map<string, {
   id: string
+  ctx: Context
   status: string
   inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
   cancel: ReturnType<typeof vi.fn>
@@ -131,7 +136,7 @@ beforeEach(async () => {
   restricts = new Map()
   deliveries = vi.fn()
   controller = {
-    create: vi.fn(async ({ sessionId, agentPreset }) => {
+    create: vi.fn(async ({ sessionId, agentPreset, cwd }) => {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       const preset = {}
@@ -141,6 +146,7 @@ beforeEach(async () => {
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
         tool); return () => sessionTools.delete(tool.name) },
+        schemas: () => [...sessionTools.values()],
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
@@ -166,7 +172,7 @@ beforeEach(async () => {
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { id: sessionId, agentPreset, cwd }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -709,12 +715,68 @@ it('archives only settled internal Dreaming and matter sessions while preserving
   expect(archived).not.toContain(user)
 })
 
+it('lets an audit correct a rejected result and stops the next model step once its decision is saved', async () => {
+  runtime.dreaming.startAll({ packs: [{
+    id: 'review-memory', project: 'test-project',
+    target: { uri: 'viking://~/memories/experiences/compiler.md', digest: 'test', content: 'Use the compiler from the project root.' },
+    evidence: [{ id: 'run', kind: 'tool-result', source: 'archive', text: 'Compilation succeeded from the root.' }],
+  }], total: 1, skipped: [], unavailable: [] })
+  await runtime.effects.idle('dreaming')
+  const batch = runtime.dreaming.view().batches[0]!
+  const agent = agents.get(batch.sessionId)!
+  const signal = new AbortController().signal
+  const step = (index: number, messages: UserMessage[] = []) => agent.ctx.waterfall(agent as never, 'agent/pre-step',
+    { agent: agent as never, messages, turn: 1, step: index, signal }, async () => ({ kind: 'enter' as const, messages }))
+  expect(await step(1, agent.inbox.nextTurn)).toMatchObject({ kind: 'enter' })
+  await expect(runTool(agent.id, 'submit_dreaming_result', { result: { outcome: 'keep', reason: '' } })).rejects.toThrow()
+  expect(runtime.dreaming.view().batches[0]?.status).toBe('running')
+  expect(await step(2)).toEqual({ kind: 'enter', messages: [] })
+  await expect(runTool(agent.id, 'submit_dreaming_result',
+    { result: { outcome: 'keep', reason: 'Compilation verified the memory.', support: ['run'] } })).resolves.toEqual({ accepted: true })
+  expect(runtime.dreaming.view().batches[0]).toMatchObject({ status: 'no_change', finding: 'keep', observation: 'Compilation verified the memory.' })
+  expect(await step(3)).toEqual({ kind: 'reject' })
+})
+
+it('reads Codex activity on demand and keeps manually imported matters in SQLite', async () => {
+  const vault = join(directory, 'memory-vault')
+  for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
+  writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
+  const now = Date.parse('2026-12-02T04:00:00Z')
+  vi.spyOn(Date, 'now').mockReturnValue(now)
+  const activity = { threadId: '61c4102d-7e8a-4bbb-9935-126ec5aee398', turnId: 'turn-1', workspace: directory,
+    title: '核对视频尺寸', state: 'running' as const, at: new Date(now).toISOString(), progress: '已定位尺寸校验' }
+  vi.spyOn(codexActivity, 'localCodexActivity').mockResolvedValue([activity])
+  await restart({ memoryVaultPath: vault, codexProjectPaths: [directory] })
+  await runtime.ready
+  expect(runtime.effects.pending('codex-memory-pull')).toBe(false)
+  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).evidence).toEqual([])
+  expect((await api('POST', 'memory/codex/backfill', { day: '2026-12-02' })).body).toMatchObject({ queued: 1 })
+  const { evidence } = await runTool(runtime.masterId, 'orchestrator_matters', {})
+  const source = (evidence as { id: string; reference: string; source: string }[])
+    .find(item => item.source === 'Codex' && item.reference === activity.turnId)
+  expect(source).toBeDefined()
+  await runTool(runtime.masterId, 'orchestrator_matter_update', {
+    evidence_id: source!.id, title: activity.title, background: '核实报错', progress: activity.progress,
+    next: '等待样本', action: 'wait', reason: '等待样本',
+    entry_changes: [{ op: 'add', type: 'fact', text: activity.progress }, { op: 'ask', text: '请提供失败样本', waiting_for: '测试同事' }],
+  })
+  expect(await runTool(runtime.masterId, 'orchestrator_memory_codex', {})).toEqual({ activities: [activity] })
+  expect(tools.get(runtime.masterId)?.has('orchestrator_memory_task')).toBe(false)
+  expect(tools.get(runtime.masterId)?.has('orchestrator_memory_checkpoint')).toBe(false)
+  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).items).toMatchObject([
+    { title: activity.title, sources: [{ source: 'Codex', reference: activity.turnId }] },
+  ])
+  expect(readdirSync(join(vault, 'short-term'))).toEqual([])
+})
+
 it('accepts a formal DingTalk ticket directly into Codex and continues its original conversation', async () => {
   const codingRoot = join(realpathSync(directory), 'coding')
   const workspace = join(codingRoot, 'fubei-payment- callback')
   const outside = join(realpathSync(directory), 'coding-outside')
   mkdirSync(workspace, { recursive: true })
   mkdirSync(outside)
+  const original = vi.spyOn(codexHistory, 'localCodexTerminalTurn').mockImplementation(async (_workspace, _thread, turn) =>
+    ({ status: 'completed', final: turn === 'turn-0' ? '验收检查已运行，等待确认目标环境结果。' : '尚缺生产复测任务号' }))
   const threadId = '61c4102d-7e8a-4bbb-9935-126ec5aee398'
   const launcher = join(directory, 'codex-fixture.mjs')
   const calls = join(directory, 'codex-calls.jsonl')
@@ -743,10 +805,10 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
         let requests = []
         try { requests = readFileSync(file, 'utf8').trim().split('\\n').map(JSON.parse) } catch {}
         value = { thread: { id: threadId, hostId:'local', cwd: workspace, status: {type:'idle'} },
-          turns: requests.map(({prompt}, i) => ({id: 'turn-' + i, status:'completed', items:[
+          turns: requests.map(({prompt}, i) => ({id: 'turn-' + i, status: i === 2 ? 'failed' : 'completed', items:[
             {type:'userMessage',content:[{text:prompt}]},
-            {type:'agentMessage',phase:'final_answer',text:'DSH_RESULT ' + JSON.stringify(i === 0 ? {outcome:'completed',summary:'核验完成',evidence:['测试结果已读回']}
-              : {outcome:'blocked',summary:'尚缺生产复测任务号',evidence:[]})}
+            {type:'agentMessage',phase:'final_answer',text: i === 0 ? '验收检查已运行，等待确认目标环境结果。'
+              : 'DSH_RESULT ' + JSON.stringify({outcome:'completed',summary:'尚缺生产复测任务号',evidence:{ task: 'fixture' }})}
           ]})) }
       }
       result(id,{content:[],structuredContent:value})
@@ -754,7 +816,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   `
   writeFileSync(launcher, code)
   const vault = join(directory, 'memory-vault')
-  for (const name of ['.obsidian', 'short-term/tasks', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
+  for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
   writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
   const conversationNote = (conversationId: string) =>
     join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
@@ -771,6 +833,9 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
     addressed: 'direct', text: '私聊记录' }))).toBe('stored')
   const initial = dingTalkMessage('codex-direct')
   const triggerId = key('dingtalk', initial.conversationId, initial.messageId)
+  const contextMessage = dingTalkMessage('routing-context', { addressed: undefined,
+    at: new Date(Date.parse(from) - 1000).toISOString(), text: '口播生成已关闭推理，featureId 已接入' })
+  expect(runtime.receiveDingTalk(contextMessage)).toBe('stored')
   const { addressed: _, ...ordinary } = initial
   expect(runtime.receiveDingTalk(ordinary)).toBe('stored')
   await runtime.idle()
@@ -778,6 +843,8 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(existsSync(conversationNote('private-chat'))).toBe(false)
   expect(runtime.store.triggers.get(triggerId)).not.toHaveProperty('addressed')
   expect(runtime.engine.candidate(triggerId)).toBeUndefined()
+  expect(runtime.store.triggers.disposition(triggerId)).toMatchObject({ recordedOnly: true, fanout: [] })
+  expect(runtime.store.read.dingTalkConversation('pilot-chat', 4)).toContainEqual(expect.objectContaining({ id: triggerId }))
   expect(runtime.store.tickets.list()).toHaveLength(0)
   expect(runtime.store.read.dingTalkConversation('busy-group', 3)).toHaveLength(3)
   mkdirSync(join(vault, 'short-term/conversations'))
@@ -795,47 +862,100 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(runtime.receiveDingTalk(ordinary)).toBe('duplicate')
   await runtime.idle()
   expect(runtime.engine.candidate(triggerId)?.strength).toBe('explicit')
+  expect(runtime.store.triggers.disposition(triggerId)).not.toHaveProperty('recordedOnly')
+  expect(await runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: triggerId })).toMatchObject({
+    preceding_messages: [{ message_id: 'routing-context', text: contextMessage.text }],
+  })
   const memory = await runTool(runtime.masterId, 'orchestrator_matters', {})
-  const privateEvidence = (memory.evidence as { id: string; reference: string }[]).find(item => item.reference === 'private')
-  expect(privateEvidence).toBeDefined()
+  expect(memory.evidence).toEqual([])
   expect(runtime.store.tickets.list()).toHaveLength(0)
-  await runTool(runtime.masterId, 'orchestrator_matter_update', { evidence_id: privateEvidence!.id, title: '单聊协调测试',
-    background: '使用单聊协调测试', progress: '同事准备测试', next: '等结果', action: 'wait', reason: '同事在处理' })
-  await runtime.effects.idle('matter-memory-project')
-  expect(readFileSync(join(vault, 'short-term/当前事项.md'), 'utf8')).toContain('单聊协调测试')
+  expect(existsSync(join(vault, 'short-term/当前事项.md'))).toBe(false)
   expect(await runTool(runtime.masterId, 'orchestrator_codex_projects', { trigger_id: triggerId }))
     .toEqual({ projects: [{ path: workspace, label: 'Fixture' }] })
   const decided = await route({ kind: 'accept', trigger_id: triggerId, codex_workspace: workspace,
-    title: '测试 Codex 发布验收', acknowledgement: '核对 Codex 项目并检查证据。' })
+    title: '测试 Codex 发布验收', acknowledgement: '核对 Codex 项目并检查证据。',
+    memory_progress: '待核对发布证据', memory_next: '检查验收结果' })
   const ticketId = (decided.ticket as { ticket_id: string }).ticket_id
-  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ executionTarget: 'codex', ended: { outcome: 'completed' } })
-  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({ hifox: null, codex: { workspace, threadId, turnId: 'turn-0' } })
+  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).items).toMatchObject([
+    { ticketId, progress: '待核对发布证据', next: '检查验收结果' },
+  ])
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ executionTarget: 'codex',
+    assignments: [{ report: { state: 'review', summary: expect.stringContaining('验收检查已运行，等待确认目标环境结果。') } }] })
+  expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
+  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({ hifox: null, codex: { workspace, threadId, turnId: 'turn-0', state: 'review' } })
+  const legacy = runtime.store.tickets.get(ticketId)!
+  legacy.assignments[0]!.report!.state = 'blocked'
+  runtime.store.tickets.save(legacy)
+  runtime.store.db.prepare("UPDATE codex_ticket_binding SET value = json_remove(value, '$.reviewChecked', '$.acceptanceTurn') WHERE ticket = ?").run(ticketId)
+  await restart(machine)
+  await runtime.ready
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticketId)?.assignments[0]?.report?.state).toBe('review')
+  const originalReads = original.mock.calls.length
+  await restart(machine)
+  await runtime.ready
+  await runtime.idle()
+  expect(runtime.effects.pending('codex-acceptance')).toBe(false)
+  expect(original.mock.calls).toHaveLength(originalReads)
+  expect(readFileSync(calls, 'utf8').trim().split('\n')).toHaveLength(1)
   const followup = dingTalkMessage('codex-continue', { replyToMessageId: initial.messageId, text: '继续核对另一个样本。' })
   const { addressed: _mention, ...ordinaryFollowup } = followup
   expect(runtime.receiveDingTalk(ordinaryFollowup)).toBe('stored')
+  await runtime.idle()
+  const followupId = key('dingtalk', followup.conversationId, followup.messageId)
+  expect(runtime.store.triggers.disposition(followupId)).toMatchObject({ fanout: [ticketId] })
+  expect(runtime.engine.candidate(followupId)).toBeUndefined()
+  expect(deliveries.mock.calls.some(([delivery]) => delivery.text.includes('"kind":"follow_up"') && delivery.text.includes(followupId))).toBe(false)
   expect(runtime.receiveDingTalk(followup)).toBe('stored')
   expect(runtime.receiveDingTalk(followup)).toBe('duplicate')
   await runtime.idle()
-  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ assignments: [{ state: 'ended' }, { report: { state: 'blocked' } }] })
+  expect(runtime.store.tickets.get(ticketId)).toMatchObject({ assignments: [{ report: { state: 'review' } }] })
   expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
-  const taskPath = join(vault, 'short-term/tasks', `${ticketId}.md`)
-  expect(readFileSync(taskPath, 'utf8').match(/继续核对另一个样本/g)).toHaveLength(1)
-  const workingNote = await runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId })
-  await runTool(runtime.masterId, 'orchestrator_memory_checkpoint', {
-    ticket_id: ticketId, input_revision: workingNote.input_revision, note_revision: workingNote.note_revision,
-    note: { recent: ['人工保留的事实'], hypotheses: [], pending: ['等待原回执'], next: '核对原委派' },
-  })
-  const progress = dingTalkMessage('codex-progress', { addressed: undefined, text: '测试 Codex 发布验收：构建通过，等待生产窗口' })
-  expect(runtime.receiveDingTalk(progress)).toBe('stored')
-  expect(runtime.receiveDingTalk(progress)).toBe('duplicate')
-  expect(runtime.receiveDingTalk({ ...progress, conversationId: 'another-group', text: '测试 Codex 发布验收：外群无关反馈' })).toBe('stored')
+  for (const [id, overrides] of [
+    ['id-only', { text: `工单 ${ticketId} 再看看` }],
+    ['future-test', { text: `工单 ${ticketId} 是否测试通过？` }],
+    ['other-conversation', { conversationId: 'busy-group', text: `工单 ${ticketId} 复测通过` }],
+    ['waiting-result', { text: `工单 ${ticketId} 复测通过` }],
+  ] as const) {
+    const message = dingTalkMessage(id, { addressed: undefined, at: new Date().toISOString(), ...overrides })
+    const inputId = key('dingtalk', message.conversationId, message.messageId)
+    expect(runtime.receiveDingTalk(message)).toBe('stored')
+    await runtime.idle()
+    if (id === 'waiting-result') {
+      expect(runtime.engine.candidate(inputId)?.strength).toBe('inferred')
+      expect(runtime.store.triggers.disposition(inputId)).toMatchObject({ fanout: [] })
+      expect(deliveries.mock.calls.some(([delivery]) => delivery.text.includes(inputId) && delivery.text.includes('"result_for_ticket"'))).toBe(true)
+    } else {
+      expect(runtime.engine.candidate(inputId)).toBeUndefined()
+      expect(runtime.store.triggers.disposition(inputId)).toMatchObject({ recordedOnly: true, fanout: [] })
+    }
+  }
+  const directFollowup = dingTalkMessage('unquoted-direct-followup', { addressed: 'direct',
+    at: new Date().toISOString(), text: '检查刚才样本的生成结果。' })
+  const directFollowupId = key('dingtalk', directFollowup.conversationId, directFollowup.messageId)
+  expect(runtime.receiveDingTalk(directFollowup)).toBe('stored')
   await runtime.idle()
-  const synchronized = readFileSync(taskPath, 'utf8')
-  expect(synchronized).toContain('人工保留的事实')
-  expect(synchronized).toContain('等待原回执')
-  expect(synchronized).not.toContain('外群无关反馈')
-  expect(synchronized.match(/构建通过，等待生产窗口/g)).toHaveLength(1)
-  expect(synchronized).toContain('同会话线索')
+  expect(deliveries.mock.calls.some(([delivery]) => delivery.text.includes(directFollowupId)
+    && delivery.text.includes('"open_dingtalk_work"') && delivery.text.includes(ticketId))).toBe(true)
+  expect(await runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: directFollowupId })).toMatchObject({
+    open_dingtalk_work: [{ ticket_id: ticketId, same_conversation: true, same_requester: true, source_request: `trigger/${triggerId}` }],
+  })
+  const separate = { kind: 'accept', trigger_id: directFollowupId, codex_workspace: workspace,
+    title: '检查样本生成', acknowledgement: '核对刚才样本的生成结果。' }
+  await expect(route(separate)).rejects.toThrow('Review the current open DingTalk work')
+  await expect(route({ ...separate, reviewed_ticket_ids: ['stale-ticket'], reason: '检查结果' }))
+    .rejects.toThrow('Review the current open DingTalk work')
+  const directThread = runtime.engine.candidate(directFollowupId)!.thread.key
+  await expect(route({ kind: 'attach', trigger_id: directFollowupId, ticket_id: ticketId }))
+    .rejects.toThrow('verified message thread')
+  expect(await route({ kind: 'attach', trigger_id: directFollowupId, ticket_id: ticketId,
+    note: '核对上一步处理的同一个样本。' })).toMatchObject({ ticket: { ticket_id: ticketId } })
+  expect(runtime.store.threads.get(directThread)?.subscriptions).toEqual([])
+  expect(runtime.store.triggers.disposition(directFollowupId)?.fanout).toEqual([ticketId])
+  expect(runtime.store.tickets.list()).toHaveLength(1)
+  expect(runtime.store.tickets.get(ticketId)?.assignments.at(-1)?.report?.state).toBe('failed')
+  await expect(route({ kind: 'attach', trigger_id: directFollowupId, ticket_id: ticketId,
+    note: '核对上一步处理的同一个样本。' })).rejects.toThrow('verified message thread')
   const poll = (messageId: string, text: string, senderId = initial.senderId) => {
     const id = key('dingtalk', initial.conversationId, messageId)
     const at = new Date().toISOString()
@@ -852,30 +972,14 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   await runtime.idle()
   expect(deliveries.mock.calls.some(([delivery]) => /\[Current matters\]|\[Task Run · DingTalk memory\]/u.test(delivery.text))).toBe(false)
   expect(runtime.effects.pending('matter-memory-review', 'current')).toBe(true)
-  expect(readFileSync(taskPath, 'utf8')).toContain('消息 codex-pulled')
-  expect(await runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId }))
-    .toMatchObject({ polling_evidence: [{ id: proof, signal: 'progress', text: evidence }] })
+  expect(runtime.store.read.dingTalkPulledProgress(ticketId, 8)).toMatchObject([{ id: proof, text: evidence }])
   expect(await applyMemory(proof, 'close')).toEqual({ result: 'ineligible' })
-  const matterProgress = await runTool(runtime.masterId, 'orchestrator_matters', {})
-  const reviewed = (matterProgress.evidence as { id: string; reference: string }[]).find(item => item.reference === 'codex-pulled')
-  expect(reviewed).toBeDefined()
-  const update = { evidence_id: reviewed!.id, title: '核对发布', background: '需核对生产复测',
-    progress: evidence, next: '核对验收任务号', action: 'act', reason: '已有复测任务号', advance_ticket_id: ticketId }
-  expect(await runTool(runtime.masterId, 'orchestrator_matter_update', update)).toMatchObject({ execution: 'queued' })
-  await expect(runTool(runtime.masterId, 'orchestrator_matter_update', update)).rejects.toThrow('already reviewed')
+  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).evidence).toEqual([])
+  expect(await applyMemory(proof, 'continue')).toEqual({ result: 'continued' })
   expect(await applyMemory(proof, 'continue')).toEqual({ result: 'already_received' })
   expect(runtime.receiveDingTalk(dingTalkMessage('codex-pulled', { addressed: undefined, text: evidence }))).toBe('duplicate')
   await runtime.idle()
-  const directEvidence = dingTalkMessage('matter-direct-proof', { addressed: 'direct',
-    at: new Date().toISOString(), text: '第二笔复测任务号是验收-43。' })
-  expect(runtime.receiveDingTalk(directEvidence)).toBe('stored')
-  const currentMatter = await runTool(runtime.masterId, 'orchestrator_matters', {})
-  const directProof = (currentMatter.evidence as { id: string; reference: string }[])
-    .find(item => item.reference === directEvidence.messageId)
-  expect(directProof).toBeDefined()
-  expect(await runTool(runtime.masterId, 'orchestrator_matter_update', { ...update,
-    evidence_id: directProof!.id, progress: directEvidence.text })).toMatchObject({ execution: 'queued' })
-  await runtime.idle()
+  expect(new MatterMemory(runtime.store).list().filter(note => note.ticketId === ticketId)).toHaveLength(1)
   const confirmation = '我确认了，正式成功了'
   const otherId = poll('different-requester', confirmation, 'different-sender')
   const completionId = poll('codex-confirm', confirmation)
@@ -884,66 +988,122 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(await applyMemory(completionId, 'close')).toEqual({ result: 'closed' })
   await runtime.idle()
   expect(runtime.store.tickets.get(ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'completed' },
-    requesterCompletion: { triggerId: completionId, text: confirmation, evidenceGaps: '尚缺生产复测任务号' } })
+    requesterCompletion: { triggerId: completionId, text: confirmation, evidenceGaps: expect.stringContaining('尚缺生产复测任务号') } })
   expect(await runTool(runtime.masterId, 'orchestrator_trigger_requeue', { trigger_id: completionId })).toMatchObject({ queued: false })
   expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({
     requesterCompletion: { text: confirmation }, codex: { threadId, state: 'completed', turnId: 'turn-3' },
   })
-  expect(existsSync(taskPath)).toBe(false)
+  expect(existsSync(join(vault, 'short-term/当前事项.md'))).toBe(false)
   const writes = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
-  expect(writes.map(write => write.name)).toEqual(['start_codex_thread', 'send_to_codex_thread', 'send_to_codex_thread', 'send_to_codex_thread'])
+  expect(writes.map(write => write.name)).toEqual(['start_codex_thread', 'send_to_codex_thread', 'send_to_codex_thread',
+    'send_to_codex_thread'])
+  expect(original.mock.calls.map(call => call[2])).toContain('turn-3')
+  expect(writes[0].prompt).not.toContain('DSH_RESULT')
   expect(writes[1].prompt).toContain('继续核对另一个样本。')
-  expect(writes[2].prompt).toContain('验收-42')
-  expect(writes[3].prompt).toContain('验收-43')
-  const batchReview = vi.spyOn(DreamingAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
-    const batch = pack as { evidence: { id: string; reference: string }[] }
-    const first = batch.evidence.find(item => item.reference === 'review-context')
-    const second = batch.evidence.find(item => item.reference === 'review-progress')
-    expect(first).toBeDefined()
-    expect(second).toBeDefined()
-    const fields = { kind: 'update' as const, title: '外部验收跟踪', background: '同事负责验收',
-      progress: '等待验收', action: 'wait' as const, next: '等待验收结果', reason: '无需重复执行' }
-    return { decisions: batch.evidence.map(item => item.id === first?.id ? { ...fields, evidence_id: item.id }
-      : item.id === second?.id ? { ...fields, evidence_id: item.id, same_as_evidence_id: first!.id, progress: '同事已开始验收' }
-      : { kind: 'ignore', evidence_id: item.id }) }
+  expect(writes[2].prompt).toContain('检查刚才样本的生成结果。')
+  expect(writes[3].prompt).toContain('验收-42')
+
+  original.mockResolvedValueOnce({ status: 'completed', items: [
+    { type: 'CommandExecution', id: 'verified-test', command: 'pnpm test', status: 'completed',
+      exit_code: 0, aggregated_output: '2 tests passed' },
+  ] })
+  const explicitTest = dingTalkMessage('auto-accept-test', { text: '运行 `pnpm test`' })
+  expect(runtime.receiveDingTalk(explicitTest)).toBe('stored')
+  await runtime.idle()
+  const automated = await route({ kind: 'accept', trigger_id: key('dingtalk', explicitTest.conversationId, explicitTest.messageId),
+    codex_workspace: workspace, title: '运行测试', acknowledgement: '运行项目测试并查看结果。' })
+  const automatedId = (automated.ticket as { ticket_id: string }).ticket_id
+  await runtime.effects.idle('codex-acceptance')
+  expect(runtime.store.tickets.get(automatedId)).toMatchObject({ ended: { by: 'executor', outcome: 'completed' },
+    assignments: [{ report: { state: 'ready', summary: expect.stringContaining('自动验收通过') } }] })
+
+  const review = vi.spyOn(DreamingAgent.prototype, 'reviewAcceptance').mockImplementationOnce(async (_model, input) => ({
+    outcome: 'pass', reason: '原任务数量已由只读查询复核。',
+    checks: [{ requestId: input.requests[0]!.id, requirement: '检查任务共有 20 条', evidenceId: 'native-query',
+      quote: 'Task 42 contains 20 entries' }],
+  }))
+  original.mockResolvedValueOnce({ status: 'completed', items: [
+    { type: 'McpToolCall', id: 'native-query', tool: 'read_task', readOnlyHint: true, status: 'completed',
+      result: { content: [{ type: 'text', text: 'Task 42 contains 20 entries' }] } },
+  ] })
+  const evidenceReview = dingTalkMessage('auto-accept-evidence', { text: '检查任务共有 20 条' })
+  expect(runtime.receiveDingTalk(evidenceReview)).toBe('stored')
+  await runtime.idle()
+  const result = await route({ kind: 'accept', trigger_id: key('dingtalk', evidenceReview.conversationId, evidenceReview.messageId),
+    codex_workspace: workspace, title: '核对任务数量', acknowledgement: '检查任务中是否有 20 条记录。' })
+  const reviewId = (result.ticket as { ticket_id: string }).ticket_id
+  await runtime.effects.idle('codex-acceptance')
+  expect(review).toHaveBeenCalledTimes(1)
+  expect(runtime.store.tickets.get(reviewId)).toMatchObject({ ended: { outcome: 'completed' },
+    assignments: [{ report: { state: 'ready', summary: expect.stringContaining('Task 42 contains 20 entries') } }] })
+
+})
+
+it('calibrates existing SQLite notes once at 02:00 Beijing time and leaves daytime messages out', async () => {
+  const before = Date.parse('2027-01-02T17:59:00Z')
+  const time = vi.spyOn(Date, 'now').mockReturnValue(before)
+  await restart({})
+  await runtime.ready
+  const memory = new MatterMemory(runtime.store)
+  const receipt = { source: 'DingTalk' as const, group: 'cleanup-fixture', reference: 'done',
+    at: new Date(before).toISOString(), content: '验收完成，确认测试环境可用' }
+  memory.observe('cleanup-done', receipt)
+  const finished = memory.save({ evidence_id: 'cleanup-done', title: '已验收样本',
+    background: '', progress: receipt.content, next: '', action: 'none', reason: '' })
+  memory.observe('cleanup-close', { ...receipt, reference: 'confirmed' })
+  memory.close(finished, 'cleanup-close')
+  const review = vi.spyOn(DreamingAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
+    const input = pack as { evidence: unknown[]; cleanup: { id: string }[] }
+    expect(input.evidence).toEqual([])
+    expect(input.cleanup.map(item => item.id)).toEqual([finished])
+    return { decisions: [], cleanup: [{ kind: 'discard', id: finished }] }
   })
-  const moment = Date.now()
-  for (const [id, offset, text] of [['review-context', 0, '另一个功能准备验收'], ['review-progress', 1, '同事已开始验收']] as const) {
-    expect(runtime.receiveDingTalk(dingTalkMessage(id, { conversationId: 'private-chat', addressed: 'direct',
-      at: new Date(moment + offset).toISOString(), text }))).toBe('stored')
-  }
-  vi.spyOn(agents.get(runtime.masterId)!.session, 'requestHeader').mockReturnValue({
-    config: { provider: 'deepseek-account', model: 'deepseek-flash' },
-  })
-  vi.spyOn(Date, 'now').mockReturnValue(moment + 31_000)
+  runtime.effects.enqueue('matter-memory-review', 'current', {})
   await runtime.effects.idle('matter-memory-review')
-  await runtime.effects.idle('matter-memory-project')
-  expect(batchReview).toHaveBeenCalledTimes(1)
-  expect(batchReview.mock.calls[0]?.[0]).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash' })
-  const snapshot = await runTool(runtime.masterId, 'orchestrator_matters', {})
-  const saved = (snapshot.items as { title: string; progress: string; sources: unknown[] }[]).filter(item => item.title === '外部验收跟踪')
-  expect(saved).toMatchObject([{ progress: '同事已开始验收', sources: [expect.any(Object), expect.any(Object)] }])
+  expect(review).not.toHaveBeenCalled()
+  time.mockReturnValue(before + 61_000)
+  await runtime.effects.idle('matter-memory-review')
+  expect(review).toHaveBeenCalledTimes(1)
+  expect(memory.read([], finished).items).toEqual([])
+  runtime.effects.enqueue('matter-memory-review', 'current', {})
+  await runtime.effects.idle('matter-memory-review')
+  expect(review).toHaveBeenCalledTimes(1)
+})
+
+it('moves a legacy daytime review to the next 02:00 slot on first startup', async () => {
+  const now = Date.parse('2027-01-03T05:00:00Z')
+  vi.spyOn(Date, 'now').mockReturnValue(now)
+  runtime.store.delete('matter-review-schedule:finished')
+  runtime.store.delete('matter-review-schedule:running')
+  runtime.effects.enqueue('matter-memory-review', 'current', {})
+  await restart()
+  await runtime.ready
+  await runtime.effects.idle('matter-memory-review')
+  expect(runtime.store.db.prepare("SELECT due, attempts FROM effect WHERE kind = 'matter-memory-review'").get())
+    .toMatchObject({ due: Date.parse('2027-01-03T18:00:00Z'), attempts: 0 })
+})
+
+it('shows the SQLite ticket note on the overview without an Obsidian vault', async () => {
+  const remote = fakeHiFox()
+  await restart({}, {}, remote.pilot)
+  await runtime.ready
+  const ticketId = await acceptPilot()
+  expect((await api('GET', 'overview')).body).toMatchObject({
+    ticketNotes: [{ id: ticketId, title: '测试环境排障', sources: [{ source: 'DingTalk', reference: 'original' }] }],
+  })
+  const legacy = new MatterMemory(runtime.store)
+  expect(legacy.list().filter(item => item.ticketId === ticketId)).toHaveLength(1)
 })
 
 describe('DingTalk HiFox pilot', () => {
-  it('uses a dedicated Obsidian vault for checkpoint, resume, close and long-term recall', async () => {
+  it('uses a dedicated Obsidian vault for verified long-term recall', async () => {
     const vault = join(directory, 'memory-vault')
-    for (const name of ['.obsidian', 'short-term/tasks', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
+    for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
     writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
     const remote = fakeHiFox()
     await restart({ memoryVaultPath: vault }, {}, remote.pilot)
     await runtime.ready
     const ticketId = await acceptPilot()
-    const file = join(vault, 'short-term/tasks', `${ticketId}.md`)
-    expect(readFileSync(file, 'utf8')).toContain('测试环境排障')
-    const readNote = () => runTool(runtime.masterId, 'orchestrator_memory_task', { ticket_id: ticketId })
-    const current = await readNote()
-    const save = () => runTool(runtime.masterId, 'orchestrator_memory_checkpoint', {
-      ticket_id: ticketId, input_revision: current.input_revision, note_revision: current.note_revision,
-      note: { recent: ['修订已验证'], hypotheses: ['可能正在重跑'], pending: ['等待原回执'], next: '核对原委派' },
-    })
-    expect(await save()).toMatchObject({ saved: true, stale: false })
-    await expect(save()).rejects.toThrow('Task note changed')
     const lesson = { stages: ['verification'], trigger: '恢复与修复', conditions: ['同时要求两个结果'],
       action: '分别收集恢复与修复的证据', verify: '两份证据均匹配当前输入' }
     const remember = () => runTool(runtime.masterId, 'orchestrator_memory_remember', { ticket_id: ticketId, lesson })
@@ -951,12 +1111,10 @@ describe('DingTalk HiFox pilot', () => {
 
     await restart({ memoryVaultPath: vault }, {}, remote.pilot)
     await runtime.ready
-    expect(await readNote()).toMatchObject({ stale: false, note: expect.stringContaining('等待原回执') })
     remote.finish(0)
     await advancePilot()
-    await runtime.effects.idle('obsidian-memory')
     expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(existsSync(file)).toBe(false)
+    expect(readdirSync(join(vault, 'short-term'))).toEqual([])
 
     expect(await remember()).toMatchObject({ created: true })
     expect(await remember()).toMatchObject({ created: false })

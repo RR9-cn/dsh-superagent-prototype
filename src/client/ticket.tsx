@@ -117,7 +117,8 @@ export function TicketPage({ id }: { id: string }) {
   const { legacy } = data.basis
   const undelivered = data.inputs.filter(input => !input.delivered)
   const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.summary)
-  const failed = data.stage === 'person' && data.action === 'failed'
+  const failed = data.stage === 'person' && (data.action === 'failed' || data.action === 'acceptance_failed')
+  const acceptanceFailed = data.stage === 'person' && data.action === 'acceptance_failed'
   const opening = data.threads.find(thread => thread.url)
   const ended = data.ended && (() => {
     const outcome = valueLabel(t, 'outcome', data.ended.outcome), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
@@ -155,7 +156,8 @@ export function TicketPage({ id }: { id: string }) {
       </div>}</div>}
     {/* Ordinary progress stays in the Session/Channels; only a report that halted work (blocked/failed) is shown here. */}
     {data.actions.retry && data.summary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>
-      <span className="dt-banner-label">{t(failed ? 'failedPrefix' : 'blockedPrefix')}</span>{data.summary}
+      <span className="dt-banner-label">{t(acceptanceFailed ? 'acceptanceFailedPrefix' : failed ? 'failedPrefix' : 'blockedPrefix')}</span>
+      {acceptanceFailed ? data.summary.replace(/^自动验收未通过\n/, '') : data.summary}
     </p>}
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}

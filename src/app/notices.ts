@@ -6,6 +6,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
 import type { Store } from './store.ts'
 import { ticketCard } from './cards.ts'
+import { DINGTALK } from '../sources/dingtalk.ts'
 
 /**
  * A background notice tuple for the main Session: `[name, value, summary]`, where `name` is the coalescing key in
@@ -86,7 +87,7 @@ const FOLLOWUP_NOTE = 'Its ticket\'s worker has it and decides; act only if the 
 export function followupNotice(store: Store, sources: SourceRegistry, triggerId: string): Relay | undefined {
   const trigger = store.triggers.get(triggerId)
   const disposition = store.triggers.disposition(triggerId)
-  if (!trigger || !followupOwners(trigger, store).length) return undefined
+  if (!trigger || (trigger.source === DINGTALK && !trigger.addressed) || !followupOwners(trigger, store).length) return undefined
   const tickets = disposition!.fanout.flatMap(id => {
     const ticket = store.tickets.get(id)
     const context = disposition!.context?.includes(id) ? { context: true } : {}

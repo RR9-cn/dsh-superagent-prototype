@@ -12,9 +12,12 @@ final class MateState {
     var quiet = UserDefaults.standard.bool(forKey: "quiet")
     var showsCompanion = UserDefaults.standard.object(forKey: "showsCompanion") as? Bool ?? true
     var showsNotes = UserDefaults.standard.object(forKey: "showsDesktopNotes") as? Bool ?? true
+    var acceptingReviews: Set<String> = []
+    var failedReviews: [String: Date] = [:]
 
     var attention: [Ticket] { feed.tickets.filter { $0.stage == .person } }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
+    var reviews: [Ticket] { feed.tickets.filter(\.awaitsReview) }
 }
 
 private final class MatePanel: NSPanel {
@@ -24,7 +27,7 @@ private final class MatePanel: NSPanel {
 
 @main
 @MainActor
-final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let model = MateState()
     private let client = DSHClient(endpointFile: {
         if let path = ProcessInfo.processInfo.environment["MATE_ENDPOINT_FILE"] { return URL(fileURLWithPath: path) }
@@ -36,8 +39,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var companion: NSPanel?
     private var detailWindow: NSPanel?
     private var bubble: NSPanel?
-    private var noteWindows: [String: (ticket: Ticket, panel: NSPanel)] = [:]
-    private var takenNotes = UserDefaults.standard.stringArray(forKey: "takenDesktopNotes") ?? []
+    private var noteWindows: [String: NSPanel] = [:]
     private var polling: Task<Void, Never>?
     private var detailRequest: Task<Void, Never>?
     private var dismissNotice: Task<Void, Never>?
@@ -141,6 +143,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let presented, current[presented.id] != presented.noticeKey { clearNotice() }
             previous = current
             model.feed = feed
+            let reviews = Dictionary(uniqueKeysWithValues: model.reviews.map { ($0.id, $0.updatedAt) })
+            model.acceptingReviews.formIntersection(reviews.keys)
+            model.failedReviews = model.failedReviews.filter { reviews[$0.key] == $0.value }
             model.connected = true
             syncNotes()
             if let selected = model.selected, let fresh = tickets.first(where: { $0.id == selected.id }), fresh != selected {
@@ -186,55 +191,97 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         placeNotes()
     }
 
+    private func defaultNoteOrigin(_ index: Int, on screen: NSScreen) -> NSPoint {
+        let desktop = screen.visibleFrame
+        let rows = max(1, Int((desktop.height - 62 + 8) / (TicketNoteView.height + 8)))
+        let column = index / rows
+        let row = index % rows
+        return NSPoint(x: max(desktop.minX + 16, desktop.maxX - TicketNoteView.width - 24
+                              - CGFloat(column) * (TicketNoteView.width + 8)),
+                       y: max(desktop.minY + 16, desktop.maxY - TicketNoteView.height - 34
+                              - CGFloat(row) * (TicketNoteView.height + 8)))
+    }
+
+    private func noteOrigin(_ id: String, index: Int) -> NSPoint? {
+        guard let first = NSScreen.screens.first else { return nil }
+        guard let saved = UserDefaults.standard.string(forKey: "notePosition.\(id)") else {
+            return defaultNoteOrigin(index, on: first)
+        }
+        let point = NSPointFromString(saved)
+        let center = NSPoint(x: point.x + TicketNoteView.width / 2, y: point.y + TicketNoteView.height / 2)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else {
+            return defaultNoteOrigin(index, on: first)
+        }
+        let desktop = screen.visibleFrame
+        return NSPoint(x: min(max(point.x, desktop.minX + 8), max(desktop.minX + 8, desktop.maxX - TicketNoteView.width - 8)),
+                       y: min(max(point.y, desktop.minY + 8), max(desktop.minY + 8, desktop.maxY - TicketNoteView.height - 8)))
+    }
+
     private func placeNotes() {
-        guard let desktop = NSScreen.screens.first?.visibleFrame else { return }
-        for (index, ticket) in pinnedTickets.enumerated() {
-            guard let panel = noteWindows[ticket.id]?.panel else { continue }
-            panel.setFrameOrigin(NSPoint(
-                x: max(desktop.minX + 20, desktop.maxX - panel.frame.width - 124),
-                y: desktop.maxY - panel.frame.height - 34 - CGFloat(index) * (panel.frame.height + 8)
-            ))
+        for (index, ticket) in model.attention.enumerated() {
+            guard let panel = noteWindows[ticket.id], let origin = noteOrigin(ticket.id, index: index),
+                  panel.frame.origin != origin else { continue }
+            panel.setFrameOrigin(origin)
         }
     }
 
-    private var pinnedTickets: [Ticket] {
-        guard model.showsNotes else { return [] }
-        return Array(model.feed.results.prefix(2)).filter { !takenNotes.contains(noteKey($0)) }
-    }
-
-    private func noteKey(_ ticket: Ticket) -> String {
-        "\(ticket.id)/\((ticket.endedAt ?? ticket.updatedAt).timeIntervalSince1970)"
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel,
+              let id = noteWindows.first(where: { $0.value === panel })?.key else { return }
+        UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: "notePosition.\(id)")
     }
 
     private func syncNotes() {
-        let tickets = pinnedTickets
-        let ids = Set(tickets.map(\.id))
-        for id in Array(noteWindows.keys) where !ids.contains(id) {
-            noteWindows.removeValue(forKey: id)?.panel.orderOut(nil)
+        let current = Set(model.attention.map(\.id))
+        for id in noteWindows.keys.filter({ !current.contains($0) }) {
+            noteWindows.removeValue(forKey: id)?.close()
         }
-        for ticket in tickets where noteWindows[ticket.id]?.ticket != ticket {
-            let panel = noteWindows[ticket.id]?.panel ?? floating(size: NSSize(width: 236, height: 126), interactive: false)
-            panel.title = "成果便签 · \(ticket.title)"
-            panel.isFloatingPanel = false
-            panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
-            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            panel.contentView = NSHostingView(rootView: DesktopNoteView(ticket: ticket) { [weak self] in
-                self?.takeNote(ticket)
-            })
-            noteWindows[ticket.id] = (ticket, panel)
+        guard model.showsNotes else {
+            for panel in noteWindows.values { panel.orderOut(nil) }
+            return
         }
-        placeNotes()
-        for ticket in tickets {
-            if let panel = noteWindows[ticket.id]?.panel, !panel.isVisible { panel.orderFrontRegardless() }
+        let level: NSWindow.Level = model.quiet
+            ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+            : .floating
+        for (index, ticket) in model.attention.enumerated() {
+            let panel: NSPanel
+            if let existing = noteWindows[ticket.id] {
+                panel = existing
+            } else {
+                panel = floating(size: NSSize(width: TicketNoteView.width, height: TicketNoteView.height), interactive: false)
+                panel.title = "Mate 工单便签 · \(ticket.title)"
+                panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+                let view = NSHostingView(rootView: TicketNoteView(model: model, ticketId: ticket.id,
+                    open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) }))
+                view.sizingOptions = []
+                panel.contentView = view
+                noteWindows[ticket.id] = panel
+                if let origin = noteOrigin(ticket.id, index: index) { panel.setFrameOrigin(origin) }
+                panel.delegate = self
+            }
+            panel.isFloatingPanel = !model.quiet
+            if panel.level != level { panel.level = level }
+            if !panel.isVisible { panel.orderFrontRegardless() }
+        }
+        if !model.quiet {
+            for ticket in model.attention {
+                pending.removeValue(forKey: ticket.id)
+                if presented?.id == ticket.id { clearNotice() }
+            }
         }
     }
 
-    private func takeNote(_ ticket: Ticket) {
-        takenNotes.append(noteKey(ticket))
-        takenNotes = Array(takenNotes.suffix(64))
-        UserDefaults.standard.set(takenNotes, forKey: "takenDesktopNotes")
-        syncNotes()
-        open(ticket)
+    private func acceptReview(_ ticket: Ticket) {
+        guard model.acceptingReviews.insert(ticket.id).inserted else { return }
+        model.failedReviews.removeValue(forKey: ticket.id)
+        Task {
+            do {
+                try await client.acceptReview(ticket)
+            } catch {
+                model.acceptingReviews.remove(ticket.id)
+                model.failedReviews[ticket.id] = ticket.updatedAt
+            }
+        }
     }
 
     private func open(_ ticket: Ticket) {
@@ -284,9 +331,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if model.quiet {
             if let presented { pending[presented.id] = presented }
             clearNotice()
-        } else {
-            showNextNotice()
         }
+        syncNotes()
+        if !model.quiet { showNextNotice() }
     }
 
     @objc private func toggleNotes() {

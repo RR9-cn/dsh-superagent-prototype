@@ -98,7 +98,7 @@ export class Store implements Repositories {
           if (version === 10) migrateTo11(this)
           if (migrating) retireFeishu(this)
           // Retire obsolete memory projections and follow-ups while retaining original source records.
-          this.db.exec("DELETE FROM effect WHERE kind IN ('codex-followup-memory', 'codex-followup-task', 'obsidian-conversation')")
+          this.db.exec("DELETE FROM effect WHERE kind IN ('codex-followup-memory', 'codex-followup-task', 'obsidian-conversation', 'obsidian-memory')")
           this.db.prepare(`DELETE FROM effect WHERE kind = 'relay' AND
             (instr(json_extract(value, '$.text'), '[Current matters]') = 1
               OR instr(json_extract(value, '$.text'), '[Task Run · DingTalk memory]') = 1)`).run()
@@ -272,7 +272,7 @@ export class Store implements Repositories {
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
 
-  /** Keeps only the most recent note-only matches for this ticket. */
+  /** Keeps only the most recent eligible DingTalk polling evidence for this ticket. */
   rememberTicketProgress(ticketId: string, trigger: Pick<Trigger, 'id' | 'at'>, limit: number): void {
     this.db.prepare('INSERT OR IGNORE INTO ticket_memory_link (ticket, trigger_id, at) VALUES (?, ?, ?)').run(ticketId, trigger.id, trigger.at)
     this.db.prepare(`DELETE FROM ticket_memory_link WHERE ticket = ? AND trigger_id IN (

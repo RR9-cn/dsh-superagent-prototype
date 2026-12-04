@@ -55,9 +55,10 @@ const mateSVG = (state = 'idle', size = 56) => `<svg class="mate-svg" data-s="${
 
 /* 业务状态到标签的唯一映射:同一个意思在哪里都长一样 */
 const STAGES = {
-  undelivered: ['输入未送达', 'attn', 'failed'], answer: ['等你回答', 'attn', 'why'], review: ['等你评审', 'attn', 'ready'],
-  blocked: ['受阻', 'attn', 'blocked'], failed: ['失败', 'fail', 'failed'], queued: ['排队', '', 'queue'],
-  idle: ['等新消息', 'wait', 'waiting'], working: ['在做', 'work', 'progress'],
+  undelivered: ['输入未送达', 'attn', 'failed'], answer: ['待回答', 'attn', 'why'], review: ['待验收', 'attn', 'ready'],
+  blocked: ['受阻', 'attn', 'blocked'], failed: ['执行失败', 'fail', 'failed'],
+  acceptance_failed: ['验收未通过', 'fail', 'failed'], queued: ['排队中', '', 'queue'],
+  idle: ['等待新触发', 'wait', 'waiting'], working: ['执行中', 'work', 'progress'],
 }
 const JUDGE = { act: ['可推进', 'line-attn'], wait: ['等变化', 'line-wait'], none: ['你在推进', 'line'] }
 const AUTO = { remind: ['只提醒', 1], ask: ['先问我', 2], sayDo: ['先说后做', 3], do: ['直接做', 4] }

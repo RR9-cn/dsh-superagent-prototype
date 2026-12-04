@@ -5,6 +5,7 @@ private let bodyInk = Color(red: 36/255, green: 39/255, blue: 44/255)
 private let paper = Color(red: 251/255, green: 250/255, blue: 248/255)
 private let eyes = Color(red: 242/255, green: 239/255, blue: 232/255)
 private let attention = Color(red: 226/255, green: 104/255, blue: 60/255)
+private let failure = Color(red: 184/255, green: 58/255, blue: 46/255)
 private let work = Color(red: 76/255, green: 154/255, blue: 106/255)
 private let note = Color(red: 246/255, green: 231/255, blue: 168/255)
 
@@ -113,37 +114,105 @@ struct NoticeView: View {
     }
 }
 
-struct DesktopNoteView: View {
-    let ticket: Ticket
-    let open: () -> Void
+struct TicketNoteView: View {
+    static let width: CGFloat = 260
+    static let height: CGFloat = 128
+
+    let model: MateState
+    let ticketId: String
+    let open: (Ticket) -> Void
+    let accept: (Ticket) -> Void
 
     var body: some View {
-        Button(action: open) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(ticket.endedAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
-                        .font(.system(size: 11, design: .monospaced))
-                    Spacer()
-                    Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
+        if let ticket = model.attention.first(where: { $0.id == ticketId }) {
+            DesktopNoteView(ticket: ticket, accepting: model.acceptingReviews.contains(ticket.id),
+                            failed: model.failedReviews[ticket.id] == ticket.updatedAt,
+                            open: { open(ticket) }, accept: { accept(ticket) })
+                .frame(width: Self.width, height: Self.height)
+                .environment(\.colorScheme, .light)
+        }
+    }
+}
+
+private struct NoteDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    }
+
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+}
+
+private struct DesktopNoteView: View {
+    let ticket: Ticket
+    let accepting: Bool
+    let failed: Bool
+    let open: () -> Void
+    let accept: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(bodyInk.opacity(0.65))
+                Spacer()
+                Text(ticket.status)
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .foregroundStyle(.white)
+                    .background(ticket.action == "failed" || ticket.action == "acceptance_failed" ? failure : attention,
+                                in: RoundedRectangle(cornerRadius: 4))
+            }
+            .frame(height: 18)
+            .overlay { NoteDragArea().frame(maxWidth: .infinity, maxHeight: .infinity).help("按住顶部拖动便签") }
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .top) {
+                        Text(ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
+                    }
+                    if !ticket.summary.isEmpty {
+                        Text(ticket.summary).font(.system(size: 11)).lineLimit(1)
+                    }
                 }
-                .foregroundStyle(bodyInk.opacity(0.65))
-                Text(ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                if !ticket.summary.isEmpty {
-                    Text(ticket.summary).font(.system(size: 11)).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("打开工单详情")
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                if failed { Text("验收未完成").font(.system(size: 11)).foregroundStyle(failure) }
+                Spacer()
+                if let codexURL = ticket.codexURL {
+                    Link("打开 Codex", destination: codexURL)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                if ticket.awaitsReview {
+                    Button(action: accept) {
+                        Label(accepting ? "正在验收…" : "完成验收", systemImage: "checkmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .foregroundStyle(.white)
+                            .background(bodyInk, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(accepting)
+                } else {
+                    Button("查看工单", action: open)
+                        .font(.system(size: 11, weight: .medium))
                 }
             }
-            .padding(12)
-            .frame(width: 220, height: 108, alignment: .topLeading)
-            .background(note, in: RoundedRectangle(cornerRadius: 3))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(11)
         .foregroundStyle(bodyInk)
+        .background(note, in: RoundedRectangle(cornerRadius: 2))
         .shadow(color: .black.opacity(0.26), radius: 6, y: 4)
-        .frame(width: 236, height: 126)
-        .accessibilityHint("打开工单并收起便签")
-        .help("打开工单并收起便签")
-        .environment(\.colorScheme, .light)
     }
 }
 

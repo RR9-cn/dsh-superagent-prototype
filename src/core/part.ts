@@ -12,6 +12,8 @@ export interface EngineOptions {
   assessor: Assessor
   executor: Executor
   outbox: Outbox
+  /** Whether to assess an incoming message that has no worker deciding it. Explicit replays are separate. */
+  assessOnIntake?: (trigger: Trigger) => boolean
   requesterConfirmation?: (ticket: Ticket, trigger: Trigger) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string
@@ -45,7 +47,6 @@ export abstract class EnginePart {
     const disposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
     const handbacks = [...disposition.handbacks ?? [], { ticketId, reason, at: this.now() }]
     this.repo.triggers.saveDisposition(trigger.id, { ...disposition, handbacks })
-    this.emit('ticket.progress.changed', { ticketId })
     return decided && !this.owners(trigger).length && this.queueForEval(trigger)
   }
   /** Record that a ticket's worker took a person's message up as within the ticket, by acknowledging or answering it. */

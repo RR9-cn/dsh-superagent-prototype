@@ -114,15 +114,15 @@ export class Tickets extends EnginePart {
     return trigger
   }
   /**
-   * Subscribe a ticket to an attached Trigger's Threads and add the Trigger as an Input, with its note. The ticket's worker
+   * Add the attached Trigger as an Input, with its note, and subscribe the ticket to its Threads by default. The ticket's worker
    * then decides it, as it decides a message that reached the ticket on its own Thread; a worker that does not hold the
    * message as its ticket's takes it as a new Input, which wakes an ended ticket as any attached message does.
    */
-  attach(ticketId: string, trigger: Trigger, note?: string): void {
-    for (const ref of trigger.threads) this.subscribe(ticketId, ref)
+  attach(ticketId: string, trigger: Trigger, note?: string, subscribe = true): void {
+    if (subscribe) for (const ref of trigger.threads) this.subscribe(ticketId, ref)
     // A person's sending it to Eval, which routed it here, is over, and so is the ticket's reading it for context only.
     const current: TriggerDisposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
-    const { context, requeued, ...disposition } = current
+    const { context, requeued, recordedOnly: _recorded, ...disposition } = current
     const followed = context?.filter(id => id !== ticketId)
     this.repo.triggers.saveDisposition(trigger.id, { ...disposition, fanout: [...new Set([...disposition.fanout, ticketId])],
       ...followed?.length ? { context: followed } : {} })
@@ -260,7 +260,6 @@ export class Tickets extends EnginePart {
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket) && !executorNote
     if (!held) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
-    if (input.kind === 'trigger' && !input.context) this.emit('ticket.progress.changed', { ticketId: ticket.id })
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)

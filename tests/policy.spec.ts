@@ -5,6 +5,7 @@ import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
+import { dingTalkKind } from '../src/sources/dingtalk.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 const MEMBER = 'ou_alice'
@@ -52,6 +53,21 @@ describe('source scope', () => {
   })
 })
 describe('gate', () => {
+  it('admits ordinary DingTalk messages from any sender in a listened conversation with no sender list', () => {
+    const settings = SettingsSchema.parse({ eval: { mode: 'observe' } })
+    const sources = new SourceRegistry(() => settings)
+    sources.register(dingTalkKind({ conversationId: 'team' }, async () => 'gone'))
+    const policy = settingsPolicy(settings, sources)
+    const message: Trigger = {
+      ...inbox('anyone'), source: 'dingtalk', actor: { source: 'dingtalk', id: 'anyone' },
+      meta: { conversationId: 'team', messageId: 'm', senderId: 'anyone', threadRootId: 'm' },
+    }
+    expect(policy.gate(message, thread(), [])).toMatchObject({ admissible: true, strength: 'inferred' })
+    expect(policy.gate({ ...message, addressed: 'mention' }, thread(), [])).toMatchObject({ admissible: true, strength: 'explicit' })
+    expect(policy.gate({ ...message, meta: { ...message.meta, conversationId: 'outside' } }, thread(), [])).toMatchObject({ admissible: false })
+    const off = settingsPolicy({ ...settings, eval: { ...settings.eval, mode: 'off' } }, sources)
+    expect(off.gate(message, thread(), [])).toMatchObject({ admissible: false })
+  })
   it('grants explicit strength when the sender is allowed in its Source\'s part and the Source marked the Trigger addressed', () => {
     expect(policy.gate(feishu(), thread(), [])).toMatchObject({ admissible: true, strength: 'explicit', basis: { via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: { chatId: CHAT } } })
     expect(policy.gate(feishu({ addressed: 'direct', meta: { chatId: 'p2p', direct: true, mentioned: false } }), thread(), [])).toMatchObject({ admissible: true, strength: 'explicit', basis: { addressed: 'direct' } })

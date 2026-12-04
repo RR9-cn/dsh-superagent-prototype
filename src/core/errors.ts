@@ -8,6 +8,7 @@ export const USER_ERRORS = {
   unknownPromptRevision: ['missing', 'Unknown prompt revision {revision}'],
   unknownPromptPart: ['refused', 'Unknown built-in prompt part {part}'],
   ticketEnded: ['refused', 'Ticket has ended'],
+  reviewChanged: ['refused', 'This ticket is no longer awaiting review for the displayed result'],
   requesterConfirmationRequired: ['refused', 'This ticket needs the original requester’s latest explicit confirmation in its thread'],
   assignmentEnded: ['refused', 'Assignment has ended; a newer assignment owns this ticket'],
   evalFinished: ['refused', 'Eval {eval} has finished or a later eval replaced it; decide the trigger\'s current eval'],

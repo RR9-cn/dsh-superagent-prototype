@@ -42,6 +42,8 @@ export interface Trigger {
 export interface TriggerDisposition {
   /** Rejected by the source scope filter before entering the domain, for the Source's reason. */
   filtered?: Reason
+  /** Stored for context without entering an automatic assessment. */
+  recordedOnly?: true
   evalId?: string
   decisionId?: string
   /** DSH applied this requester confirmation directly to the named ticket. */
@@ -213,9 +215,9 @@ export interface Decision {
 export type AssignmentState = 'pending' | 'running' | 'ended'
 /**
  * What an Assignment reports: work is in progress (`progress`), its worker waits for a Trigger (`waiting`), a result is
- * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
+ * ready (`ready`), a result awaits acceptance (`review`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
-export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+export type ReportState = 'progress' | 'waiting' | 'review' | 'ready' | 'blocked' | 'failed' | 'dropped'
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -224,7 +226,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; origin?: 'acceptance' }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

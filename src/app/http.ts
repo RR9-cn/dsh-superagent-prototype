@@ -203,6 +203,9 @@ function routes(runtime: HttpHost): Routes {
         .then(result => { signal.throwIfAborted(); return runtime.dreaming.scanDuplicates(result) })
         .finally(() => { scanningDuplicates = undefined })
     },
+    'POST dreaming/maintenance/start': () => runtime.dreaming.startMaintenanceNow(),
+    'POST dreaming/batches/:id/event/retry': ({ params }) => runtime.dreaming.retryEventMigration(params.id, memory(),
+      () => !runtime.configured() || store.settings().paused),
     'POST dreaming/duplicates/:id/remove': ({ params }) => runtime.dreaming.removeDuplicate(params.id, memory()),
     'POST dreaming/batches': () => {
       if (!runtime.configured()) throw new DreamingConflict('Complete the local DSH setup before starting a Dreaming batch')
@@ -239,6 +242,12 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET state': () => stateView(runtime),
     'GET mate/snapshot': () => mateSnapshot(runtime.store),
+    'POST mate/tickets/:id/accept-review': async ({ params, body }) => {
+      const { updatedAtMs } = z.object({ updatedAtMs: z.number().int().nonnegative() }).strict().parse(await body(1024))
+      runtime.engine.acceptReview(params.id, updatedAtMs)
+      runtime.requestPass()
+      return { completed: true }
+    },
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),

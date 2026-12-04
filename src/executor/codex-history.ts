@@ -248,3 +248,39 @@ export async function localCodexDispatchTurns(workspace: string, threadId: strin
   }
   return matches
 }
+
+/** Recover a known terminal turn that has paged out of the live Bridge history. */
+export async function localCodexTerminalTurn(workspace: string, threadId: string, turnId: string, signal: AbortSignal,
+  codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')): Promise<{ status: string; final?: string; items?: unknown[] } | undefined> {
+  if (!/^[\da-f-]{36}$/i.test(threadId) || !/^[\da-f-]{36}$/i.test(turnId)) return
+  const home = await realpath(codexHome)
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true })
+  let row: ThreadRow | undefined
+  try { row = db.prepare('SELECT id, cwd, rollout_path FROM threads WHERE id = ?').get(threadId) as ThreadRow | undefined }
+  finally { db.close() }
+  if (!row || await realpath(row.cwd) !== workspace) return
+  const file = await originalRollout(home, row)
+  if (!file || (await stat(file)).size > 200 * 1024 * 1024) return
+  const stream = createReadStream(file, { signal, encoding: 'utf8' })
+  const lines = createInterface({ input: stream, crlfDelay: Infinity })
+  const items: unknown[] = []
+  try {
+    for await (const line of lines) {
+      if (line.length > 100_000 || !line.includes(turnId) || !line.includes('"event_msg"')) continue
+      let record
+      try { record = JSON.parse(line) } catch { continue }
+      const event = record.payload
+      if (record.type !== 'event_msg' || event?.turn_id !== turnId) continue
+      if (event.type === 'item_completed' && ['CommandExecution', 'McpToolCall'].includes(event.item?.type)) {
+        items.push(event.item)
+        if (items.length > 24) items.shift()
+      }
+      if (event.type === 'task_complete') return { status: 'completed', ...(items.length && { items }),
+        ...(typeof event.last_agent_message === 'string' ? { final: event.last_agent_message } : {}) }
+      if (event.type === 'turn_aborted') return { status: 'aborted' }
+    }
+  } finally {
+    lines.close()
+    stream.destroy()
+  }
+}

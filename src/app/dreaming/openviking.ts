@@ -237,5 +237,5 @@ export async function collectOpenVikingEvidence(cli: string, signal: AbortSignal
     })
   }
   signal.throwIfAborted()
-  return { packs, skipped, unavailable: catalog.unavailable, total: catalog.archives.length }
+  return { packs, skipped, unavailable: catalog.unavailable, total: catalog.archives.length, archives: catalog.archives }
 }

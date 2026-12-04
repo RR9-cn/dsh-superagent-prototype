@@ -12,21 +12,30 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let action: String?
     let executionTarget: String?
     let source: String
+    let codexThreadId: String?
     let updatedAt: Date
     let reportAt: Date?
     let endedAt: Date?
     let summary: String
 
+    var awaitsReview: Bool { stage == .person && action == "review" }
+
+    var codexURL: URL? {
+        guard let codexThreadId, UUID(uuidString: codexThreadId) != nil else { return nil }
+        return URL(string: "codex://threads/\(codexThreadId)")
+    }
+
     var status: String {
         switch (stage, action) {
-        case (.person, "answer"): "等你回答"
-        case (.person, "review"): "等你验收"
+        case (.person, "answer"): "待回答"
+        case (.person, "review"): "待验收"
         case (.person, "delivery"): "输入未送达"
         case (.person, "failed"): "执行失败"
+        case (.person, "acceptance_failed"): "验收未通过"
         case (.person, _): "受阻"
-        case (.working, "queued"): "排队"
-        case (.working, _): "在做"
-        case (.idle, _): "等变化"
+        case (.working, "queued"): "排队中"
+        case (.working, _): "执行中"
+        case (.idle, _): "等待新触发"
         case (.ended, _): "已完成"
         }
     }
@@ -137,17 +146,29 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
-    func snapshot() async throws -> TicketFeed { try await get("mate/snapshot") }
+    func snapshot() async throws -> TicketFeed { try await send("mate/snapshot") }
 
     func detail(_ id: String) async throws -> TicketDetail {
+        try await send("tickets/\(ticketPathSegment(id))")
+    }
+
+    func acceptReview(_ ticket: Ticket) async throws {
+        struct Acceptance: Decodable { let completed: Bool }
+        let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
+        let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
+        let result: Acceptance = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/accept-review", body: body)
+        guard result.completed else { throw URLError(.cannotParseResponse) }
+    }
+
+    private func ticketPathSegment(_ id: String) throws -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
         guard let escaped = id.addingPercentEncoding(withAllowedCharacters: allowed) else {
             throw URLError(.badURL)
         }
-        return try await get("tickets/\(escaped)")
+        return escaped
     }
 
-    private func get<T: Decodable>(_ path: String) async throws -> T {
+    private func send<T: Decodable>(_ path: String, body: Data? = nil) async throws -> T {
         let endpoint = try decoder.decode(Endpoint.self, from: Data(contentsOf: endpointFile))
         guard endpoint.version == 1, (1...65535).contains(endpoint.port),
               let url = URL(string: "http://127.0.0.1:\(endpoint.port)/orchestrator/api/\(path)") else {
@@ -155,6 +176,11 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
         request.setValue("1", forHTTPHeaderField: "x-orchestrator-request")
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try decoder.decode(T.self, from: data)

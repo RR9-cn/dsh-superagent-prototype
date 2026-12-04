@@ -1,6 +1,6 @@
 /** Store evidence and decisions about the user's current matters independently of execution tickets. */
 import { z } from 'zod'
-import { key } from '../core/index.ts'
+import { key, latestAssignment, ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import type { Store } from './store.ts'
 
@@ -19,6 +19,17 @@ export interface MatterEvidence {
   related?: { conversation: string; message: string }
 }
 
+const optionalReference = z.string().nullable().transform(value => value ?? undefined).optional()
+const entryText = z.string().trim().min(1).max(500)
+const waitingForText = z.string().trim().max(120).nullish()
+const entryChange = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('add'), type: z.enum(['fact', 'decision']), text: entryText }).strict(),
+  z.object({ op: z.literal('ask'), text: entryText, waiting_for: waitingForText }).strict(),
+  z.object({ op: z.literal('revise'), entry_id: z.string(), text: entryText, waiting_for: waitingForText }).strict(),
+  z.object({ op: z.literal('resolve'), entry_id: z.string(), text: entryText }).strict(),
+])
+type EntryChange = z.infer<typeof entryChange>
+
 export const MatterUpdate = z.object({
   id: z.string().optional(),
   merge_from_id: z.string().optional(),
@@ -29,9 +40,26 @@ export const MatterUpdate = z.object({
   next: z.string().trim().max(500),
   action: z.enum(['act', 'wait', 'none']),
   reason: z.string().trim().max(350),
+  entry_changes: z.array(entryChange).max(12).optional(),
 }).strict()
 
-const optionalReference = z.string().nullable().transform(value => value ?? undefined).optional()
+const dismissedQuestions = z.array(z.string()).max(16).optional()
+const cleanupDecision = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('keep'), id: z.string() }).strict(),
+  z.object({ kind: z.literal('compact'), id: z.string(), entry_ids: z.array(z.string()).max(16),
+    focus: z.object({ source_reference: z.string(), title: z.string().trim().min(1).max(120).nullish(),
+      progress: entryText, next: z.string().trim().max(500),
+      next_reference: optionalReference, next_quote: z.string().trim().max(120).nullish(),
+      action: z.enum(['act', 'wait', 'none']), reason: z.string().trim().max(350) }).strict().nullish(),
+    dismiss_question_ids: dismissedQuestions }).strict(),
+  z.object({ kind: z.literal('merge'), id: z.string(), into_id: z.string(), progress: entryText,
+    next: z.string().trim().max(500) }).strict(),
+  z.object({ kind: z.literal('archive'), id: z.string(), summary: entryText,
+    completion_reference: optionalReference, no_followup_reference: optionalReference, dismiss_question_ids: dismissedQuestions }).strict(),
+  z.object({ kind: z.literal('discard'), id: z.string(), completion_reference: optionalReference,
+    fragment_reference: optionalReference, no_followup_reference: optionalReference, dismiss_question_ids: dismissedQuestions }).strict(),
+])
+type CleanupDecision = z.infer<typeof cleanupDecision>
 
 export const MatterReviewResult = z.object({
   decisions: z.array(z.discriminatedUnion('kind', [
@@ -39,28 +67,243 @@ export const MatterReviewResult = z.object({
       advance_ticket_id: optionalReference, same_as_evidence_id: optionalReference }).strict(),
     z.object({ kind: z.literal('ignore'), evidence_id: z.string() }).strict(),
     z.object({ kind: z.literal('close'), evidence_id: z.string(), id: z.string(), close_ticket_id: optionalReference }).strict(),
-  ])).min(1).max(12),
+  ])).max(12),
+  cleanup: z.array(cleanupDecision).max(8).optional(),
 }).strict()
 
 export type MatterReview = z.infer<typeof MatterReviewResult>
 
-export interface Matter extends Omit<z.infer<typeof MatterUpdate>, 'id' | 'evidence_id' | 'merge_from_id'> {
+export type MatterReference = Pick<MatterEvidence, 'source' | 'group' | 'reference' | 'at'>
+
+interface MatterEntryVersion {
   id: string
+  text: string
+  at: string
+  sources: MatterReference[]
+  supersedesId?: string
+  waitingFor?: string
+  resolution?: string
+}
+
+export interface MatterEntry {
+  id: string
+  type: 'fact' | 'decision' | 'question'
+  /** Newest effective revision first. Earlier text and its references remain available. */
+  versions: [MatterEntryVersion, ...MatterEntryVersion[]]
+}
+
+export interface Matter extends Omit<z.infer<typeof MatterUpdate>, 'id' | 'evidence_id' | 'merge_from_id' | 'entry_changes'> {
+  id: string
+  ticketId?: string
+  ticketRevision?: string
   at: string
   sources: MatterEvidence[]
+  entries?: MatterEntry[]
+  closed?: MatterReference
+}
+
+export interface ArchivedMatter {
+  id: string
+  title: string
+  summary: string
+  sources: MatterReference[]
 }
 
 const items = family<Matter>('matter:')
 const evidence = family<MatterEvidence>('matter-evidence:')
 const handled = family<string>('matter-reviewed:')
+const cleaned = family<string>('matter-cleaned:')
+const archive = family<ArchivedMatter>('matter-archive:')
+
+function sourceReference({ source, group, reference, at }: MatterReference): MatterReference {
+  return { source, group, reference, at }
+}
+
+function sameReference(a: MatterReference, b: MatterReference): boolean {
+  return a.source === b.source && a.group === b.group && a.reference === b.reference
+}
+
+const pendingQuestion = (entry: MatterEntry) => entry.type === 'question' && entry.versions[0].resolution === undefined
+const revisionOf = (matter: Matter) => key(JSON.stringify(matter))
+const cleanupStamp = (matter: Matter, protectedWork: boolean) => key('matter-cleanup-v4', revisionOf(matter), String(protectedWork))
+
+function uniqueSources<T extends MatterReference>(sources: readonly T[]): T[] {
+  const ordered = [...sources].sort((a, b) => b.at.localeCompare(a.at))
+  const seen = new Set<string>()
+  return ordered.filter(source => {
+    const id = key(source.source, source.group, source.reference)
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+
+function compactEntries(entries: readonly MatterEntry[]): MatterEntry[] {
+  const compacted = new Map<string, MatterEntry>()
+  for (const { versions: [current], ...entry } of entries) {
+    const { supersedesId: _previous, ...version } = current
+    const identity = key(entry.type, version.text, version.waitingFor ?? '', version.resolution ?? '')
+    const match = compacted.get(identity)
+    const retained = match?.versions[0]
+    const latest = retained && retained.at >= version.at ? retained : version
+    const sources = uniqueSources([...version.sources, ...retained?.sources ?? []]).slice(0, 4)
+    compacted.set(identity, { id: match?.id ?? entry.id, type: entry.type, versions: [{ ...latest, sources }] })
+  }
+  return [...compacted.values()]
+}
+
+/** Only changes relevant to a note invalidate its nightly calibration. */
+export function matterTicketRevision(ticket: Ticket): string {
+  const report = latestAssignment(ticket)?.report
+  return key(ticketStage(ticket).stage, JSON.stringify(report ?? null), ticket.inputs.findLast(input => input.kind === 'trigger')?.id ?? '')
+}
 
 /** Owns the durable, source-backed memory of the user’s current matters. */
 export class MatterMemory {
   constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'>) {}
 
-  list(): Matter[] {
+  list(includeClosed = false): Matter[] {
     return this.store.keys(items).flatMap(id => this.store.get(id) ?? [])
-      .sort((a, b) => b.at.localeCompare(a.at))
+      .filter(matter => includeClosed || !matter.closed)
+      .sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
+  }
+
+  /** One SQLite note per ticket. Structured status and reports are read from the ticket. */
+  syncTicket(ticket: Ticket, source?: MatterEvidence, summary?: { progress?: string; next?: string }): void {
+    const id = key('ticket-matter', ticket.id)
+    const current = this.store.get(items(id))
+    if (ticket.ended) return
+    const ticketRevision = matterTicketRevision(ticket)
+    const alreadyLinked = source && current?.sources.some(ref => sameReference(ref, source))
+    if (current?.ticketRevision === ticketRevision && (!source || alreadyLinked)
+      && ((!summary?.progress || summary.progress === current.progress) && (summary?.next === undefined || summary.next === current.next))) return
+    const timely = !current || !source || source.at >= current.at
+    const evidence = source && { ...source, content: '' }
+    const sources = evidence ? uniqueSources([evidence, ...current?.sources ?? []]).slice(0, 4) : current?.sources ?? []
+    this.store.set(items(id), {
+      id, ticketId: ticket.id, ticketRevision, title: ticket.title.slice(0, 120), background: current?.background ?? '',
+      progress: (timely && summary?.progress) || current?.progress || ticket.title.slice(0, 500),
+      next: (timely ? summary?.next : undefined) ?? current?.next ?? '', action: 'none', reason: '', sources,
+      at: timely ? source?.at ?? current?.at ?? ticket.createdAt : current.at, ...(current?.entries ? { entries: current.entries } : {}),
+    })
+  }
+
+  /** Move a uniquely linked legacy note onto the ticket's stable key without losing its evidence. */
+  bindLegacy(matter: Matter, ticket: Ticket): void {
+    const id = key('ticket-matter', ticket.id)
+    const current = this.store.get(items(id))
+    const latest = current && current.at > matter.at && current.progress !== current.title ? current : matter
+    this.store.set(items(id), { ...latest, title: ticket.title.slice(0, 120),
+      id, ticketId: ticket.id, ticketRevision: matterTicketRevision(ticket), sources: uniqueSources([...current?.sources ?? [], ...matter.sources]).slice(0, 8),
+      entries: compactEntries([...current?.entries ?? [], ...matter.entries ?? []]) })
+    this.remove(matter.id)
+  }
+
+  ticketNotes(open: readonly Ticket[]) {
+    return open.flatMap(ticket => {
+      const note = this.store.get(items(key('ticket-matter', ticket.id)))
+      if (!note) return []
+      const report = latestAssignment(ticket)?.report
+      return [{ id: ticket.id, title: ticket.title, stage: ticketStage(ticket).stage,
+        progress: report && report.at >= note.at && report.summary.trim() ? report.summary.slice(0, 500) : note.progress,
+        next: note.next, sources: note.sources.slice(0, 4).map(sourceReference) }]
+    })
+  }
+
+  retireTicketNote(matter: Matter): void {
+    if (matter.ticketId) this.remove(matter.id)
+  }
+
+  archived(): ArchivedMatter[] {
+    return this.store.keys(archive).flatMap(name => this.store.get(name) ?? [])
+  }
+
+  cleanupBatch(limit: number, protectedWork: (matter: Matter) => boolean = () => false): Matter[] {
+    return this.list(true).filter(matter => this.store.get(cleaned(matter.id)) !== cleanupStamp(matter, protectedWork(matter)))
+      .sort((a, b) => Number(!!b.closed) - Number(!!a.closed) || b.at.localeCompare(a.at)).slice(0, limit)
+  }
+
+  cleanup(decision: CleanupDecision, snapshot: Matter, target?: Matter, protectedWork = false,
+    textOf: (source: MatterEvidence) => string = source => source.content): boolean {
+    const applied = decision.kind === 'keep' && snapshot.closed && !protectedWork
+      ? { kind: 'archive' as const, id: decision.id, summary: snapshot.progress } : decision
+    return this.store.atomic(() => this.applyCleanup(applied, snapshot, target, protectedWork, textOf))
+  }
+
+  private applyCleanup(decision: CleanupDecision, snapshot: Matter, target: Matter | undefined, protectedWork: boolean,
+    textOf: (source: MatterEvidence) => string): boolean {
+    const current = this.store.get(items(snapshot.id))
+    if (!current || decision.id !== current.id || revisionOf(current) !== revisionOf(snapshot)) return false
+    const entries = current.entries ?? []
+    if (decision.kind === 'merge') {
+      const into = target && this.store.get(items(target.id))
+      if (!into || !target || into.id !== decision.into_id || into.id === current.id || current.closed || into.closed
+        || current.ticketId || revisionOf(into) !== revisionOf(target)) return false
+      if (into.ticketId && !current.sources.some(source => into.sources.some(ref => sameReference(source, ref)))) return false
+      const entries = compactEntries([...new Map([...(into.entries ?? []), ...(current.entries ?? [])]
+        .map(entry => [entry.id, entry])).values()])
+      const sources = uniqueSources([...into.sources, ...current.sources]).slice(0, 16)
+      const latest = current.at > into.at ? current : into
+      this.store.set(items(into.id), { ...into, action: latest.action, at: latest.at, reason: latest.reason,
+        progress: decision.progress, next: decision.next || latest.next, sources, entries })
+      this.remove(current.id)
+      return true
+    }
+    if (decision.kind === 'archive' || decision.kind === 'discard') {
+      const completed = current.closed ?? current.sources.find(source => source.reference === decision.completion_reference)
+      const noFollowup = current.sources.find(source => source.reference === decision.no_followup_reference)
+      const completion = completed ?? noFollowup
+      const dismiss = new Set(decision.dismiss_question_ids ?? [])
+      if ([...dismiss].some(id => !entries.some(entry => entry.id === id && pendingQuestion(entry)
+        && completion && completion.at >= entry.versions[0].at))) return false
+      const fragment = decision.kind === 'discard' && current.action === 'none' && !current.next.trim()
+        && !entries.some(entry => entry.type === 'decision')
+        && current.sources.some(source => source.reference === decision.fragment_reference && source.at >= current.at)
+      if (protectedWork || (!completed && noFollowup && decision.kind === 'discard' && entries.some(entry => entry.type === 'decision'))
+        || (!completion && !fragment) || (!current.closed && (entries.some(entry => pendingQuestion(entry) && !dismiss.has(entry.id))
+        || (completion && completion.at < current.at)))) return false
+      if (decision.kind === 'archive') {
+        if (!completion) return false
+        const sources = uniqueSources([completion, ...current.sources, ...(current.entries ?? []).flatMap(entry => entry.versions[0].sources)])
+          .filter(source => !sameReference(source, completion)).slice(0, 5)
+        this.store.set(archive(current.id), { id: current.id, title: current.title, summary: decision.summary,
+          sources: [completion, ...sources].map(sourceReference) })
+      }
+      this.remove(current.id)
+      return true
+    }
+    const keep = decision.kind === 'compact' ? new Set(decision.entry_ids) : undefined
+    const focus = decision.kind === 'compact' ? decision.focus : undefined
+    const basis = focus && current.sources.find(source => source.reference === focus.source_reference)
+    const dismiss = new Set(decision.kind === 'compact' ? decision.dismiss_question_ids : undefined)
+    if ((focus && (!basis || basis.at < current.at)) || [...dismiss].some(id =>
+      !entries.some(entry => entry.id === id && pendingQuestion(entry) && basis && basis.at >= entry.versions[0].at))) return false
+    if (keep && [...keep].some(id => !entries.some(entry => entry.id === id))) return false
+    const keyEntries = compactEntries(entries.filter(entry => !dismiss.has(entry.id) && (!keep || pendingQuestion(entry) || keep.has(entry.id))))
+    const keySources = new Set(keyEntries.flatMap(entry => entry.versions[0].sources.map(source => key(source.source, source.group, source.reference))))
+    const groups = new Set<string>()
+    const sources = uniqueSources(current.sources).filter((source, index) => {
+      const group = key(source.source, source.group)
+      const first = !groups.has(group)
+      groups.add(group)
+      return first || index < 4 || keySources.has(key(source.source, source.group, source.reference))
+    })
+    const nextSource = focus && current.sources.find(source => source.reference === focus.next_reference)
+    const quote = focus?.next_quote
+    const verifiedNext = quote && nextSource && textOf(nextSource).includes(quote) ? quote : ''
+    const fields = focus && { title: focus.title ?? current.title, progress: focus.progress,
+      next: protectedWork ? focus.next : verifiedNext,
+      action: protectedWork || (verifiedNext && focus.action === 'wait') ? focus.action : 'none' as const,
+      reason: protectedWork || verifiedNext ? focus.reason : '' }
+    const compacted = { ...current, ...fields, entries: keyEntries, sources: protectedWork ? current.sources : sources }
+    this.store.set(items(current.id), compacted)
+    this.store.set(cleaned(current.id), cleanupStamp(compacted, protectedWork))
+    return true
+  }
+
+  private remove(id: string): void {
+    this.store.delete(items(id))
+    this.store.delete(cleaned(id))
   }
 
   linked(source: MatterEvidence['source'], group: string): boolean {
@@ -85,26 +328,34 @@ export class MatterMemory {
 
   pending(id: string): MatterEvidence | undefined { return this.store.get(evidence(id)) }
 
-  read(ids: readonly string[]) {
-    const requested = ids.length ? ids : this.store.keys(evidence).slice(0, 30).map(id => id.slice(evidence.prefix.length))
-    return { items: this.list(), evidence: requested.flatMap(id => {
+  read(ids: readonly string[], matterId?: string) {
+    const requested = ids.length || matterId ? ids : this.store.keys(evidence).slice(0, 30).map(id => id.slice(evidence.prefix.length))
+    const matter = matterId && this.store.get(items(matterId))
+    return { items: matterId ? (matter ? [matter] : []) : this.list(), evidence: requested.flatMap(id => {
       const value = this.store.get(evidence(id))
       return value ? [{ id, ...value }] : []
     }) }
   }
 
-  batch(limit: number) {
+  batch(limit: number, cleanup: readonly Matter[] = []) {
     const pending = this.store.keys(evidence).flatMap(name => {
       const value = this.store.get(name)
       return value ? [{ id: name.slice(evidence.prefix.length), ...value }] : []
     }).sort((a, b) => a.at.localeCompare(b.at))
     const current = pending.slice(0, limit)
-    const linked = new Set(current.map(item => key(item.source, item.group)))
-    const items = this.list().sort((a, b) => {
-      const related = (matter: Matter) => Number(matter.sources.some(ref => linked.has(key(ref.source, ref.group))))
+    const groups = (source: MatterEvidence) => [key(source.source, source.group),
+      ...(source.related ? [key('DingTalk', source.related.conversation)] : [])]
+    const linked = new Set([...current, ...cleanup.flatMap(matter => matter.sources)].flatMap(groups))
+    const cleanupIds = new Set(cleanup.map(matter => matter.id))
+    const items = this.list().filter(matter => !cleanupIds.has(matter.id)).sort((a, b) => {
+      const related = (matter: Matter) => Number(matter.sources.some(ref => groups(ref).some(group => linked.has(group))))
       return related(b) - related(a)
-    }).slice(0, 24).map(({ sources, ...matter }) => ({ ...matter,
-      sources: sources.slice(0, 4).map(({ source, group, reference }) => ({ source, group, reference })) }))
+    }).slice(0, 24).map(({ sources, entries, ...matter }) => ({ ...matter,
+      sources: sources.slice(0, 4).map(sourceReference),
+      entries: entries?.map(({ id, type, versions: [current] }) => ({
+        id, type, waitingFor: current.waitingFor, text: current.text, at: current.at, resolution: current.resolution,
+      })) ?? [],
+    }))
     return { items, evidence: current }
   }
 
@@ -113,11 +364,13 @@ export class MatterMemory {
       const source = this.store.get(evidence(update.evidence_id))
       if (!source) throw new Error('Unknown or already reviewed evidence')
       const prior = update.id ? this.store.get(items(update.id)) : undefined
-      if (update.id && !prior) throw new Error('Unknown matter')
+      if (update.id && (!prior || prior.closed)) throw new Error('Unknown or closed matter')
       const merged = update.merge_from_id ? this.store.get(items(update.merge_from_id)) : undefined
-      if (update.merge_from_id && (!prior || !merged || prior.id === merged.id)) throw new Error('Merging requires two distinct matters')
+      if (update.merge_from_id && (!prior || !merged || merged.closed || prior.id === merged.id)) {
+        throw new Error('Merging requires two distinct open matters')
+      }
       const id = prior?.id ?? key('matter', update.evidence_id)
-      const { evidence_id, id: _id, merge_from_id: _merge, ...fields } = update
+      const { evidence_id, id: _id, merge_from_id: _merge, entry_changes, ...fields } = update
       const { content: _content, context: _context, ...reference } = source
       const unique = new Map<string, MatterEvidence>()
       for (const item of [...prior?.sources ?? [], ...merged?.sources ?? [],
@@ -128,12 +381,51 @@ export class MatterMemory {
       }
       const sources = [...unique.values()].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 16)
       const latest = [prior, merged].flatMap(item => item ?? []).sort((a, b) => b.at.localeCompare(a.at))[0]
-      const current = latest && latest.at > source.at ? latest : { ...fields, at: source.at }
-      this.store.set(items(id), { ...current, id, sources })
-      if (merged) this.store.delete(items(merged.id))
+      const entries = [...prior?.entries ?? [], ...merged?.entries ?? []]
+      const changed = this.applyEntries(entries, entry_changes ?? [], evidence_id, sourceReference(source))
+      const legacyChanged = !entries.length && latest && Object.entries(fields).some(([name, value]) =>
+        value !== latest[name as keyof typeof fields])
+      const current = latest && (latest.at > source.at || !(changed || legacyChanged || merged)) ? latest : { ...fields, at: source.at }
+      this.store.set(items(id), { ...current, id, sources, entries })
+      if (merged) this.remove(merged.id)
       this.review(evidence_id, id)
       return id
     })
+  }
+
+  private applyEntries(entries: MatterEntry[], changes: EntryChange[], evidenceId: string, source: MatterReference): boolean {
+    let changed = false
+    for (const [index, change] of changes.entries()) {
+      const revision = { id: key('matter-entry', evidenceId, String(index)), text: change.text, at: source.at, sources: [source] }
+      if (change.op === 'add' || change.op === 'ask') {
+        const type = change.op === 'ask' ? 'question' : change.type
+        const waitingFor = change.op === 'ask' ? change.waiting_for || undefined : undefined
+        const existing = entries.find(entry => entry.type === type && entry.versions[0].waitingFor === waitingFor
+          && entry.versions[0].text === change.text && entry.versions[0].resolution === undefined)
+        if (!existing) {
+          entries.push({ id: revision.id, type, versions: [{ ...revision, ...(waitingFor ? { waitingFor } : {}) }] })
+          changed = true
+        } else if (!existing.versions[0].sources.some(reference => sameReference(reference, source))) {
+          existing.versions[0].sources.push(source)
+        }
+        continue
+      }
+
+      const entry = entries.find(item => item.id === change.entry_id)
+      if (!entry) throw new Error('Unknown matter entry')
+      const current = entry.versions[0]
+      if (change.op === 'resolve' && entry.type !== 'question') throw new Error('Only a pending question can be resolved')
+      const waitingFor = change.op === 'revise' && entry.type === 'question' && typeof change.waiting_for === 'string'
+        ? change.waiting_for || undefined : current.waitingFor
+      // Replayed and older evidence may be linked to the matter but cannot undo a newer revision.
+      if (current.at > source.at || (change.op === 'resolve' ? current.resolution === change.text
+        : current.resolution !== undefined || (current.text === change.text && waitingFor === current.waitingFor))) continue
+      entry.versions.unshift(change.op === 'resolve'
+        ? { ...revision, text: current.text, supersedesId: current.id, resolution: change.text }
+        : { ...revision, supersedesId: current.id, ...(waitingFor ? { waitingFor } : {}) })
+      changed = true
+    }
+    return changed
   }
 
   review(id: string, matterId = '') {
@@ -148,8 +440,8 @@ export class MatterMemory {
     this.store.atomic(() => {
       const matter = this.store.get(items(id))
       const source = this.store.get(evidence(evidenceId))
-      if (!matter || !source || source.at < matter.at) throw new Error('Closing requires an existing matter and current evidence')
-      this.store.delete(items(id))
+      if (!matter || matter.closed || !source || source.at < matter.at) throw new Error('Closing requires an open matter and current evidence')
+      this.store.set(items(id), { ...matter, closed: sourceReference(source) })
       this.review(evidenceId, id)
     })
   }

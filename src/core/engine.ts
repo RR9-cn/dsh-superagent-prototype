@@ -10,6 +10,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import { ticketStage } from './stage.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -102,21 +103,21 @@ export class Engine {
    */
   decide(triggerId: string, outcome: Outcome): Decision { return this.repo.atomic(() => this.evals.decide(triggerId, outcome)) }
   /**
-   * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
-   * Input with the routing note, and the Eval that holds the Trigger ends, since the ticket has it now; the other Triggers of
+   * Attach a Trigger to a ticket that the message points at. The ticket receives it as an Input with the routing note and,
+   * by default, follows its Threads. The Eval that holds the Trigger ends; the other Triggers of
    * its batch wait for a fresh Eval. A note for an Input the worker already received goes out as a new Input, and so does a
    * message the ticket let go, read for context only, or had before it ended. An ended ticket resumes under its Mandate, at
    * once unless processing is paused.
    * @throws UserError for a ticket a person stopped, which withdrew its Mandate, or one whose Mandate the Policy no longer holds.
    */
-  attach(ticketId: string, triggerId: string, note?: string): Ticket {
+  attach(ticketId: string, triggerId: string, note?: string, subscribe = true): Ticket {
     return this.repo.atomic(() => {
       // A message this ticket's worker handed back is not its work: attached here, no worker would decide it, and it could not be handed back again.
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
       const trigger = this.tickets.attachable(ticketId, triggerId)
       this.evals.withdraw(trigger)
-      this.tickets.attach(ticketId, trigger, note)
+      this.tickets.attach(ticketId, trigger, note, subscribe)
       this.evals.routed(triggerId, ticketId)
       this.tickets.wake(ticketId)
       return this.repo.tickets.get(ticketId)!
@@ -161,6 +162,19 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+
+  /** A local operator accepts the result they saw. Source-requester confirmation remains a separate action. */
+  acceptReview(ticketId: string, updatedAtMs: number): void {
+    this.repo.atomic(() => {
+      const ticket = this.repo.tickets.get(ticketId)
+      if (!ticket) throw new UserError('unknownTicket')
+      if (ticket.ended?.outcome === 'completed') return
+      const stage = ticketStage(ticket)
+      if (stage.stage !== 'person' || stage.action !== 'review' || ticket.undelivered.length
+        || Date.parse(ticket.updatedAt) !== updatedAtMs) throw new UserError('reviewChanged')
+      this.tickets.end(ticketId, 'human', 'completed', undefined, 'Accepted in desktop Mate')
+    })
+  }
 
   /** Apply the latest original-requester confirmation already delivered to this ticket, without replaying it to the worker. */
   confirmRequesterCompletion(ticketId: string, triggerId: string): Ticket {
@@ -318,7 +332,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'confirmRequesterCompletion'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'confirmRequesterCompletion' | 'acceptReview'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

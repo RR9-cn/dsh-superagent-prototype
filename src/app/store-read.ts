@@ -17,31 +17,18 @@ export function storeReads(db: DatabaseSync) {
     WHERE l.ticket = ? AND NOT EXISTS (SELECT 1 FROM trigger t WHERE t.id = p.id)
     ORDER BY p.at DESC, p.id DESC LIMIT ?`, ticketId, limit),
   /** Recent valid messages from one native DingTalk conversation, across its issue threads. */
-  dingTalkConversation: (conversationId: string, limit: number): ConversationEvidence[] => values(`
+  dingTalkConversation: (conversationId: string, limit: number, before?: string): ConversationEvidence[] => values(`
     SELECT value FROM (
       SELECT t.id, t.at, t.value FROM trigger t JOIN disposition d ON d.id = t.id
       WHERE t.value ->> '$.source' = 'dingtalk' AND t.value ->> '$.meta.conversationId' = ? AND d.value -> '$.filtered' IS NULL
       UNION ALL
       SELECT id, at, value FROM dingtalk_memory_pull p WHERE p.conversation = ?
         AND NOT EXISTS (SELECT 1 FROM trigger t WHERE t.id = p.id)
-    ) ORDER BY at DESC, id DESC LIMIT ?`, conversationId, conversationId, limit),
+    ) WHERE (? IS NULL OR at < ?) ORDER BY at DESC, id DESC LIMIT ?`, conversationId, conversationId, before ?? null, before ?? null, limit),
   openDingTalkTickets: (conversationId: string, at: string): Ticket[] => values(`SELECT t.value FROM ticket t
     JOIN trigger origin ON origin.id = t.value ->> '$.origin.triggerId'
     WHERE t.open = 1 AND origin.value ->> '$.source' = 'dingtalk'
       AND origin.value ->> '$.meta.conversationId' = ? AND origin.at <= ?`, conversationId, at),
-  /** Direct ticket inputs take precedence over note-only links to the same message. */
-  ticketMemoryProgress: (ticketId: string, limit: number): { trigger: Trigger; assigned: boolean }[] => db.prepare(`
-    WITH links(id, assigned) AS (
-      SELECT i.value ->> '$.triggerId', 1 FROM ticket w, json_each(w.value, '$.inputs') i
-      WHERE w.id = ? AND i.value ->> '$.kind' = 'trigger' AND COALESCE(i.value ->> '$.context', 0) = 0
-      UNION ALL
-      SELECT trigger_id, 0 FROM ticket_memory_link WHERE ticket = ?
-    )
-    SELECT t.value, MAX(l.assigned) AS assigned FROM links l JOIN trigger t ON t.id = l.id JOIN disposition d ON d.id = t.id
-    WHERE t.value ->> '$.source' = 'dingtalk' AND d.value -> '$.filtered' IS NULL
-      AND NOT EXISTS (SELECT 1 FROM json_each(d.value, '$.handbacks') h WHERE h.value ->> '$.ticketId' = ?)
-    GROUP BY t.id ORDER BY t.at DESC, t.id DESC LIMIT ?
-  `).all(ticketId, ticketId, ticketId, limit).map(row => ({ trigger: JSON.parse(String(row.value)) as Trigger, assigned: row.assigned === 1 })),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

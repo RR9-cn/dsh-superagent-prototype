@@ -114,6 +114,29 @@ it('applies existing requester confirmation only after verifying its original ti
   expect(h.executor.deliver).not.toHaveBeenCalled()
 })
 
+it('accepts only the displayed revision of a pending result and records a human completion once', () => {
+  const h = harness()
+  const id = accepted(h).ticketId!
+  const revision = () => Date.parse(h.repo.tickets.get(id)!.updatedAt)
+  expect(() => h.engine.acceptReview(id, revision())).toThrow(new UserError('reviewChanged'))
+  h.read(id)
+  h.tick(1)
+  h.engine.report(id, { state: 'review', summary: 'Tests passed' })
+  const shown = revision()
+  h.tick(1)
+  h.engine.report(id, { state: 'review', summary: 'Updated test report' })
+  expect(() => h.engine.acceptReview(id, shown)).toThrow(new UserError('reviewChanged'))
+  expect(ticketStage(h.repo.tickets.get(id)!)).toEqual({ stage: 'person', action: 'review' })
+  const current = revision()
+  h.engine.acceptReview(id, current)
+  const completed = h.repo.tickets.get(id)!
+  expect(completed.ended).toMatchObject({ by: 'human', outcome: 'completed', reason: 'Accepted in desktop Mate' })
+  expect(completed.requesterCompletion).toBeUndefined()
+  h.tick(1)
+  h.engine.acceptReview(id, current)
+  expect(h.repo.tickets.get(id)).toEqual(completed)
+})
+
 describe('intake', () => {
   it('stores a trigger once and records source filtering', () => {
     const h = harness()
@@ -1032,6 +1055,10 @@ describe('automatic input', () => {
     expect(ticketStage(ticket())).toEqual({ stage: 'working' })
     h.tick(1); h.engine.report(ticketId, { state: 'failed', summary: 'broke' })
     expect(waitsForPerson(ticket())).toBe(true)
+    expect(ticketStage(ticket())).toEqual({ stage: 'person', action: 'failed' })
+    h.engine.report(ticketId, { state: 'failed', summary: '验收没有通过', origin: 'acceptance' })
+    expect(ticket().assignments.at(-1)?.report?.origin).toBe('acceptance')
+    expect(ticketStage(ticket())).toEqual({ stage: 'person', action: 'acceptance_failed' })
     h.tick(1); h.engine.report(ticketId, { state: 'progress', summary: 'found a way' })
     expect(waitsForPerson(ticket())).toBe(false)
     h.tick(1); h.engine.report(ticketId, { state: 'blocked', summary: 'needs access' })

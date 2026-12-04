@@ -7,17 +7,26 @@ import type { Store } from './store.ts'
 import { newestFirst } from './views/records.ts'
 import { preview } from './views/text.ts'
 
-function mateTicket(ticket: Ticket) {
+function mateTicket(ticket: Ticket, codexThreadId?: string) {
   const report = latestReport(ticket)
-  return { id: ticket.id, title: ticket.title, ...ticketStage(ticket), executionTarget: ticket.executionTarget,
+  const stage = ticketStage(ticket)
+  const summary = ticket.attention?.question ?? ticket.delivery?.error ?? report?.summary ?? ''
+  return { id: ticket.id, title: ticket.title, ...stage, executionTarget: ticket.executionTarget,
     source: ticket.mandate.actor.source, updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
-    summary: preview(ticket.attention?.question ?? ticket.delivery?.error ?? report?.summary ?? '', 220) }
+    summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
+      ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
+    ...(codexThreadId ? { codexThreadId } : {}) }
 }
 
 export function mateSnapshot(store: Store) {
+  const boundThread = store.db.prepare("SELECT json_extract(value, '$.threadId') AS threadId FROM codex_ticket_binding WHERE ticket = ?")
+  const present = (ticket: Ticket) => {
+    const row = ticket.executionTarget === 'codex' ? boundThread.get(ticket.id) as { threadId?: unknown } | undefined : undefined
+    return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined)
+  }
   return {
-    tickets: store.tickets.open().sort(newestFirst).map(mateTicket),
-    results: store.tickets.recentCompleted(8).map(mateTicket),
+    tickets: store.tickets.open().sort(newestFirst).map(present),
+    results: store.tickets.recentCompleted(8).map(present),
   }
 }
 

@@ -135,8 +135,10 @@ const listened = (sources: SourceScope, source: string, meta: Record<string, unk
 function admissionCell(allowed: boolean, addressed: boolean): AdmissionCell | undefined {
   return allowed ? addressed ? undefined : 'listedUnaddressed' : addressed ? 'unlistedAddressed' : 'unlistedUnaddressed'
 }
-function admissionOf(settings: Settings, source: string, row: string | undefined, cell: AdmissionCell): Admission {
-  return (row === undefined ? undefined : settings.policy.sources[source]?.admission[row]?.[cell]) ?? ADMISSION_DEFAULTS[cell]
+function admissionOf(settings: Settings, source: string, scope: ReturnType<typeof listened> | undefined, cell: AdmissionCell,
+  fallback = ADMISSION_DEFAULTS[cell]): Admission {
+  const row = scope?.listened ? scope.row : undefined
+  return (row === undefined ? undefined : settings.policy.sources[source]?.admission[row]?.[cell]) ?? fallback
 }
 const STRENGTH: Readonly<Record<Admission, number>> = { ignore: 0, inferred: 1, explicit: 2 }
 
@@ -181,7 +183,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       return { admissible: true, strength: 'inferred', basis }
     }
     const cell = 'unlistedUnaddressed' as const
-    if (admissionOf(settings, trigger.source, scope.row, cell) !== 'inferred' || mode === 'off') {
+    if (admissionOf(settings, trigger.source, scope, cell) !== 'inferred' || mode === 'off') {
       return { admissible: false, reason: 'admission_ignored' }
     }
     return { admissible: true, strength: 'inferred', basis: { ...recorded, via: 'admission', cell, observation: { mode } } }
@@ -198,9 +200,11 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
         return { admissible: true, strength: 'explicit', basis: { ...recorded, via: 'addressed', addressed: trigger.addressed } }
       }
       const cell = admissionCell(!!allowed, !!trigger.addressed)!
+      const openObservation = scope.listened && scope.observesAnySender
       // Unaddressed messages only use the admission table when the Source observes all messages in that scope.
       const receivable = !!trigger.addressed || (scope.listened && scope.observed)
-      const admission = receivable ? admissionOf(settings, trigger.source, row, cell) : 'ignore'
+      const admission = receivable ? admissionOf(settings, trigger.source, scope, cell,
+        cell === 'unlistedUnaddressed' && openObservation ? 'inferred' : undefined) : 'ignore'
       const basis = { ...recorded, via: 'admission' as const, cell, ...trigger.addressed ? { addressed: trigger.addressed } : {} }
       // Check explicit admission cells before thread follow-ups so a thread's tickets never weaken an explicit request to a follow-up.
       if (admission === 'explicit') return { admissible: true, strength: 'explicit', basis }
@@ -209,7 +213,8 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
         return { admissible: true, strength: allowed ? 'explicit' : 'inferred', basis: { ...recorded, via: 'followup' } }
       }
       if (admission === 'inferred' && mode !== 'off') return { admissible: true, strength: 'inferred', basis: { ...basis, observation: { mode } } }
-      return { admissible: false, reason: !allowed ? 'not_a_member' : receivable && admission === 'ignore' ? 'admission_ignored' : 'no_mention' }
+      return { admissible: false, reason: !allowed && !openObservation ? 'not_a_member'
+        : receivable && admission === 'ignore' ? 'admission_ignored' : 'no_mention' }
     },
     admitsInferred: rules => mode === 'auto' && rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
     revalidate(mandate: Mandate) {
@@ -231,9 +236,12 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
         // A listed sender who addresses the agent is always explicit and uses no table cell.
         if (cell === 'unlistedAddressed' && listed) return true
         // A sender added to the allowed list since acceptance moves to the listed cell, and still undergoes observation checks below.
-        const now = cell === 'unlistedUnaddressed' && listed ? 'listedUnaddressed' : cell
+        const openObservation = current?.listened && current.observesAnySender
+        const now = cell === 'unlistedUnaddressed' && listed ? 'listedUnaddressed'
+          : cell === 'listedUnaddressed' && !listed && openObservation ? 'unlistedUnaddressed' : cell
         if (now === 'listedUnaddressed' && !listed) return false
-        const admission = admissionOf(settings, source ?? '', current?.listened ? current.row : undefined, now)
+        const admission = admissionOf(settings, source ?? '', current, now,
+          now === 'unlistedUnaddressed' && openObservation ? 'inferred' : undefined)
         if (STRENGTH[admission] < STRENGTH[mandate.strength]) return false
         if (mandate.strength === 'explicit') return true
       } else if (basis.via !== 'bot' && !allowedSender(settings, mandate.actor)) return false

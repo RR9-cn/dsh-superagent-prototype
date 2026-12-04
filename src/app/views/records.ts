@@ -94,13 +94,14 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
   const queued = !!home?.pending.includes(trigger.id) && !delivered
   const evaluating = !!home?.evaluating?.triggerIds.includes(trigger.id)
   const decided = !!disposition?.acked?.length || (!!decision && settled(decision))
-  const unjudged = !!disposition?.filtered || decision?.kind === 'unavailable' || delivered || (!!disposition?.fanout.length && !decided)
+  const unjudged = !!disposition?.filtered || !!disposition?.recordedOnly || decision?.kind === 'unavailable' || delivered || (!!disposition?.fanout.length && !decided)
     || (!!decision && !decided)
   const requeue = !retiredSource(trigger.source) && trigger.human && !queued && !evaluating && unjudged
   return { id: trigger.id, source: trigger.source, actor: view.actor(trigger.actor, trigger.human), human: trigger.human, at: trigger.at,
     text: plain(readable(trigger.text), true),
     preview: preview(trigger.text), url: trigger.url, threads: trigger.threads.map(threadKey), actions: { requeue },
-    disposition: { queued, evaluating, delivered, filtered: disposition?.filtered, fanout: disposition?.fanout ?? [],
+    disposition: { queued, evaluating, delivered, filtered: disposition?.filtered,
+      ...(disposition?.recordedOnly ? { recordedOnly: true as const } : {}), fanout: disposition?.fanout ?? [],
       handbacks: (disposition?.handbacks ?? []).map(item => ({ ...item,
         title: store.tickets.get(item.ticketId)?.title ?? item.ticketId })),
       decision: decision ? { id: decision.id, outcome: outcomeOf(decision), reason: decision.reason, ticketId: decision.ticketId }
@@ -113,8 +114,9 @@ function ticketNote(ticket: Ticket, stage: TicketStage): { text: string; error: 
   if (stage.action === 'answer' && ticket.attention) return { text: preview(ticket.attention.question), error: false }
   if (stage.action === 'delivery' && ticket.delivery) return { text: preview(ticket.delivery.error), error: true }
   const summary = latestReport(ticket)?.summary
-  if ((stage.action !== 'blocked' && stage.action !== 'failed') || !summary) return undefined
-  return { text: preview(summary.split('\n')[0]!), error: stage.action === 'failed' }
+  if ((stage.action !== 'blocked' && stage.action !== 'failed' && stage.action !== 'acceptance_failed') || !summary) return undefined
+  const detail = stage.action === 'acceptance_failed' ? summary.replace(/^自动验收未通过\n/, '') : summary
+  return { text: preview(detail.split('\n')[0]!), error: stage.action === 'failed' || stage.action === 'acceptance_failed' }
 }
 export function ticketSummary(ticket: Ticket) {
   const stage = ticketStage(ticket)

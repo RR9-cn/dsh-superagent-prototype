@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { pilotCommand, readPilotJson, type PilotCommand } from '../../infra/pilot-cli.ts'
 import type { MemorySnapshot } from './duplicates.ts'
+import type { EventMemoryPort } from './events.ts'
 import type { MemoryMergePort } from './merges.ts'
 import { OpenVikingThrottled, retryOpenVikingRead } from './openviking.ts'
 
@@ -94,7 +95,7 @@ export async function openVikingEvidenceScope(): Promise<string> {
 
 /** Uses OpenViking's exact, metadata-preserving edit tool and verifies the indexed memory. */
 export function openVikingMemory(cli: string, lifetime: AbortSignal, http = fetch, run: PilotCommand = pilotCommand,
-  connection = readConfig): MemoryPort & MemoryMergePort & { snapshot(uri: string): Promise<MemorySnapshot> } {
+  connection = readConfig): MemoryPort & MemoryMergePort & EventMemoryPort & { snapshot(uri: string): Promise<MemorySnapshot> } {
   const request = async (path: string, options?: { uri?: string; body?: unknown; retryRead?: boolean; missingOkay?: boolean }) => {
     const settings = await connection()
     const base = new URL(settings.url)
@@ -131,19 +132,40 @@ export function openVikingMemory(cli: string, lifetime: AbortSignal, http = fetc
   }
   const visible = async (uri: string, retryRead = false) =>
     z.string().parse(response.parse(await (await request('api/v1/content/read', { uri, retryRead })).json()).result)
-  const cliJson = async (args: string[], action: string) => {
-    const result = await run(cli, args, { signal: lifetime })
+  const cliJson = async (args: string[], action: string, timeoutMs?: number) => {
+    const result = await run(cli, args, { signal: lifetime, ...(timeoutMs && { timeoutMs }) })
     return readPilotJson({ ...result, stdout: result.stdout.replace(/^cmd:[^\n]*\n/, '') }, action)
+  }
+  const readExact = async (uri: string): Promise<MemorySnapshot | null> => {
+    const result = await run(cli, ['read', memoryUri.parse(uri), '-o', 'json'], { signal: lifetime })
+    const stdout = result.stdout.replace(/^cmd:[^\n]*\n/, '')
+    if (result.code !== 0) {
+      let raw: unknown
+      try { raw = JSON.parse(stdout || result.stderr) } catch { /* readPilotJson reports a redacted CLI failure. */ }
+      const failure = z.object({ error: z.object({ code: z.string() }) }).safeParse(raw)
+      if (failure.success && failure.data.error.code === 'NOT_FOUND') return null
+    }
+    const content = z.string().parse(response.parse(readPilotJson({ ...result, stdout }, 'OpenViking exact memory read')).result)
+    return { uri, content, digest: hash(content) }
   }
   const lookup = async (query: string, root: string) => results.parse(response.parse(await cliJson(
     ['find', '-u', root, '--context-type', 'memory', '--limit', '10', '-o', 'json', '--', query], 'OpenViking memory search')).result).memories
   return {
-    async readForDeletion(uri) {
-      const reply = await request('api/v1/content/read', { uri, missingOkay: true })
-      if (reply.status === 404) return null
-      const content = z.string().parse(response.parse(await reply.json()).result)
-      return { uri, content, digest: hash(content) }
+    async createEventMemory(uri, content) {
+      memoryUri.parse(uri)
+      ensureExactWriteUri(uri)
+      const directory = await mkdtemp(join(tmpdir(), 'dsh-dreaming-event-'))
+      try {
+        const file = join(directory, 'memory.md')
+        await writeFile(file, content, { mode: 0o600, flag: 'wx' })
+        const receipt = z.object({ result: z.object({ uri: z.string() }) }).parse(await cliJson(
+          ['write', uri, '--from-file', file, '--mode', 'create', '--wait', '-o', 'json'], 'OpenViking event creation', 90_000))
+        if (toHome(receipt.result.uri) !== uri) {
+          throw new MemoryWriteError('blocked', 'OpenViking did not confirm creation at the requested memory URI', 'redirected_uri')
+        }
+      } finally { await rm(directory, { recursive: true, force: true }) }
     },
+    readForDeletion: readExact,
     async deleteExact(uri) {
       const receipt = z.object({ result: z.object({ uri: z.string() }) }).parse(await cliJson(
         ['rm', memoryUri.parse(uri), '--wait', '-o', 'json'], 'OpenViking exact memory removal'))

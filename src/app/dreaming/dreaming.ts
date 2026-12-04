@@ -8,9 +8,13 @@ import type { Store } from '../store.ts'
 import { findMemoryDuplicates, type MemoryCleanupPort, type MemoryDuplicate, type MemorySnapshot } from './duplicates.ts'
 import { MemoryWriteError, type MemoryEdit, type MemoryPatch, type MemoryPort, type MemoryWriteCode } from './memory.ts'
 import { findMemoryMerges, mergedMemoryBody, supportsMerge, type MemoryMerge, type MemoryMergeDecision, type MemoryMergePort } from './merges.ts'
+import { DreamingEventResult, eventDestination, isEventMemory, type DreamingEventDecision, type EventMemoryPort, type EventMigration } from './events.ts'
+import { auditEvidenceFingerprint, type AuditSignal, type IncrementalAudit } from './audit.ts'
 const RULE_VERSION = 'dsh-agent-1'
 const TIMEOUT_MS = 3 * 60_000
 const MEMORY_EXCERPT_LIMIT = 2400
+const EVENT_RUN_LIMIT = 20
+const INCREMENTAL_EVIDENCE_LIMIT = 8
 export interface DreamingEvidencePack {
   id: string
   project: string
@@ -26,9 +30,10 @@ type Candidate = { before: Experience | null; after: Experience; reason: string;
   audit?: { outcome: 'revise'; patch: MemoryPatch } | { outcome: 'remove' }
   memoryMatch?: { status: 'resolving' | 'no_match' | 'ambiguous' | 'failed'; stage?: MemoryCheckStage; detail?: string; errorCode?: MemoryWriteCode } }
 type Batch = { id: string; baseVersion: number; pack: DreamingEvidencePack; createdAt: string;
-  attempt: number; model: RoleModel | null; sessionId: string; deadline?: number } & (
+  attempt: number; model: RoleModel | null; sessionId: string; deadline?: number; eventReview?: true } & (
   { status: 'queued' | 'running' } | { status: 'no_change'; observation: string; finding?: 'keep' | 'insufficient' }
   | { status: 'failed'; error: 'timeout' | 'no_result' }
+  | { status: 'event_reviewed'; decision: DreamingEventDecision; migration?: EventMigration }
   | { status: 'ready' | 'published'; candidate: Candidate }
 )
 
@@ -41,8 +46,9 @@ export const DreamingResult = z.object({ result: z.discriminatedUnion('outcome',
 ]) }).strict()
 const citations = { support: z.array(reference).min(1).max(20), counterexamples: z.array(reference).max(20) }
 export const DreamingAuditResult = z.object({ result: z.discriminatedUnion('outcome', [
-  z.object({ outcome: z.literal('keep'), reason: statement }).strict(),
-  z.object({ outcome: z.literal('insufficient'), reason: statement }).strict(),
+  // Read-only outcomes keep only the validated reason. The input schema allows incidental extra fields.
+  z.object({ outcome: z.literal('keep'), reason: statement }),
+  z.object({ outcome: z.literal('insufficient'), reason: statement }),
   z.object({ outcome: z.literal('revise'), reason: statement, title: statement, verification: statement,
     previous: z.string().min(1).max(12_000), replacement: z.string().min(1).max(3000), ...citations }).strict(),
   z.object({ outcome: z.literal('remove'), reason: statement, ...citations }).strict(),
@@ -75,8 +81,10 @@ const currentVersion = record<number>('dreaming-live-version')
 const archiveVersion = family<number>('dreaming-live-archive-version:')
 const archiveSnapshots = family<Snapshot, [string, number]>('dreaming-live-archive-snapshot:')
 type BulkResult = { total: number; queued: number; existing: number; skipped: string[]; unavailable: string[];
-  archiveTotal?: number; archiveSkipped?: string[] }
+  archiveTotal?: number; archiveSkipped?: string[]; deferredEvents?: number }
+type BulkAuditInput = Omit<BulkResult, 'queued' | 'existing'> & { packs: DreamingEvidencePack[]; incremental?: IncrementalAudit }
 const lastBulk = record<BulkResult>('dreaming-live-bulk')
+const auditCheckpoint = family<{ digest: string; seen: string[]; batchId?: string }, [string, string]>('dreaming-audit-checkpoint:')
 const duplicates = family<MemoryDuplicate>('dreaming-memory-duplicate:')
 type DuplicateScan = { ids: string[]; total: number; skipped: string[]; unavailable: string[] }
 const duplicateScan = record<DuplicateScan>('dreaming-memory-duplicate-scan')
@@ -102,6 +110,7 @@ type Maintenance = {
 }
 const maintenanceRun = record<Maintenance>('dreaming-memory-maintenance')
 const firstMaintenanceAt = record<number>('dreaming-memory-maintenance-first-slot')
+const maintenanceRequested = record<boolean>('dreaming-memory-maintenance-requested')
 /** The batch or publication state no longer permits the requested operation. */
 export class DreamingConflict extends Error {}
 /** The requested batch does not exist in the local ledger. */
@@ -159,7 +168,33 @@ export class Dreaming {
     const finishedAt = maintenance?.finishedAt
     const merged = maintenance?.mergeIds?.filter(id => this.store.get(merges(id))?.status === 'verified').length
     const mergeIds = this.store.get(mergeScan)
-    return { mode: 'dsh' as const, pack: this.evidence(), batches: this.list(), published: this.current(), bulk: this.store.get(lastBulk) ?? null,
+    const batches = this.list()
+    const bulk = this.store.get(lastBulk) ?? null
+    const seenEvents = new Set<string>()
+    const eventBatches = batches.filter(batch => {
+      const uri = batch.eventReview && batch.pack.target?.uri
+      if (!uri || seenEvents.has(uri)) return false
+      seenEvents.add(uri)
+      return true
+    })
+    const eventDrafts = eventBatches.flatMap(batch => batch.status === 'event_reviewed' && batch.pack.target
+      ? [{ id: batch.id, uri: batch.pack.target.uri, decision: batch.decision, migration: batch.migration }] : [])
+    return { mode: 'dsh' as const, pack: this.evidence(), batches, published: this.current(), bulk,
+      ...(eventBatches.length || bulk?.deferredEvents ? { events: {
+        pending: eventBatches.filter(batch => batch.status === 'queued' || batch.status === 'running').length,
+        failed: eventBatches.filter(batch => batch.status === 'failed').length,
+        deferred: bulk?.deferredEvents ?? 0,
+        cases: eventDrafts.filter(draft => draft.decision.outcome === 'case').length,
+        experiences: eventDrafts.filter(draft => draft.decision.outcome === 'experience').length,
+        preferences: eventDrafts.filter(draft => draft.decision.outcome === 'preference').length,
+        discard: eventDrafts.filter(draft => draft.decision.outcome === 'discard').length,
+        unresolved: eventDrafts.filter(draft => draft.decision.outcome === 'defer').length,
+        migrated: eventDrafts.filter(draft => draft.decision.outcome !== 'discard' && draft.migration?.status === 'complete').length,
+        discarded: eventDrafts.filter(draft => draft.decision.outcome === 'discard' && draft.migration?.status === 'complete').length,
+        blocked: eventDrafts.filter(draft => draft.migration?.status === 'blocked').length,
+        waitingForMigration: eventDrafts.filter(draft => draft.migration?.status === 'pending' || draft.migration?.status === 'removing').length,
+        recent: eventDrafts.slice(0, EVENT_RUN_LIMIT),
+      } } : {}),
       ...(scan ? { duplicates: { ...scan, pairs: this.duplicatePairs().filter(pair =>
         scan.ids.includes(pair.id) || ['deleting', 'pending_verification', 'verified'].includes(pair.status)) } } : {}),
       ...(mergeIds ? { merges: this.mergePlans().filter(plan => mergeIds.includes(plan.id) || plan.status !== 'proposed')
@@ -175,6 +210,25 @@ export class Dreaming {
     return run?.finishedAt === undefined ? this.store.get(firstMaintenanceAt)! : nextDreamingMaintenanceAt(run.finishedAt)
   }
 
+  startMaintenanceNow(): { started: boolean } {
+    if (!this.maintenanceEnabled) throw new DreamingConflict('Dreaming maintenance is not enabled')
+    return this.store.atomic(() => {
+      const active = this.store.get(maintenanceRun)
+      if (this.maintenanceCollecting || (active && !active.finishedAt)) return { started: false }
+      this.store.set(maintenanceRequested, true)
+      this.effects.enqueue('dreaming-maintenance', 'daily', {})
+      return { started: true }
+    })
+  }
+
+  async retryEventMigration(id: string, memory: EventMemoryPort, paused: () => boolean): Promise<EventMigration | undefined> {
+    const batch = this.batch(id)
+    if (batch.status !== 'event_reviewed') throw new DreamingConflict('The batch has no event decision to apply')
+    await this.applyEventDecision(batch, memory, paused)
+    const current = this.batch(id)
+    return current.status === 'event_reviewed' ? current.migration : undefined
+  }
+
   private duplicatePairs() {
     return this.store.keys(duplicates).flatMap(name => {
       const pair = this.store.get(duplicates(name.slice(duplicates.prefix.length)))
@@ -182,8 +236,8 @@ export class Dreaming {
     })
   }
 
-  enableMaintenance(memory: MemoryPort & MemoryMergePort,
-    collect: () => Promise<Parameters<Dreaming['startAll']>[0]>, paused: () => boolean, now = Date.now): void {
+  enableMaintenance(memory: MemoryPort & MemoryMergePort & Pick<EventMemoryPort, 'createEventMemory'>,
+    collect: () => Promise<BulkAuditInput>, paused: () => boolean, now = Date.now): void {
     if (this.store.get(firstMaintenanceAt) === undefined) this.store.set(firstMaintenanceAt, nextDreamingMaintenanceAt(now()))
     this.maintenanceEnabled = true
     if (this.agent.assessMerge) {
@@ -203,7 +257,7 @@ export class Dreaming {
       let run = this.store.get(maintenanceRun)
       if (!run || run.finishedAt) {
         const remaining = this.maintenanceDue(run) - now()
-        if (remaining > 0) throw new PollAgain('Dreaming maintenance is scheduled', remaining)
+        if (remaining > 0 && !this.store.get(maintenanceRequested)) throw new PollAgain('Dreaming maintenance is scheduled', remaining)
         this.maintenanceCollecting = true
         const input = await collect().finally(() => { this.maintenanceCollecting = false })
         this.lifetime.throwIfAborted()
@@ -214,15 +268,20 @@ export class Dreaming {
             ? this.store.get(mergeScan)?.filter(id => this.store.get(merges(id))?.status === 'proposed')
             : undefined
           const allowed = new Set(pairIds)
-          const pairs = this.duplicatePairs().filter(pair => ['deleting', 'pending_verification'].includes(pair.status) ||
-            (allowed.has(pair.id) && pair.status === 'proposed'))
-          const recallChecks = this.list().flatMap(batch => batch.status === 'ready' && batch.candidate.review === 'approved' &&
+          const pairs = this.duplicatePairs().filter(pair => !isEventMemory(pair.keep.uri) && !isEventMemory(pair.remove.uri) &&
+            (['deleting', 'pending_verification'].includes(pair.status) || (allowed.has(pair.id) && pair.status === 'proposed')))
+          const batches = this.list()
+          const recallChecks = batches.flatMap(batch => batch.status === 'ready' && batch.candidate.review === 'approved' &&
+            !(batch.pack.target && isEventMemory(batch.pack.target.uri)) &&
             batch.candidate.memory?.errorCode === 'recall_pending' ? [batch.id] : [])
-          const next: Maintenance = { scannedAt: now(), batchIds: [...new Set([...batchIds, ...recallChecks])],
+          const eventRetries = batches.flatMap(batch => batch.status === 'event_reviewed' &&
+            (batch.migration?.status === 'pending' || batch.migration?.status === 'removing') ? [batch.id] : [])
+          const next: Maintenance = { scannedAt: now(), batchIds: [...new Set([...eventRetries, ...batchIds, ...recallChecks])],
             pairIds: pairs.map(pair => pair.id), mergeIds,
             protectedUris: [...new Set(pairs.flatMap(pair => [pair.remove.uri, pair.keep.uri]))],
             revised: 0, removed: 0, unresolved: 0 }
           this.store.set(maintenanceRun, next)
+          this.store.delete(maintenanceRequested)
           return next
         })
       }
@@ -240,7 +299,13 @@ export class Dreaming {
       } else if (batchId) {
         const batch = this.batch(batchId)
         if (batch.status === 'queued' || batch.status === 'running') throw new PollAgain('Waiting for Dreaming audit results', 1000)
+        if (batch.status === 'event_reviewed') {
+          await this.applyEventDecision(batch, memory, paused)
+          this.store.set(maintenanceRun, { ...run, batchIds: run.batchIds.slice(1) })
+          throw new PollAgain('Continuing Dreaming maintenance', 0)
+        }
         const actionable = batch.status === 'ready' && batch.candidate.audit?.outcome === 'revise' &&
+          !(batch.pack.target && isEventMemory(batch.pack.target.uri)) &&
           batch.candidate.review !== 'rejected' && batch.candidate.memory?.status !== 'verified' &&
           !run.protectedUris.includes(batch.candidate.audit.patch.uri)
         let result = actionable ? await this.correctMemory(batchId, memory).catch(() => undefined) : undefined
@@ -263,7 +328,63 @@ export class Dreaming {
     this.effects.enqueue('dreaming-maintenance', 'daily', {})
   }
 
+  private async applyEventDecision(batch: Extract<Batch, { status: 'event_reviewed' }>, memory: EventMemoryPort, paused: () => boolean) {
+    const source = batch.pack.target
+    if (!source || !isEventMemory(source.uri) || batch.decision.outcome === 'defer'
+      || batch.migration?.status === 'complete' || batch.migration?.status === 'blocked') return
+    const target = 'quote' in batch.decision ? eventDestination(source, batch.decision) : undefined
+    const uris = [source.uri, ...(target ? [target.uri] : [])]
+    if (uris.some(uri => this.activeMemoryUris.has(uri))) throw new PollAgain('Dreaming event migration is already running', 1000)
+    uris.forEach(uri => this.activeMemoryUris.add(uri))
+    let status: EventMigration['status'] = batch.migration?.status ?? 'pending'
+    const save = (next: EventMigration['status'], error?: string) => {
+      status = next
+      this.store.set(batches(batch.id), { ...batch, migration: { status, ...(target && { destination: target.uri }),
+        ...(error && { error: error.slice(0, 400) }) } })
+    }
+    const ensureRunning = () => {
+      this.lifetime.throwIfAborted()
+      if (paused()) throw new PollAgain('Dreaming event migration is paused', 60_000)
+    }
+    save(status)
+    try {
+      const current = await memory.readForDeletion(source.uri)
+      if (current ? current.digest !== source.digest || current.uri !== source.uri : status !== 'removing') return save('blocked')
+
+      let rechecked = current
+      if (target) {
+        let written = await memory.readForDeletion(target.uri)
+        if ((!written || written.content.trimEnd() !== target.content) && current && status !== 'removing') {
+          ensureRunning()
+          await memory.createEventMemory(target.uri, target.content)
+          written = await memory.readForDeletion(target.uri)
+        }
+        if (!written) return
+        if (written.uri !== target.uri || written.content.trimEnd() !== target.content) return save('blocked')
+        rechecked = await memory.readForDeletion(source.uri)
+      }
+      ensureRunning()
+      if (!rechecked) {
+        if (status === 'removing') save('complete')
+        else save('blocked')
+        return
+      }
+      if (rechecked.uri !== source.uri || rechecked.digest !== source.digest) return save('blocked')
+      save('removing')
+      await memory.deleteExact(source.uri)
+      if (!await memory.readForDeletion(source.uri)) save('complete')
+    } catch (error) {
+      this.lifetime.throwIfAborted()
+      if (error instanceof PollAgain) throw error
+      // Confirm the current state on a later maintenance run. The prior write or deletion may already have succeeded.
+      save(status, error instanceof Error ? error.message : String(error))
+    } finally {
+      uris.forEach(uri => this.activeMemoryUris.delete(uri))
+    }
+  }
+
   scanDuplicates({ targets, ...coverage }: Omit<DuplicateScan, 'ids'> & { targets: MemorySnapshot[] }): DuplicateScan {
+    targets = targets.filter(target => !isEventMemory(target.uri))
     const revisions = this.list().flatMap(batch => {
       if (batch.status !== 'ready' || batch.candidate.review !== 'approved' || batch.candidate.audit?.outcome !== 'revise') return []
       return [batch.candidate.audit.patch]
@@ -276,7 +397,7 @@ export class Dreaming {
       const result = { ...coverage, ids: pairs.map(pair => pair.id) }
       this.store.set(duplicateScan, result)
       const excluded = new Set(pairs.flatMap(pair => [pair.keep.uri, pair.remove.uri]))
-      for (const plan of this.mergePlans().filter(merging)) {
+      for (const plan of this.mergePlans().filter(plan => merging(plan) && this.canRunMerge(plan))) {
         excluded.add(plan.keep.uri)
         excluded.add(plan.source.uri)
       }
@@ -298,10 +419,11 @@ export class Dreaming {
   }
 
   private mergeUses(uri: string): boolean {
-    return this.mergePlans().some(plan => merging(plan) && (plan.keep.uri === uri || plan.source.uri === uri))
+    return this.mergePlans().some(plan => merging(plan) && this.canRunMerge(plan) && (plan.keep.uri === uri || plan.source.uri === uri))
   }
 
   private canRunMerge(plan: MemoryMerge): boolean {
+    if (isEventMemory(plan.source.uri) || isEventMemory(plan.keep.uri)) return false
     return merging(plan) || (plan.status === 'proposed' && this.store.get(mergeScan)?.includes(plan.id) === true)
   }
 
@@ -393,6 +515,9 @@ export class Dreaming {
     const pair = this.store.get(duplicates(id))
     if (!pair) throw new DreamingBatchMissing('Dreaming duplicate not found')
     if (pair.status === 'verified') return { status: 'verified' }
+    if (isEventMemory(pair.remove.uri) || isEventMemory(pair.keep.uri)) {
+      throw new DreamingConflict('Review events through the event cleanup plan')
+    }
     if (pair.status === 'blocked' || (pair.status === 'proposed' && !this.store.get(duplicateScan)?.ids.includes(id))) {
       throw new DreamingConflict('Scan for duplicates again before confirming deletion')
     }
@@ -440,33 +565,104 @@ export class Dreaming {
     return this.queueAll({ packs, ...coverage }).result
   }
 
-  private queueAll({ packs, ...coverage }: Omit<BulkResult, 'queued' | 'existing'> & { packs: DreamingEvidencePack[] }) {
+  private queueAll({ packs, incremental, ...coverage }: BulkAuditInput) {
     return this.store.atomic(() => {
       const pairIds = coverage.archiveTotal !== undefined ? this.scanDuplicates({
         total: coverage.total, skipped: coverage.skipped, unavailable: coverage.unavailable,
         targets: packs.flatMap(pack => pack.target ? [pack.target] : []),
       }).ids : []
       const model = this.store.settings().eval.model
-      const entries = packs.map(pack => this.queue(pack, model))
+      const previous = new Map<string, Batch>()
+      if (incremental) for (const batch of this.list()) {
+        const uri = batch.pack.target?.uri
+        if (uri && !isEventMemory(uri) && !previous.has(uri)) previous.set(uri, batch)
+      }
+      let eventQueued = 0
+      let deferredEvents = 0
+      let reused = 0
+      const entries: { id: string; queued: boolean }[] = []
+      for (const pack of packs) {
+        const event = pack.target && isEventMemory(pack.target.uri) ? pack.target : undefined
+        if (event && eventQueued >= EVENT_RUN_LIMIT) {
+          const existing = this.store.get(batches(this.eventBatchId(event)))
+          if (!existing || existing.status === 'failed') {
+            deferredEvents++
+            continue
+          }
+        }
+        const entry = incremental && pack.target && !event
+          ? this.queueIncremental(pack, pack.target, incremental.scope, incremental.signals.get(pack.target.uri) ?? [], model,
+            previous.get(pack.target.uri))
+          : this.queue(pack, model)
+        if (!entry) { reused++; continue }
+        if (event && entry.queued) eventQueued++
+        entries.push(entry)
+      }
       const queued = entries.filter(entry => entry.queued).length
-      const result = { ...coverage, queued, existing: packs.length - queued }
+      const result = { ...coverage, queued, existing: reused + entries.length - queued, ...(deferredEvents ? { deferredEvents } : {}) }
       this.store.set(lastBulk, result)
       return { result, pairIds, batchIds: entries.map(entry => entry.id) }
     })
   }
 
-  private queue(pack: DreamingEvidencePack, model: RoleModel | null): { id: string; queued: boolean } {
+  private queueIncremental(pack: DreamingEvidencePack, target: MemorySnapshot, scope: string, signals: AuditSignal[],
+    model: RoleModel | null, legacy?: Batch) {
+    const checkpointKey = auditCheckpoint(scope, key(target.uri))
+    const checkpoint = this.store.get(checkpointKey)
+    const prior = checkpoint?.batchId ? this.store.get(batches(checkpoint.batchId)) : legacy
+    const verified = prior?.status === 'ready' && prior.candidate.memory?.status === 'verified'
+      && prior.candidate.memory.updatedDigest === target.digest
+    const unchanged = verified || (checkpoint?.digest ?? prior?.pack.target?.digest) === target.digest
+    const seen = new Set(unchanged ? checkpoint?.seen : [])
+    if (unchanged && prior && (!checkpoint || (verified && checkpoint.digest !== target.digest))) {
+      for (const item of prior.pack.evidence) seen.add(auditEvidenceFingerprint(item))
+      for (const signal of signals) {
+        // The old journal stores selected excerpts only. Dates distinguish evidence after the legacy audit on first use.
+        const date = signal.modifiedAt ? Date.parse(signal.modifiedAt) : NaN
+        if (!Number.isFinite(date) || date <= Date.parse(prior.createdAt)) seen.add(signal.fingerprint)
+      }
+    }
+    const fresh = signals.filter(signal => !seen.has(signal.fingerprint))
+    let entry: { id: string; queued: boolean } | undefined
+    if (!unchanged || fresh.length) {
+      const evidence = new Map<string, DreamingEvidencePack['evidence'][number]>()
+      for (const { item, fingerprint } of [...fresh, ...signals]) {
+        if (!evidence.has(fingerprint)) evidence.set(fingerprint, item)
+        if (evidence.size === INCREMENTAL_EVIDENCE_LIMIT) break
+      }
+      const items = [...evidence.values()]
+      const fingerprint = key(...[...evidence.keys()].sort())
+      entry = this.queue({ ...pack, evidence: items }, model, key('dreaming-incremental-v1', scope, target.uri, target.digest, fingerprint))
+      for (const fingerprint of evidence.keys()) seen.add(fingerprint)
+    } else if (prior && (prior.status === 'queued' || prior.status === 'running' ||
+      (prior.status === 'ready' && prior.candidate.audit?.outcome === 'revise' &&
+        prior.candidate.review !== 'rejected' && prior.candidate.memory?.status !== 'verified'))) {
+      entry = { id: prior.id, queued: false }
+    }
+    const batchId = entry?.id ?? prior?.id
+    this.store.set(checkpointKey, { digest: target.digest, seen: [...seen], ...(batchId && { batchId }) })
+    return entry
+  }
+
+  private queue(pack: DreamingEvidencePack, model: RoleModel | null, identity?: string): { id: string; queued: boolean } {
+    const event = pack.target && isEventMemory(pack.target.uri) ? pack.target : undefined
     const snapshot = pack.target ? null : this.current(pack.archiveUri)
     if (snapshot && snapshot.experience.scope !== pack.project) throw new DreamingConflict('The archive project differs from the published Dreaming project')
     const baseVersion = snapshot?.version ?? 0
-    const id = key('dreaming', RULE_VERSION, pack.archiveUri ? 'archive' : String(baseVersion), JSON.stringify(pack), JSON.stringify(model))
+    const id = identity ?? (event ? this.eventBatchId(event)
+      : key('dreaming', RULE_VERSION, pack.archiveUri ? 'archive' : String(baseVersion), JSON.stringify(pack), JSON.stringify(model)))
     const existing = this.store.get(batches(id))
     if (existing && existing.status !== 'failed') return { id, queued: false }
     const attempt = (existing?.attempt ?? 0) + 1
     this.store.set(batches(id), { id, baseVersion, pack, status: 'queued', createdAt: new Date().toISOString(),
-      attempt, model, sessionId: this.agent.sessionId(pack.target ? `audit-${id}` : id, attempt) })
+      attempt, model, ...(event ? { eventReview: true } : {}),
+      sessionId: this.agent.sessionId(event ? `event-${id}` : pack.target ? `audit-${id}` : id, attempt) })
     this.effects.enqueue('dreaming', id, { batchId: id })
     return { id, queued: true }
+  }
+
+  private eventBatchId(event: MemorySnapshot): string {
+    return key('dreaming-event-review-v1', event.uri, event.digest)
   }
 
   private async organize(id: string): Promise<void> {
@@ -474,7 +670,7 @@ export class Dreaming {
     let batch = this.store.get(batches(id))
     if (!batch) return
     if (batch.status !== 'queued' && batch.status !== 'running') return
-    if (batch.pack.target && !batch.pack.evidence.length) {
+    if (!batch.eventReview && batch.pack.target && (isEventMemory(batch.pack.target.uri) || !batch.pack.evidence.length)) {
       this.store.set(batches(id), { ...batch, status: 'no_change', observation: '', finding: 'insufficient' })
       return
     }
@@ -516,8 +712,16 @@ export class Dreaming {
     this.store.atomic(() => {
       const batch = this.batch(id)
       if (batch.sessionId !== sessionId || this.lifetime.aborted) throw new DreamingConflict('This Dreaming attempt is no longer active')
-      if (batch.status === 'ready' || batch.status === 'no_change') return
+      if (batch.status === 'ready' || batch.status === 'no_change' || batch.status === 'event_reviewed') return
       if (batch.status !== 'running' || Date.now() >= batch.deadline!) throw new DreamingConflict('This Dreaming attempt is no longer active')
+      if (batch.eventReview) {
+        const { result: decision } = DreamingEventResult.parse(value)
+        if ('quote' in decision && !batch.pack.target?.content.includes(decision.quote)) {
+          throw new DreamingConflict('Quote a passage that appears in the original event')
+        }
+        this.store.set(batches(id), { ...batch, status: 'event_reviewed', decision })
+        return
+      }
       const { result } = batch.pack.target ? DreamingAuditResult.parse(value) : DreamingResult.parse(value)
       if (result.outcome === 'no_change') {
         this.store.set(batches(id), { ...batch, status: 'no_change', observation: result.reason })
@@ -605,6 +809,9 @@ export class Dreaming {
   async correctMemory(id: string, memory: MemoryPort): Promise<{ status: 'verified'; uri: string } |
     { status: 'no_match' | 'ambiguous'; detail?: string }> {
     const batch = this.correctionBatch(id)
+    if (batch.pack.target && isEventMemory(batch.pack.target.uri)) {
+      throw new DreamingConflict('Review events through the event cleanup plan')
+    }
     if (this.memoryMatches.has(id) || this.memoryWrites.has(id)) throw new DreamingConflict('This memory correction is already running')
     if (batch.candidate.review === 'rejected') throw new DreamingConflict('This candidate was rejected')
     if (batch.candidate.memory?.status === 'verified') return { status: 'verified', uri: batch.candidate.memory.uri }

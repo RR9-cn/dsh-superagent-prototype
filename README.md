@@ -34,7 +34,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 `pnpm check` runs the typecheck, the tests and the build.
 
-On macOS 14 or later, run `scripts/build-mate` with Swift 6.2 to build the Mate companion at `.artifacts/Mate.app`. Open it while the updated DSH desktop profile is running. The menu bar and floating companion open a short menu. Results appear as notes on the desktop behind app windows. Open a note to read its Ticket and take the note off the desktop. For a custom DSH state directory, set `MATE_ENDPOINT_FILE` to that directory's `mate-endpoint.json` when launching Mate.
+On macOS 14 or later, run `scripts/build-mate` with Swift 6.2 to build the Mate companion at `.artifacts/Mate.app`. Open it while the updated DSH desktop profile is running. The menu bar and floating companion open a short menu. Open Tickets needing a person appear as separate floating notes. Drag a note by its header to move it; Mate remembers each Ticket's position. Open the Ticket from its note, or accept it when review is pending. For a custom DSH state directory, set `MATE_ENDPOINT_FILE` to that directory's `mate-endpoint.json` when launching Mate.
 
 ## License
 

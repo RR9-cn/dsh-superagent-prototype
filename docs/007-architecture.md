@@ -276,6 +276,7 @@ The app still has a few channel-specific integrations:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/executor/codex-acceptance.ts` | Native same-turn evidence, deterministic checks and validation of cited acceptance decisions |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveFeishuBot` checks the optional bot using the same subprocess service as worker shells; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -329,6 +330,7 @@ The app still has a few channel-specific integrations:
 | `src/app/dreaming/audit.ts` | Reads current OpenViking memories and selects archive evidence for each original URI |
 | `src/app/dreaming/dreaming.ts` | Persists Dreaming batches, validated Agent proposals, reviews and local replay snapshots |
 | `src/app/dreaming/duplicates.ts` | Identifies identical memories and approved replacements with exact versions to retain and remove |
+| `src/app/dreaming/events.ts` | Identifies OpenViking event memories, validates cleanup decisions and constructs durable destinations with provenance |
 | `src/app/dreaming/openviking.ts` | Reads bounded evidence from a manually selected completed OpenViking Codex archive |
 | `src/app/dreaming/merges.ts` | Shortlists complementary memories, validates the merge assessment and composes a retained body with provenance |
 | `src/app/dreaming/memory.ts` | Stages exact OpenViking memory edits, performs guarded writes and verifies scoped retrieval |
@@ -417,6 +419,7 @@ The bundle patch inserts the main plugin and its router and Dreaming presets. Di
 
 | Test | Covers |
 | --- | --- |
+| `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |

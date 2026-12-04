@@ -15,6 +15,7 @@ function triggerTags(t: T, trigger: TriggerRow, subscribed?: Set<string>): React
   if (d.queued) tags.push(<Tag key="q" tone="info">{t('dispositionQueued')}</Tag>)
   else if (d.evaluating) tags.push(<Tag key="e" tone="info">{t('dispositionEvaluating')}</Tag>)
   else if (d.filtered) tags.push(<Tag key="f" tone="neutral">{t('tagFiltered', { reason: reasonLabel(t, d.filtered) })}</Tag>)
+  else if (d.recordedOnly) tags.push(<Tag key="r" tone="neutral">{t('dispositionRecordedOnly')}</Tag>)
   else if (d.decision && d.decision.outcome !== 'ignore') {
     const { tone, label } = decisionMark(t, d.decision.outcome)
     tags.push(<Tag key="d" tone={tone}>{label}</Tag>)

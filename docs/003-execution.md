@@ -10,15 +10,21 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | --- | --- | --- |
 | person / delivery | Delivering an Input to the Executor Session failed; it is retried after 2 seconds, then after a delay that doubles up to a minute, and a success, a new Assignment or the Ticket's end clears it | Input undelivered |
 | person / answer | It has an Attention | Awaiting answer |
-| person / review | The latest Report is `ready` | Awaiting review |
-| person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
+| person / review | The latest Report is `ready`, or the Codex turn finished with a `review` report and there are no inputs awaiting delivery | Awaiting review |
+| person / blocked | The latest Report is `blocked`, and no person's message reached the Ticket since | Blocked |
+| person / failed | The latest Report is `failed` from execution, and no person's message reached the Ticket since | Execution failed |
+| person / acceptance_failed | Automatic acceptance reports `failed` with `origin: acceptance`, and no person's message reached the Ticket since; historical acceptance reports without an origin use their original `自动验收未通过` prefix | Acceptance failed |
 | working / queued | No Assignment, or a pending one | Queued |
 | idle | The latest Report is `waiting`, or the Assignment ended | Waiting for a Trigger |
 | working | Everything else | Working |
 
 A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
 
+Execution failures and automatic acceptance failures retain the same retry hold in the Engine, but the Report's `origin` distinguishes them for display. The panel and Mate show `执行失败` for the former and `验收未通过` for the latter. The legacy summary prefix is used only to display acceptance failures recorded before `origin` was persisted.
+
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
+
+A direct Codex assignment is observed through its bound thread and exact dispatched turn. When the executor observes a newly completed turn, it queues an acceptance effect that reads the original local Codex rollout by thread and turn ID. The bridge is not needed to read acceptance evidence. An exact standalone test request can be verified against its recorded command and exit code. Other requests can receive one isolated model review that must quote the original requirement and same-turn tool output. Verified passes record `ready`; observed mismatches record `failed`. Missing, conflicting, or unavailable evidence stays Awaiting review with the gap in the ticket. The requester can confirm completion through the existing confirmation flow. A failed turn reports Failed, and interrupted or cancelled turns report Blocked. In-flight legacy dispatches still accept a valid structured receipt. On startup, DSH resumes already queued acceptance effects. Old reports can be reconciled from the original local turn without starting acceptance or sending another message.
 
 ## The Executor
 

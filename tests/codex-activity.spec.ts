@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { localCodexActivity } from '../src/executor/codex-activity.ts'
+import { localCodexTerminalTurn } from '../src/executor/codex-history.ts'
 
 it('keeps original Codex turn evidence for active and waiting work, then clears finished tasks', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-codex-memory-')))
@@ -36,13 +37,21 @@ it('keeps original Codex turn evidence for active and waiting work, then clears 
     const blocker = thread('回执待确认', [start, event('task_complete', { turn_id: turn,
       last_agent_message: '完成了 Beta 核验。\n待确认：生产任务号' })])
     thread('普通已完成任务', [start, done])
-    thread('已中断任务', [start, event('turn_aborted', { turn_id: turn })])
+    const interrupted = thread('已中断任务', [start, event('turn_aborted', { turn_id: turn })])
     thread('其他工作区', [start], root)
     thread('已归档', [start], workspace, 'vscode', 1)
     thread('后台子代理', [start], workspace, '{"subagent":{}}')
     const stale = thread('陈旧的未完成标记', [start])
     utimesSync(stale.path, (now - 10_800_000) / 1000, (now - 10_800_000) / 1000)
     db.close()
+    const signal = new AbortController().signal
+    expect(await localCodexTerminalTurn(workspace, blocker.id, turn, signal, home))
+      .toEqual({ status: 'completed', final: '完成了 Beta 核验。\n待确认：生产任务号' })
+    expect(await localCodexTerminalTurn(workspace, interrupted.id, turn, signal, home))
+      .toEqual({ status: 'aborted' })
+    expect(await localCodexTerminalTurn(workspace, active.id, turn, signal, home)).toBeUndefined()
+    expect(await localCodexTerminalTurn(root, blocker.id, turn, signal, home)).toBeUndefined()
+    expect(await localCodexTerminalTurn(workspace, blocker.id, randomUUID(), signal, home)).toBeUndefined()
     const read = () => localCodexActivity([workspace], new AbortController().signal, now, home)
     const seen = await read()
     expect(seen).toHaveLength(3)

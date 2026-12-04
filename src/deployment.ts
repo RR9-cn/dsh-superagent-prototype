@@ -16,8 +16,6 @@ export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   repositoryPath: absolute('Optional local Git worktree for read-only assessment context.'),
   memoryVaultPath: absolute('Dedicated Obsidian vault for SuperAgent short- and long-term memory.'),
-  // Accept the retired field when loading existing desktop profiles.
-  codexFollowupPath: s.string(),
   dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
   codexBridgeNode: absolute('Node executable for the local Codex Bridge.'),
   codexBridgeLauncher: absolute('Local Codex Bridge MCP launcher. Enables direct Codex ticket execution with registered project paths.'),

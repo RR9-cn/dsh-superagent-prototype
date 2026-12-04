@@ -1,13 +1,14 @@
 /** Source message link resolution and candidate card assembly for the main Session. */
 import type { Candidate, Ticket, Trigger } from '../core/index.ts'
-import { DINGTALK } from '../sources/dingtalk.ts'
+import { DINGTALK, dingTalkMeta } from '../sources/dingtalk.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { triggerMessage } from './ticket-context.ts'
 import { relatedTickets, ticketCard, triggerCard } from './cards.ts'
 import type { Store } from './store.ts'
+import { waitingDingTalkResult } from './dingtalk-memory-signal.ts'
 
 export interface LinkHost {
-  readonly store: Pick<Store, 'settings' | 'triggers' | 'threads' | 'tickets'>
+  readonly store: Pick<Store, 'settings' | 'triggers' | 'threads' | 'tickets' | 'read'>
   readonly sources: SourceRegistry
 }
 
@@ -27,12 +28,30 @@ function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Tic
   for (const ticket of known) ids.delete(ticket.id)
   return [...ids].flatMap(id => host.store.tickets.get(id) ?? []).slice(0, 4)
 }
+
+/** Active Codex work to compare before opening a DingTalk ticket. Prefer the same conversation, then the same requester. */
+export function openDingTalkWork(store: Pick<Store, 'tickets' | 'triggers'>, trigger: Trigger) {
+  const conversation = dingTalkMeta(trigger.meta)?.conversationId
+  return store.tickets.open().flatMap(ticket => {
+    if (ticket.executionTarget !== 'codex') return []
+    const origin = store.triggers.get(ticket.origin.triggerId)
+    if (!origin || origin.source !== DINGTALK) return []
+    const sameConversation = !!conversation && dingTalkMeta(origin.meta)?.conversationId === conversation
+    const sameRequester = origin.actor.id === trigger.actor.id
+    return [{ ticket, priority: Number(sameConversation) * 2 + Number(sameRequester), sameConversation, sameRequester }]
+  }).sort((a, b) => b.priority - a.priority).slice(0, 8).map(({ ticket, sameConversation, sameRequester }) => ({
+    ...ticketCard(ticket), same_conversation: sameConversation, same_requester: sameRequester,
+    source_request: `trigger/${ticket.origin.triggerId}`,
+  }))
+}
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate) {
   const primary = candidate.triggers.at(-1)!
   const settings = host.store.settings()
   const delivered = host.store.triggers.disposition(primary.id)?.fanout ?? []
-  const referenced = referencedTickets(host, primary, candidate.tickets)
+  const dingTalk = primary.source === DINGTALK
+  const resultFor = dingTalk && !primary.addressed ? waitingDingTalkResult(host.store, primary) : undefined
+  const referenced = referencedTickets(host, primary, resultFor ? [...candidate.tickets, resultFor] : candidate.tickets)
   // Triggers that a worker Session handed back as outside its ticket's scope, with the worker's reason.
   const handedBack = candidate.triggers.flatMap(trigger => (host.store.triggers.disposition(trigger.id)?.handbacks ?? [])
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
@@ -42,7 +61,10 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
-    next_action: primary.source === DINGTALK ? 'Read orchestrator_dingtalk_context. For new actionable work, choose the matching Agent from orchestrator_hifox_agents and pass its ID to orchestrator_route. Use manual when no suitable Agent can be selected.'
+    ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary) } : {}),
+    ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
+    next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
+      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the request with open_dingtalk_work before routing. Attach a verified continuation; use manual if its destination is uncertain. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }

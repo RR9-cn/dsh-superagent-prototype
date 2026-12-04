@@ -58,7 +58,7 @@ For an unlisted person, an explicit admission cell takes precedence even on a Th
 Each Source's Policy has an admission table. Its rows are receiving scopes:
 
 - **Feishu:** each configured chat, other chats the bot receives mentions from, and direct messages. Other chats are received only when **其他群** is set to **仅 @** on the Feishu card.
-- **DingTalk pilot:** verified group mentions and direct messages from any sender in the receiving scope are explicit requests. Ordinary group messages supply context for routing.
+- **DingTalk pilot:** verified group mentions and direct messages from any sender in the receiving scope are explicit requests. Ordinary group messages are retained as context. A reply on a subscribed thread reaches its existing ticket. Only a positively stated result with a verified reference to exactly one waiting ticket in the same conversation enters automatic assessment from an otherwise unowned message, subject to the accept mode and admission overrides.
 
 A row has up to three cells. Each cell decides whether a message becomes an explicit request, an inferred candidate or nothing:
 

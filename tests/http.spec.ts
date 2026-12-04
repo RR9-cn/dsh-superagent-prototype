@@ -1,11 +1,13 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Dreaming, type DreamingAgentPort, type DreamingEvidencePack } from '../src/app/dreaming/dreaming.ts'
+import { Dreaming, DreamingAuditResult, type DreamingAgentPort, type DreamingEvidencePack } from '../src/app/dreaming/dreaming.ts'
 import type { MemoryCleanupPort } from '../src/app/dreaming/duplicates.ts'
 import type { MemoryMergePort } from '../src/app/dreaming/merges.ts'
+import { eventDestination, type EventMemoryPort } from '../src/app/dreaming/events.ts'
+import { auditEvidenceFingerprint, type AuditSignal } from '../src/app/dreaming/audit.ts'
 import type { MemoryPort } from '../src/app/dreaming/memory.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
@@ -58,11 +60,13 @@ it('serves a read-only Mate snapshot with open work and successful results', asy
       report: { state: 'blocked', summary: 'Waiting for permission', at } }] })
     store.tickets.save({ ...ticket, id: 'completed', ended: { by: 'human', outcome: 'completed', at } })
     store.tickets.save({ ...ticket, id: 'stopped', ended: { by: 'human', outcome: 'stopped', at } })
+    store.db.prepare('INSERT INTO codex_ticket_binding (ticket, value) VALUES (?, ?)').run('blocked',
+      JSON.stringify({ threadId: '01a23f8d-4d10-7a42-bdf7-e0d6fc49d8ba', workspace: '/tmp/project', state: 'review' }))
     const call = serve({ store })
     expect(await call('GET', 'mate/snapshot')).toEqual({ status: 200, body: {
       tickets: [
         { id: 'blocked', title: 'Export', stage: 'person', action: 'blocked', executionTarget: 'codex', source: 'dingtalk',
-          updatedAt: at, reportAt: at, summary: 'Waiting for permission' },
+          updatedAt: at, reportAt: at, summary: 'Waiting for permission', codexThreadId: '01a23f8d-4d10-7a42-bdf7-e0d6fc49d8ba' },
         { id: 'active', title: 'Export', stage: 'working', action: 'queued', executionTarget: 'codex', source: 'dingtalk',
           updatedAt: at, summary: '' },
       ],
@@ -89,6 +93,20 @@ it('announces the actual Mate endpoint privately and removes it on shutdown', ()
   } finally {
     rmSync(directory, { force: true, recursive: true })
   }
+})
+
+it('accepts a Mate result only through a validated local management request', async () => {
+  const acceptReview = vi.fn()
+  const requestPass = vi.fn()
+  const call = serve({ engine: { acceptReview }, requestPass })
+  const path = 'mate/tickets/work%2Fone/accept-review'
+  const reviewed = { updatedAtMs: 1796205600007 }
+  expect((await call('POST', path, reviewed, { origin: 'https://example.invalid' })).status).toBe(403)
+  expect((await call('POST', path, {})).status).toBe(400)
+  expect(acceptReview).not.toHaveBeenCalled()
+  expect(await call('POST', path, reviewed)).toEqual({ status: 200, body: { completed: true } })
+  expect(acceptReview).toHaveBeenCalledExactlyOnceWith('work/one', reviewed.updatedAtMs)
+  expect(requestPass).toHaveBeenCalledTimes(1)
 })
 
 it('resumes a queued Dreaming Agent batch after restart and publishes only its approved result', async () => {
@@ -350,6 +368,60 @@ it('reports the failed check stage, leaves an ambiguous match alone, and updates
   }
 })
 
+it('strips extra audit fields only for read-only outcomes and allows them in the tool input schema', () => {
+  const reason = 'The available evidence does not warrant a change.'
+  for (const outcome of ['keep', 'insufficient']) {
+    expect(DreamingAuditResult.parse({ result: { outcome, reason, support: ['root'], verification: 'Run the tests' } }))
+      .toEqual({ result: { outcome, reason } })
+  }
+  const citations = { support: ['root'], counterexamples: [] }
+  expect(DreamingAuditResult.safeParse({ result: { outcome: 'remove', reason, ...citations, extra: true } }).success).toBe(false)
+  expect(DreamingAuditResult.safeParse({ result: { outcome: 'revise', reason, title: 'Compiler', verification: 'Run the compiler',
+    previous: 'old', replacement: 'new', ...citations, extra: true } }).success).toBe(false)
+  const resultSchema = z.toJSONSchema(DreamingAuditResult, { io: 'input' }).properties?.result
+  const branches = typeof resultSchema === 'object' ? resultSchema.oneOf ?? [] : []
+  expect(branches.map(branch => typeof branch === 'object' && branch.additionalProperties)).toEqual([undefined, undefined, false, false])
+})
+
+it('drafts bounded event cleanup plans once per source revision and keeps events out of duplicate deletion', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dreaming-event-review-'))
+  const store = new Store(join(directory, 'db.sqlite'))
+  const effects = new Effects(store, new HealthBoard())
+  const quote = 'The test run confirmed the behavior.'
+  const packs = Array.from({ length: 21 }, (_, index) => ({ ...testEvidence, id: String(index), evidence: [],
+    target: { uri: `viking://~/peers/project/memories/events/2026/12/03/${index}.md`, digest: 'same-body', content: quote } }))
+  const advance = vi.fn<DreamingAgentPort['advance']>(async ({ pack, sessionId }, submit) => {
+    expect(sessionId).toMatch(/^event-/)
+    if (pack.id === '0') {
+      const result = { outcome: 'experience', reason: 'Reusable check', title: 'Validate on the original path', summary: quote, quote }
+      expect(() => submit({ result: { ...result, quote: 'This quote is not in the source.' } })).toThrow('original event')
+      submit({ result })
+    } else if (pack.id === '1') {
+      submit({ result: { outcome: 'defer', reason: 'Final evidence has not arrived.' } })
+    } else submit({ result: { outcome: 'discard', reason: 'Routine progress' } })
+    return 'finished'
+  })
+  try {
+    const dreaming = new Dreaming(store, effects, { sessionId: id => id, cancel: () => true, advance }, new AbortController().signal)
+    const start = () => dreaming.startAll({ packs, total: packs.length, archiveTotal: 0, skipped: [], unavailable: [] })
+    effects.start()
+    expect(start()).toMatchObject({ queued: 20, deferredEvents: 1 })
+    await effects.idle('dreaming')
+    expect(dreaming.view().duplicates?.pairs).toEqual([])
+    expect(dreaming.view().events).toMatchObject({ experiences: 1, discard: 18, unresolved: 1, deferred: 1, pending: 0 })
+    expect(dreaming.view().events?.recent.find(draft => draft.uri === packs[0]!.target.uri)?.decision)
+      .toMatchObject({ outcome: 'experience', quote })
+    expect(start()).toMatchObject({ queued: 1, existing: 20 })
+    await effects.idle('dreaming')
+    expect(start()).toMatchObject({ queued: 0, existing: 21 })
+    expect(advance).toHaveBeenCalledTimes(21)
+  } finally {
+    await effects.drain()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 it('audits the existing memory before proposing a patch or recommending removal', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dreaming-audit-'))
   const store = new Store(join(directory, 'db.sqlite'))
@@ -497,7 +569,7 @@ it.each(['daily', 'merge', 'changed', 'skip', 'bad-evidence'])('automatically pr
       expect(actions).toEqual([])
     }
     // Enabling automatic maintenance also resumes candidates saved before startup.
-    dreaming.enableMaintenance(memory, async () => {
+    dreaming.enableMaintenance({ ...memory, async createEventMemory() { throw new Error('Unexpected event migration') } }, async () => {
       expect(outcome).toBe('daily')
       const targets = [keep, old, other]
       return { packs: targets.map(target => ({ ...testEvidence, target, evidence: [] })), total: targets.length,
@@ -542,6 +614,34 @@ it.each(['daily', 'merge', 'changed', 'skip', 'bad-evidence'])('automatically pr
   }
 })
 
+it('starts the incremental maintenance immediately through its manual trigger', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dreaming-maintenance-now-'))
+  const store = new Store(join(directory, 'db.sqlite'))
+  const now = Date.parse('2026-12-03T04:00:00Z')
+  const effects = new Effects(store, new HealthBoard(), () => now)
+  const dreaming = new Dreaming(store, effects, {
+    sessionId: id => id, cancel: () => true, async advance() { throw new Error('No batches were queued') },
+  }, new AbortController().signal)
+  let scans = 0
+  const illegal = async () => { throw new Error('No OpenViking write expected') }
+  try {
+    expect(() => dreaming.startMaintenanceNow()).toThrow('not enabled')
+    dreaming.enableMaintenance({
+      preview: illegal, find: illegal, prepare: illegal, apply: illegal, readForDeletion: illegal,
+      deleteExact: illegal, verifyRemoval: illegal, recallsMerge: illegal, createEventMemory: illegal,
+    }, async () => { scans++; return { packs: [], total: 0, skipped: [], unavailable: [], archiveTotal: 0 } }, () => false, () => now)
+    effects.start()
+    expect(dreaming.startMaintenanceNow()).toEqual({ started: true })
+    await effects.idle()
+    expect(scans).toBe(1)
+    expect(dreaming.view().maintenance).toMatchObject({ active: false, finishedAt: new Date(now).toISOString() })
+  } finally {
+    await effects.drain()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 it('runs automatic corrections and duplicate cleanup at 02:00 Beijing time', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dreaming-maintenance-'))
   const store = new Store(join(directory, 'db.sqlite'))
@@ -574,7 +674,7 @@ it('runs automatic corrections and duplicate cleanup at 02:00 Beijing time', asy
       },
     }, new AbortController().signal)
     let scans = 0
-    dreaming.enableMaintenance(memory, async () => {
+    dreaming.enableMaintenance({ ...memory, async createEventMemory() { throw new Error('Unexpected event migration') } }, async () => {
       scans++
       return { packs: [{ ...testEvidence, target }, ...[keep, remove].map(target => ({ ...testEvidence, target, evidence: [] }))],
         total: 3, skipped: [], unavailable: [], archiveTotal: 1 }
@@ -600,6 +700,174 @@ it('runs automatic corrections and duplicate cleanup at 02:00 Beijing time', asy
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+it('audits only new memory versions or fresh corroborating evidence during nightly maintenance', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dreaming-incremental-'))
+  const store = new Store(join(directory, 'db.sqlite'))
+  let now = Date.parse('2026-12-02T17:59:59Z')
+  const effects = new Effects(store, new HealthBoard(), () => now)
+  const uri = 'viking://~/memories/experiences/compiler.md'
+  let target = { uri, digest: 'first', content: 'The compiler wrapper must be invoked from the checkout.' }
+  const advance = vi.fn<DreamingAgentPort['advance']>(async (_input, submit) => {
+    if (advance.mock.calls.length !== 2) submit({ result: { outcome: 'keep', reason: 'The original result still applies.' } })
+    return 'finished'
+  })
+  const illegal = async () => { throw new Error('Unexpected OpenViking side effect') }
+  const memory: MemoryPort & MemoryMergePort & EventMemoryPort = {
+    find: illegal, preview: illegal, prepare: illegal, apply: illegal, readForDeletion: illegal, deleteExact: illegal,
+    verifyRemoval: illegal, recallsMerge: illegal, createEventMemory: illegal,
+  }
+  try {
+    const dreaming = new Dreaming(store, effects, { sessionId: id => id, cancel: () => true, advance }, new AbortController().signal)
+    const initial = { packs: [{ ...testEvidence, target }], total: 1, skipped: [], unavailable: [] }
+    // A completed pre-upgrade audit should seed the checkpoint without spending another model call.
+    dreaming.startAll(initial)
+    effects.start()
+    await effects.idle()
+    const legacyAt = Date.parse(dreaming.view().batches[0]!.createdAt)
+    const evidence = (id: string, text: string, timestamp: number): AuditSignal => {
+      const item = { id, text, kind: 'tool-result' as const, source: `archive/${id}` }
+      return { item, fingerprint: auditEvidenceFingerprint(item), modifiedAt: new Date(timestamp).toISOString() }
+    }
+    const old = evidence('old', 'An older compiler verification.', legacyAt - 1000)
+    const fresh = evidence('new', 'The wrapper also works after moving the checkout.', legacyAt + 1000)
+    const insignificant = { id: 'generic', kind: 'user-report' as const, source: 'elsewhere', text: 'Build status update.' }
+    let signals = [old]
+    dreaming.enableMaintenance(memory, async () => ({
+      ...initial,
+      packs: [{ ...testEvidence, target, evidence: [insignificant, ...signals.map(signal => signal.item)] }],
+      incremental: { scope: 'fixture-account', signals: new Map([[uri, signals]]) },
+    }), () => false, () => now)
+    const night = async (date: string) => {
+      now = Date.parse(date)
+      await effects.idle()
+      now += 1000
+      await effects.idle()
+    }
+    await night('2026-12-02T18:00:00Z')
+    expect(advance).toHaveBeenCalledTimes(1)
+
+    signals = [old, fresh]
+    await night('2026-12-03T18:00:00Z')
+    expect(advance).toHaveBeenCalledTimes(2)
+    expect(advance.mock.lastCall?.[0].pack.evidence.map(item => item.id)).toEqual(['new', 'old'])
+    expect(dreaming.view().batches.some(batch => batch.status === 'failed')).toBe(true)
+
+    signals = [old]
+    await night('2026-12-04T18:00:00Z')
+    signals = [fresh, old, evidence('copied', fresh.item.text, legacyAt + 2000)]
+    await night('2026-12-05T18:00:00Z')
+    expect(advance).toHaveBeenCalledTimes(2)
+
+    target = { ...target, digest: 'second', content: 'The wrapper can be invoked from another directory.' }
+    await night('2026-12-06T18:00:00Z')
+    expect(advance).toHaveBeenCalledTimes(3)
+    expect(advance.mock.lastCall?.[0].pack.target?.digest).toBe('second')
+  } finally {
+    await effects.drain()
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it.each(['success', 'overwrite', 'changed', 'unverified', 'discard', 'discard-changed', 'defer', 'lost-delete-receipt', 'discard-lost-receipt'] as const)(
+  'applies the event cleanup decision safely (%s)', async scenario => {
+    const directory = mkdtempSync(join(tmpdir(), 'dreaming-event-migration-'))
+    const store = new Store(join(directory, 'db.sqlite'))
+    let now = Date.parse('2026-12-02T17:59:59Z')
+    const effects = new Effects(store, new HealthBoard(), () => now)
+    const namespace = 'viking://~/peers/project/memories'
+    const reference = 'viking://~/sessions/run/history/archive_001/messages.jsonl#L7'
+    const quote = 'The original scenario passed on Beta.'
+    const target = { uri: `${namespace}/events/2026/12/02/result.md`, digest: 'event-version', content: `${quote}\n${reference}` }
+    const entries = new Map([[target.uri, target]])
+    if (scenario === 'overwrite') {
+      const destination = eventDestination(target, { outcome: 'case', reason: 'Existing result',
+        title: 'Beta verification', summary: quote, quote })
+      entries.set(destination.uri, { uri: destination.uri, content: 'Outdated result', digest: 'old-destination' })
+    }
+    const discard = scenario.startsWith('discard')
+    const defer = scenario === 'defer'
+    const changed = scenario === 'changed' || scenario === 'discard-changed'
+    const ambiguousDeletion = scenario === 'lost-delete-receipt' || scenario === 'discard-lost-receipt'
+    let allowReadback = scenario !== 'unverified'
+    let loseReceipt = ambiguousDeletion
+    const createEventMemory = vi.fn(async (uri: string, content: string) => {
+      expect(uri).toMatch(new RegExp(`/cases/event-[a-f0-9]+\\.md$`))
+      expect(uri.startsWith(namespace)).toBe(true)
+      expect(content).toContain(quote)
+      expect(content).toContain(reference)
+      expect(content).toContain(target.uri)
+      expect(entries.has(uri)).toBe(scenario === 'overwrite')
+      entries.set(uri, { uri, content, digest: 'destination-version' })
+      if (scenario === 'changed') entries.set(target.uri, { ...target, digest: 'new-revision' })
+    })
+    const deleteExact = vi.fn(async (uri: string) => {
+      expect(uri).toBe(target.uri)
+      expect(allowReadback).toBe(true)
+      expect([...entries.keys()].some(uri => uri.includes('/cases/'))).toBe(!discard)
+      entries.delete(uri)
+      if (loseReceipt) { loseReceipt = false; throw new Error('The deletion response was lost') }
+    })
+    const memory: MemoryPort & MemoryMergePort & EventMemoryPort = {
+      createEventMemory, deleteExact,
+      async readForDeletion(uri) { return uri === target.uri || allowReadback ? entries.get(uri) ?? null : null },
+      async find() { throw new Error('Unexpected search') },
+      async preview() { throw new Error('Unexpected preview') },
+      async prepare() { throw new Error('Unexpected staged patch') },
+      async apply() { throw new Error('Unexpected edit') },
+      async verifyRemoval() { throw new Error('Unexpected duplicate removal') },
+      async recallsMerge() { throw new Error('Unexpected merge') },
+    }
+    const advance = vi.fn<DreamingAgentPort['advance']>(async (_input, submit) => {
+      submit({ result: discard ? { outcome: 'discard', reason: 'Routine status' } :
+        defer ? { outcome: 'defer', reason: 'Waiting for production evidence' } :
+          { outcome: 'case', reason: 'A useful verified example', title: 'Beta verification', summary: quote, quote } })
+      if (scenario === 'discard-changed') entries.set(target.uri, { ...target, digest: 'new-revision' })
+      return 'finished'
+    })
+    try {
+      const dreaming = new Dreaming(store, effects, { sessionId: id => id, cancel: () => true, advance }, new AbortController().signal)
+      dreaming.enableMaintenance(memory, async () => ({
+        packs: entries.has(target.uri) ? [{ ...testEvidence, target, evidence: [] }] : [],
+        total: entries.has(target.uri) ? 1 : 0, skipped: [], unavailable: [], archiveTotal: 0,
+      }), () => false, () => now)
+      effects.start()
+      await effects.idle()
+      now += 1000
+      await effects.idle()
+      now += 1000
+      await effects.idle()
+      const removed = scenario === 'success' || scenario === 'overwrite' || scenario === 'discard' || ambiguousDeletion
+      expect(createEventMemory).toHaveBeenCalledTimes(discard || defer ? 0 : 1)
+      expect(entries.has(target.uri)).toBe(!removed)
+      expect(deleteExact).toHaveBeenCalledTimes(Number(removed))
+      expect(dreaming.view().events).toMatchObject({
+        migrated: Number(scenario === 'success' || scenario === 'overwrite'), blocked: Number(changed), discard: Number(discard),
+        discarded: Number(scenario === 'discard'), unresolved: Number(defer),
+      })
+      if (scenario === 'unverified' || ambiguousDeletion) {
+        expect(dreaming.view().events?.waitingForMigration).toBe(1)
+        allowReadback = true
+        if (scenario === 'unverified') {
+          const id = dreaming.view().events?.recent[0]?.id
+          expect(id).toBeDefined()
+          await expect(dreaming.retryEventMigration(id!, memory, () => false)).resolves.toMatchObject({ status: 'complete' })
+        } else {
+          now = Date.parse('2026-12-03T18:00:00Z')
+          await effects.idle()
+        }
+        expect(advance).toHaveBeenCalledTimes(1)
+        expect(createEventMemory).toHaveBeenCalledTimes(Number(!discard))
+        expect(deleteExact).toHaveBeenCalledTimes(1)
+        expect(dreaming.view().events).toMatchObject({ migrated: Number(!discard), discarded: Number(discard), waitingForMigration: 0 })
+      }
+    } finally {
+      await effects.drain()
+      store.close()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
 
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []

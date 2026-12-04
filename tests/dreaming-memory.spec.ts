@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { openVikingMemory } from '../src/app/dreaming/memory.ts'
 import { findMemoryDuplicates } from '../src/app/dreaming/duplicates.ts'
 import type { MemoryMerge } from '../src/app/dreaming/merges.ts'
@@ -11,6 +12,28 @@ const previous = 'Use the wrapper.'
 const replacement = 'Check the working directory.'
 const original = `# Test setup\n${previous}\nKeep this line.`
 const connection = async () => ({ url: 'https://example.test/openviking', api_key: 'fixture' })
+
+it('writes an event destination through the CLI, including when it already exists', async () => {
+  const content = '# Confirmed procedure\n\nVerified in the project.'
+  let destination = canonical
+  const run = vi.fn<PilotCommand>(async (_binary, args, options) => {
+    expect(args.slice(0, 2)).toEqual(['write', uri])
+    expect(args).toContain('--mode')
+    expect(args).toContain('create')
+    expect(options.timeoutMs).toBe(90_000)
+    expect(readFileSync(args[args.indexOf('--from-file') + 1]!, 'utf8')).toBe(content)
+    return { code: 0, stdout: JSON.stringify({ ok: true, result: { uri: destination } }), stderr: '' }
+  })
+  const http: typeof fetch = vi.fn(async () => { throw new Error('Event migration must use the CLI') })
+  const memory = openVikingMemory('ov', new AbortController().signal, http, run, connection)
+  await expect(memory.createEventMemory(uri, content)).resolves.toBeUndefined()
+  destination = canonical.replace('test.md', 'other.md')
+  await expect(memory.createEventMemory(uri, content)).rejects.toMatchObject({ code: 'redirected_uri' })
+  destination = canonical
+  await expect(memory.createEventMemory(uri, content)).resolves.toBeUndefined()
+  expect(run).toHaveBeenCalledTimes(3)
+  expect(http).not.toHaveBeenCalled()
+})
 
 it('finds an approved replacement without relying on filename similarity', () => {
   const entry = (uri: string, content: string) => ({ uri, content, digest: createHash('sha256').update(content).digest('hex') })

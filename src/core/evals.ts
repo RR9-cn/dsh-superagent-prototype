@@ -169,7 +169,7 @@ export class Evals extends EnginePart {
     if (!trigger) throw new UserError('unknownTrigger')
     if (this.holding(triggerId) || this.repo.triggers.disposition(triggerId)?.requesterCompletionFor) return false
     this.queueForEval(trigger)
-    const disposition = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at: this.now() }
+    const { recordedOnly: _recorded, ...disposition } = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at: this.now() }
     this.repo.triggers.saveDisposition(triggerId, { ...disposition, requeued: true })
     return true
   }
@@ -181,15 +181,23 @@ export class Evals extends EnginePart {
       || !this.options.scope.scope(trigger).listened) return false
     const addressed = { ...trigger, addressed: 'mention' as const }
     this.repo.triggers.save(addressed)
+    if (disposition.recordedOnly) {
+      const { recordedOnly: _recorded, ...promoted } = disposition
+      this.repo.triggers.saveDisposition(triggerId, promoted)
+    }
     const decision = disposition.decisionId && this.repo.decisions.get(disposition.decisionId)
     if (disposition.requesterCompletionFor || disposition.fanout.some(ticketId => !disposition.context?.includes(ticketId))
-      || (decision && (decision.ticketId || decision.kind === 'accept' || decision.kind === 'stop'))) return true
+      || (decision && (decision.ticketId || decision.kind === 'accept' || decision.kind === 'stop'))) {
+      this.emit('trigger.mentionConfirmed', { triggerId })
+      return true
+    }
     const held = this.holding(triggerId)
     if (held) {
       if (held.evaluating!.strength !== 'explicit') this.reassess(held, { code: 'mentionConfirmed' }, [], 'ignore')
     } else {
       this.queueForEval(addressed)
     }
+    this.emit('trigger.mentionConfirmed', { triggerId })
     return true
   }
   /**

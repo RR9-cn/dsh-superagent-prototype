@@ -40,6 +40,26 @@ it.each([false, true])('shows the Dreaming status until an automatic run complet
   expect(result.querySelector('p')?.textContent).toBe(zh[active ? 'dreaming.maintenanceActive' : 'dreaming.maintenanceEmpty'])
 })
 
+it('shows event cleanup status and original evidence as read-only results', async () => {
+  server.dreaming = { mode: 'dsh', canStart: true, pack: null, published: null, batches: [], bulk: null, events: {
+    pending: 0, failed: 0, deferred: 2, cases: 0, experiences: 1, preferences: 0, discard: 0, unresolved: 0,
+    migrated: 1, discarded: 0, blocked: 0, waitingForMigration: 0,
+    recent: [{ id: 'draft', uri: 'viking://~/memories/events/2026/12/03/compiler.md',
+      migration: { status: 'complete', destination: 'viking://~/memories/experiences/event-test.md' },
+      decision: { outcome: 'experience', title: '从项目根目录验证', summary: '在原项目范围复测。',
+        quote: '原环境复测通过', reason: '可复用的验证步骤' } }],
+  } }
+  await mount()
+  await click(zh['tab.dreaming'])
+  const result = find(zh['dreaming.dailyResults'], 'h2').closest('section')!
+  expect(result.textContent).toContain('经验 1')
+  expect(result.textContent).toContain('后续批次 2')
+  expect(result.textContent).toContain('从项目根目录验证')
+  expect(result.textContent).toContain('已迁移 1')
+  expect(result.querySelector('blockquote')?.textContent).toBe('原环境复测通过')
+  expect(result.querySelector('button')).toBeNull()
+})
+
 it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
   server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'github', actor: { source: 'github', id: 'someone' },
     preview: 'issue text', threads: ['github:7'],

@@ -181,6 +181,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
   const { problem, feishuProblem } = server.setup
   const setup = problem ?? feishuProblem
   return {
+    ticketNotes: [],
     problems: [...setup ? [{ kind: 'setup' as const, ...setup }] : [],
       ...KINDS.some(kind => server.settings.sources[kind.kind]?.enabled !== false) ? [] : [{ kind: 'no-source' as const }],
       ...feishuProblem || server.settings.sources.feishu?.enabled === false ? [] : [{ kind: 'source-error' as const, source: { id: 'feishu',
@@ -297,6 +298,8 @@ function changeListener(state: 'stopped' | 'listening') {
 }
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET dreaming': { answer: () => server.dreaming ?? { mode: 'dsh', canStart: false, pack: null, batches: [], published: null, bulk: null } },
+  'POST dreaming/maintenance/start': { answer: () => ({ started: true }) },
+  'POST dreaming/batches/:id/event/retry': { answer: () => refuse(404, 'Dreaming batch not found') },
   'GET dreaming/archives': { answer: () => ({ sessions: 0, archives: [], unavailable: [] }) },
   'POST dreaming/duplicates/scan': { answer: () => ({ ids: [], total: 0, skipped: [], unavailable: [] }) },
   'POST dreaming/duplicates/:id/remove': { answer: ({ params: { id } }) => {
@@ -316,6 +319,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST memory/codex/backfill': { body: true, answer: () => ({ scanned: 0, queued: 0 }) },
   'GET state': { answer: stateView },
   'GET mate/snapshot': { answer: () => ({ tickets: [], results: [] }) },
+  'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
   'GET hifox/listener': { answer: () => server.hifox.listener ?? { state: 'unavailable' } },
   'GET hifox/agents': { answer: () => ({ agents: [] }) },
   'POST hifox/listener/start': { answer: () => server.listenerStartProblem

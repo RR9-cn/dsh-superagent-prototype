@@ -23,6 +23,12 @@ describe('ticketStage', () => {
     ['a ready Report of an ended Assignment', ticket({ assignments: [reported('ready', { state: 'ended' })] }), { stage: 'person', action: 'review' }],
     ['a blocked Report', ticket({ assignments: [reported('blocked')] }), { stage: 'person', action: 'blocked' }],
     ['a failed Report', ticket({ assignments: [reported('failed')] }), { stage: 'person', action: 'failed' }],
+    ['a failed automatic acceptance', ticket({ assignments: [reported('failed', { report: {
+      state: 'failed', summary: 'Requirements were not met', at: '', origin: 'acceptance' } })] }),
+    { stage: 'person', action: 'acceptance_failed' }],
+    ['a legacy failed automatic acceptance', ticket({ assignments: [reported('failed', { report: {
+      state: 'failed', summary: '自动验收未通过\nGateway still lacks the field', at: '' } })] }),
+    { stage: 'person', action: 'acceptance_failed' }],
     ['a blocked Report a person answered since', ticket({ ...answered, assignments: [reportedAt('blocked')] }), { stage: 'working' }],
     ['no Assignment', ticket({ assignments: [] }), { stage: 'working', action: 'queued' }],
     ['a pending Assignment', ticket({ assignments: [reported('failed', { state: 'ended' }), assignment({ state: 'pending' })] }), { stage: 'working', action: 'queued' }],

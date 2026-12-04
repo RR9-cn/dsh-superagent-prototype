@@ -82,6 +82,16 @@ export function OverviewPage() {
         onChanged={reload} />)}</ul>
         : <Hint>{t('needsYouNone')}</Hint>}
     </Section>
+    {!!data.ticketNotes?.length && <Section title={t('ticketNotes')} count={data.ticketNotes.length}>
+      <ul className="dt-list dt-cards">{data.ticketNotes.map(note => <li key={note.id} className="dt-row dt-link">
+        <div className="dt-row-main">
+          <button type="button" className="dt-open dt-open-wrap"
+            onClick={() => navigate({ page: 'execution', id: note.id })}>{note.title}</button>
+          {note.progress !== note.title && <p className="dt-row-meta">{note.progress}</p>}
+          {note.next && <Hint>{note.next}</Hint>}
+        </div>
+      </li>)}</ul>
+    </Section>}
     {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
       <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
         onChanged={reload} />)}</ul>
