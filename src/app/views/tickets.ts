@@ -6,6 +6,7 @@ import type { Store } from '../store.ts'
 import { channelLink, decisionView, newestFirst, page, snapshot, threadSummary, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
 import { markdown, preview } from './text.ts'
+import { dingTalkMeta } from '../../sources/dingtalk.ts'
 
 export type BasisFact =
   | { name: 'addressed'; value: 'mention' | 'direct' } | { name: 'followup' } | { name: 'admission'; value: AdmissionCell } | { name: 'observation' }
@@ -74,7 +75,17 @@ export function ticketDetail(host: ViewHost, id: string) {
   }
   // Pass `human = false` for bot-originated mandates so the Source kind still labels the actor as a bot if removed from the policy list.
   const human = ticket.mandate.basis.via !== 'bot'
+  const originMessages = [...new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds])].flatMap(triggerId => {
+    const trigger = store.triggers.get(triggerId)
+    const thread = trigger?.threads[0]
+    const meta = trigger?.source === 'dingtalk' ? dingTalkMeta(trigger.meta) : undefined
+    return trigger && thread ? [{ id: trigger.id, source: trigger.source, actor: view.actor(trigger.actor, trigger.human),
+      at: trigger.at, preview: preview(trigger.text), thread: threadKey(thread),
+      ...(meta ? { conversationId: meta.conversationId, messageId: meta.messageId, senderId: meta.senderId } : {}),
+      ...trigger.url ? { url: trigger.url } : {} }] : []
+  })
   return { ...ticketLine(view, ticket), mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
+    originMessages,
     ...(ticket.requesterCompletion ? { requesterCompletion: { ...ticket.requesterCompletion,
       actor: view.actor(ticket.requesterCompletion.actor, true) } } : {}),
     basis: basisFacts(ticket.mandate.basis, view.rule), paused: store.settings().paused,

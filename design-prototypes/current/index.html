@@ -1,0 +1,1165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>当前 UI 实现 vs 目标原型 · 差异标注</title>
+<style>
+/* 超级助手 · 设计令牌。原型和规范页共用。 */
+:root {
+  /* 中性:暖灰,从纸到墨 */
+  --n-0: #FFFFFF; --n-50: #FBFAF8; --n-100: #F3F2EF; --n-150: #EFEDE9; --n-200: #E3E1DC; --n-300: #C9C6BF;
+  --n-500: #90949B; --n-600: #5B5F66; --n-800: #33363B; --n-900: #1F2124;
+  --desk: #3D4249;
+
+  /* 它自己:炭灰身体,米白眼睛 */
+  --mate-body: #24272C; --mate-eye: #F2EFE8;
+
+  /* 语义色:每种颜色只有一个意思 */
+  --attn: #E2683C; --attn-soft: #FBE6DC; --attn-ink: #B44A22;      /* 柿橙 · 要你 */
+  --work: #4C9A6A; --work-soft: #E1F0E6; --work-ink: #2F6E48;      /* 苔绿 · 它在干活 */
+  --wait: #5C7CA3; --wait-soft: #E4EBF3; --wait-ink: #3D5A80;      /* 雾蓝 · 在等别人或等变化 */
+  --fail: #B83A2E; --fail-soft: #F6DEDA; --fail-ink: #8F2A20;      /* 砖红 · 做失败了 */
+  --note: #F6E7A8; --note-ink: #3B3520;                            /* 便签黄 · 放你桌上的成果 */
+
+  /* 字体 */
+  --sans: -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --fs-11: 11px; --fs-12: 12px; --fs-13: 13px; --fs-15: 15px; --fs-18: 18px; --fs-24: 24px;
+
+  /* 圆角:它的身体是 16,气泡 14,控件 6,标签 4 */
+  --r-body: 16px; --r-bubble: 14px; --r-ctl: 6px; --r-tag: 4px;
+
+  /* 阴影:只给浮在桌面上的东西 */
+  --sh-float: 0 14px 30px -10px rgba(0, 0, 0, .5);
+  --sh-mate: 0 8px 14px rgba(0, 0, 0, .35);
+  --sh-note: 0 6px 14px -6px rgba(0, 0, 0, .5);
+
+  /* 动效 */
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --spring: cubic-bezier(.3, 1.5, .5, 1);
+  --t-fast: 120ms; --t-base: 220ms; --t-slow: 400ms;
+}
+
+/* 超级助手 · 组件。依赖 tokens.css。 */
+
+/* ---------- 形象:一块方身体,两只竖眼 ---------- */
+.mate-svg { display: block; overflow: visible; }
+.mate-svg .m-body { fill: var(--mate-body); transition: opacity var(--t-slow); }
+.mate-svg .m-eyes { transition: transform 350ms var(--ease), opacity var(--t-fast); transform-box: view-box; }
+.mate-svg .m-eye { fill: var(--mate-eye); transform-box: fill-box; transform-origin: center; transition: transform 300ms var(--ease); animation: m-blink 6s infinite; }
+.mate-svg .m-happy, .mate-svg .m-worry { opacity: 0; transition: opacity var(--t-fast); }
+.mate-svg .m-happy path { fill: none; stroke: var(--mate-eye); stroke-width: 3; stroke-linecap: round; }
+.mate-svg .m-worry rect { fill: var(--mate-eye); }
+.mate-svg .m-hand { fill: var(--attn); opacity: 0; transform: scale(0); transform-box: fill-box; transform-origin: center; transition: opacity var(--t-base), transform 350ms var(--spring); }
+.mate-svg .m-z { fill: none; stroke: var(--n-300); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity var(--t-slow); }
+
+.mate-svg[data-s='working'] .m-eyes { transform: translate(0, 4px); }
+.mate-svg[data-s='wants'] .m-eyes, .mate-svg[data-s='countdown'] .m-eyes { transform: translate(-2px, -3px); }
+.mate-svg[data-s='listening'] .m-eyes { transform: translate(1.5px, -1px); }
+.mate-svg[data-s='listening'] .m-eye { transform: scaleY(1.15); animation: none; }
+.mate-svg[data-s='holding'] .m-eye, .mate-svg[data-s='sleeping'] .m-eye { transform: scaleY(.18); animation: none; }
+.mate-svg[data-s='sleeping'] .m-body { opacity: .7; }
+.mate-svg[data-s='sleeping'] .m-z { opacity: 1; }
+.mate-svg[data-s='done'] .m-eyes, .mate-svg[data-s='blocked'] .m-eyes { opacity: 0; }
+.mate-svg[data-s='done'] .m-happy, .mate-svg[data-s='blocked'] .m-worry { opacity: 1; }
+.mate-svg:is([data-s='wants'], [data-s='countdown'], [data-s='blocked']) .m-hand { opacity: 1; transform: none; }
+.mate-svg[data-s='wants'] { animation: m-nudge .9s var(--ease) 1; }
+.mate-svg[data-s='done'] { animation: m-hop .6s var(--spring) 1; }
+@keyframes m-blink { 0%, 95%, 100% { transform: none; } 97% { transform: scaleY(.1); } }
+@keyframes m-nudge { 30% { transform: translateY(-8px) rotate(-4deg); } 60% { transform: rotate(2deg); } }
+@keyframes m-hop { 40% { transform: translateY(-6px); } }
+
+/* ---------- 图标:16 格,1.5 描边,圆头 ---------- */
+.ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
+.ic.sm { width: 12px; height: 12px; stroke-width: 1.6; vertical-align: -1px; }
+
+/* ---------- 标签 ---------- */
+.tag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: var(--r-tag); font-size: var(--fs-11); font-weight: 500; white-space: nowrap; background: var(--n-150); color: var(--n-600); }
+.tag .ic { width: 12px; height: 12px; stroke-width: 1.6; }
+.tag[data-t='attn'] { background: var(--attn-soft); color: var(--attn-ink); }
+.tag[data-t='work'] { background: var(--work-soft); color: var(--work-ink); }
+.tag[data-t='wait'] { background: var(--wait-soft); color: var(--wait-ink); }
+.tag[data-t='fail'] { background: var(--fail-soft); color: var(--fail-ink); }
+.tag[data-t='solid'] { background: var(--attn); color: #fff; }
+.tag[data-t='line'] { background: none; box-shadow: inset 0 0 0 1px var(--n-200); color: var(--n-600); }
+.tag[data-t='line-attn'] { background: none; box-shadow: inset 0 0 0 1px var(--attn); color: var(--attn-ink); }
+.tag[data-t='line-wait'] { background: none; box-shadow: inset 0 0 0 1px var(--wait); color: var(--wait-ink); }
+.tag.mono { font-family: var(--mono); font-weight: 500; letter-spacing: .02em; }
+
+/* 来源:图标 + 地方 + 人 */
+.src { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-11); color: var(--n-500); white-space: nowrap; }
+.src b { font-weight: 500; color: var(--n-600); }
+
+/* 范围:虚线框表示边界,带横线的是“不会做” */
+.scope { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border: 1px dashed var(--n-300); border-radius: var(--r-tag); font-size: var(--fs-11); color: var(--n-600); white-space: nowrap; }
+.scope.no { color: var(--n-500); }
+.scope.no span { text-decoration: line-through; text-decoration-color: var(--n-300); }
+.scopes { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* 主动程度:四格刻度 */
+.meter { display: inline-flex; gap: 2px; vertical-align: 1px; }
+.meter i { width: 4px; height: 9px; border-radius: 1px; background: var(--n-200); }
+.meter[data-v='1'] i:nth-child(-n+1), .meter[data-v='2'] i:nth-child(-n+2), .meter[data-v='3'] i:nth-child(-n+3), .meter[data-v='4'] i { background: var(--n-800); }
+
+/* 打扰档位 */
+.lv { display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 600; letter-spacing: .04em; }
+.lv[data-l='light'] { color: var(--n-500); box-shadow: inset 0 0 0 1px var(--n-200); }
+.lv[data-l='medium'] { color: var(--n-600); background: var(--n-150); }
+.lv[data-l='heavy'] { color: #fff; background: var(--attn); }
+
+/* ---------- 按钮 ---------- */
+.btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 12px; border: 1px solid var(--n-200); border-radius: var(--r-ctl); background: var(--n-0); cursor: pointer; font-size: var(--fs-12); white-space: nowrap; transition: border-color var(--t-fast), background var(--t-fast); }
+.btn:hover { border-color: var(--n-500); }
+.btn:active { transform: translateY(1px); }
+.btn.go { background: var(--mate-body); border-color: var(--mate-body); color: #fff; }
+.btn.go:hover { background: var(--n-800); }
+.btn.stop { border-color: var(--attn); color: var(--attn-ink); font-weight: 600; }
+.btn.stop:hover { background: var(--attn-soft); }
+.btn.plain { border-color: transparent; color: var(--n-500); padding: 0 8px; }
+.btn.plain:hover { color: var(--n-900); }
+.btn:focus-visible { outline: 2px solid var(--attn); outline-offset: 2px; }
+
+/* ---------- 气泡 ---------- */
+.bub { position: relative; width: 100%; padding: 12px 14px; background: var(--n-0); border-radius: var(--r-bubble) var(--r-bubble) 4px var(--r-bubble); box-shadow: var(--sh-float); overflow: hidden; animation: b-in 350ms var(--ease); }
+.bub.light { width: auto; max-width: 100%; padding: 8px 12px; border-radius: 12px 12px 4px 12px; font-size: var(--fs-12); color: var(--n-600); }
+.bub.out { animation: b-out 300ms var(--ease) forwards; }
+.bub header { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; font-size: var(--fs-11); color: var(--n-500); }
+.bub header b { color: var(--n-900); font-size: var(--fs-12); }
+.bub header .lv { margin-left: auto; }
+.bub p { margin: 0; font-size: var(--fs-13); }
+.bub .meta { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.bub .srcs { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.bub ul { margin: 6px 0 0; padding-left: 16px; font-size: var(--fs-12); color: var(--n-600); }
+.bub .acts { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.bub .why { margin-left: auto; padding: 0; border: 0; background: none; cursor: pointer; font-size: var(--fs-11); color: var(--n-500); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--n-300); }
+.bub .why:hover { color: var(--n-900); }
+.bub .bar { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: var(--n-200); transform-origin: left; animation: b-shrink var(--d, 10s) linear forwards; }
+.bub .bar.cd { height: 3px; background: var(--attn); }
+.bub.blocked { box-shadow: var(--sh-float), inset 3px 0 0 var(--attn); }
+.bub.failed { box-shadow: var(--sh-float), inset 3px 0 0 var(--fail); }
+@keyframes b-in { from { opacity: 0; transform: translate(12px, 8px) scale(.96); } }
+@keyframes b-out { to { opacity: 0; transform: translate(16px, 4px) scale(.96); } }
+@keyframes b-shrink { to { transform: scaleX(0); } }
+
+/* 授权卡:为什么它能做 */
+.mandate { margin-top: 8px; padding: 8px 10px; border-radius: var(--r-ctl); background: var(--n-100); display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; font-size: var(--fs-11); }
+.mandate dt { color: var(--n-500); }
+.mandate dd { margin: 0; color: var(--n-800); }
+
+/* ---------- 便签:放你桌上的成果 ---------- */
+.note { display: block; width: 196px; padding: 10px 12px 12px; border: 0; border-radius: 2px; background: var(--note); color: var(--note-ink); box-shadow: var(--sh-note); text-align: left; cursor: pointer; transform: rotate(var(--r, -1.5deg)); transition: transform var(--t-base); }
+.note:hover { transform: rotate(0) translateY(-2px); }
+.note .k { display: flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 600; letter-spacing: .06em; opacity: .65; }
+.note b { display: block; margin-top: 2px; font-size: var(--fs-13); }
+.note small { display: block; margin-top: 3px; font-size: var(--fs-11); opacity: .75; }
+.note.in { animation: n-drop 600ms var(--spring); }
+.note.out { animation: n-lift 350ms var(--ease) forwards; }
+@keyframes n-drop { from { opacity: 0; transform: translateY(-30px) rotate(6deg); } }
+@keyframes n-lift { to { opacity: 0; transform: translateY(-16px) rotate(4deg); } }
+
+/* ---------- 主动程度选择 ---------- */
+.seg { display: inline-flex; padding: 2px; border-radius: var(--r-ctl); background: var(--n-150); }
+.seg button { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 0; border-radius: 4px; background: none; cursor: pointer; font-size: var(--fs-11); color: var(--n-600); }
+.seg button[aria-pressed='true'] { background: var(--n-0); color: var(--n-900); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+.seg button:disabled { cursor: not-allowed; opacity: .5; }
+
+.tgt, .tgt * { box-sizing: border-box; } .tgt { font: 13px/1.5 var(--sans); color: var(--n-900); }
+.tgt button, .tgt input, .tp button, .tp input, .bub button { font: inherit; color: inherit; } .mono, .tp .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+/* Panel layout and local UI controls styled with DSH `--dsw-alias-*` design tokens; one rule per line. */
+.dt-page { box-sizing: border-box; height: 100%; overflow: auto; scrollbar-gutter: stable; scroll-padding: 48px 0 72px; container-type: inline-size; padding: 28px clamp(24px, 4vw, 48px) 0; color: var(--dsw-alias-label-primary); }
+/* Deployment page rendered inside DSH Plugin Manager, which owns scrolling and padding. */
+.dt-embedded { container-type: inline-size; color: var(--dsw-alias-label-primary); }
+/* Disable sticky positioning inside DSH Plugin Manager, where the host container owns scrolling and bottom padding. */
+.dt-embedded .dt-savebar { position: static; }
+.dt-page > .dt-column { max-width: 960px; margin: 0 auto; padding-bottom: 48px; display: flex; flex-direction: column; gap: 24px; }
+.dt-head { position: relative; z-index: 3; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+.dt-search { position: relative; width: 240px; max-width: 100%; }
+.dt-search-results { position: absolute; top: calc(100% + 6px); right: 0; width: min(560px, 90cqw); max-height: 60vh; overflow: auto; padding: 8px 16px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); box-shadow: var(--dsw-elevation-prominent); z-index: 5; display: flex; flex-direction: column; gap: 8px; }
+.dt-mark { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 25%, transparent); color: inherit; border-radius: 2px; }
+[data-platform='darwin'] .dt-page .dt-head { padding-top: var(--dsh-frame-top-clearance, 0px); }
+.dt-title { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.dt-page .dt-tabs { overflow-x: auto; display: flex; gap: 20px; max-width: none; padding: 0; border-radius: 0; background: none; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-segmented { width: 100%; max-width: 420px; box-sizing: border-box; display: inline-grid; gap: 2px; padding: 3px; border-radius: 9px; background: var(--dsw-alias-interactive-bg-hover); }
+.dt-form.dt-block { padding: 16px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 16px; gap: 16px; }
+.dt-block-title { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
+.dt-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dt-section-title { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-section-name { white-space: nowrap; }
+.dt-count { font-size: 14px; color: var(--dsw-alias-label-caption); font-variant-numeric: tabular-nums; font-weight: 400; }
+.dt-hint { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
+.dt-error { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-state-error-primary); }
+.dt-banner { margin: 0; padding: 8px 12px; border-radius: 10px; font-size: 13px; line-height: 20px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent); overflow-wrap: anywhere; }
+.dt-banner.dt-danger { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }
+.dt-list { list-style: none; margin: 0 -8px; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.dt-row { position: relative; min-width: 0; border-radius: 12px; padding: 10px 8px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: flex-start; }
+.dt-row.dt-link:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-row-main { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.dt-disclosure-body .dt-row-main { flex-basis: 0; }
+.dt-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
+.dt-open { max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 14px; line-height: 20px; font-weight: 500; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-open::after { content: ''; position: absolute; inset: 0; border-radius: 12px; }
+.dt-open:focus-visible { outline: none; }
+.dt-open-wrap { white-space: normal; }
+.dt-open:focus-visible::after { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dt-row-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
+.dt-row-quote { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+/* Transparent block borders preserve vertical spacing when line clamping clips padding. */
+.dt-banner:is(.dt-clamp, .dt-clamp-8) { padding-block: 0; border-block: 8px solid transparent; }
+.dt-banner-label { font-weight: 500; }
+.dt-banner .dt-md { display: inline; }
+.dt-banner .dt-md > p:first-child { display: inline; }
+.dt-row-buttons { position: relative; z-index: 1; gap: 8px; margin-top: 4px; }
+.dt-row-actions { position: relative; z-index: 1; display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; font-size: 13px; line-height: 20px; }
+.dt-dot { flex: none; margin-top: 5px; }
+.dt-inline-link { position: relative; z-index: 1; color: var(--dsw-alias-link); text-decoration: none; }
+.dt-inline-link:hover { text-decoration: underline; }
+.dt-textlink { padding: 0; border: 0; background: none; font: inherit; color: var(--dsw-alias-link); cursor: pointer; text-align: left; }
+.dt-textlink:hover { text-decoration: underline; }
+.dt-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; line-height: 20px; }
+.dt-kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; font-size: 13px; line-height: 20px; }
+.dt-kv dt { color: var(--dsw-alias-label-tertiary); }
+.dt-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.dt-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.dt-event { padding: 12px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.dt-event:last-child { border-bottom: 0; }
+.dt-event.dt-highlight { background: var(--dsw-alias-interactive-bg-hover); border-radius: 8px; padding-inline: 8px; margin-inline: -8px; }
+.dt-event-text { margin: 0; font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dt-event-actor { font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.dt-event-quiet .dt-event-text { color: var(--dsw-alias-label-tertiary); }
+.dt-flow { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dt-clamp-8 { display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; }
+.dt-more { align-self: flex-start; font-size: 12px; }
+.dt-reveal { opacity: 0; }
+.dt-event:hover .dt-reveal, .dt-reveal:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .dt-reveal { opacity: 1; }
+}
+.dt-event-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.dt-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dt-filters .dt-search { margin-left: auto; }
+.dt-form { display: flex; flex-direction: column; gap: 24px; }
+.dt-fieldset { display: flex; flex-direction: column; gap: inherit; min-width: 0; margin: 0; padding: 0; border: 0; }
+.dt-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; min-width: 0; }
+.dt-field small { color: var(--dsw-alias-label-caption); font-size: 12px; }
+.dt-textarea { box-sizing: border-box; width: 100%; min-width: 0; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 10px; padding: 8px 12px; font: inherit; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1, transparent); resize: vertical; }
+.dt-select { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: 8px; padding: 0 28px 0 8px; text-overflow: ellipsis; font: inherit; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1, transparent); }
+.dt-textarea:focus-visible, .dt-select:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dt-mono { font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 12px; overflow-wrap: anywhere; }
+.dt-detail { margin-top: 2px; color: var(--dsw-alias-label-secondary); }
+.dt-savebar .dt-error { white-space: pre-line; }
+.dt-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 36px; font-size: 13px; }
+.dt-subhead-actions { display: inline-flex; align-items: center; gap: 4px; }
+.dt-btn-busy .dt-btn-icon svg { animation: dt-spin 1s linear infinite; }
+.dt-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dt-rules, .dt-changes { list-style: none; margin: 0; padding: 0; }
+.dt-field-head { display: inline-flex; align-items: center; gap: 4px; color: var(--dsw-alias-label-secondary); }
+.dt-info { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; background: none; color: var(--dsw-alias-label-caption); cursor: help; }
+.dt-info:hover, .dt-info:focus-visible { color: var(--dsw-alias-label-secondary); }
+.dt-info:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 50%; }
+.dt-tooltip { position: fixed; z-index: 1100; width: max-content; max-width: min(320px, calc(100vw - 24px)); padding: 3px 7px; border-radius: 8px; background: var(--dsw-alias-tooltip-bg); color: var(--dsw-static-neutral-bluish-00); font-size: 13px; line-height: 20px; overflow-wrap: break-word; pointer-events: none; animation: dt-tooltip-in 150ms ease-in-out; }
+@keyframes dt-tooltip-in { from { opacity: 0; } }
+.dt-rules { border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.dt-rule { display: flex; align-items: flex-start; gap: 12px; padding: 6px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); }
+.dt-rule > :first-child { flex: 1; min-width: 0; }
+.dt-rule-preview { flex: 1; min-width: 0; margin-left: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dsw-alias-label-caption); }
+.dt-rule-switch { margin-top: 2px; flex: none; }
+.dt-rule-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dsw-alias-label-caption); }
+.dt-rule-dot[data-enabled] { background: var(--dsw-alias-brand-primary); }
+.dt-rule-body { display: flex; flex-direction: column; gap: 12px; padding: 8px 0 8px 28px; }
+.dt-model { display: flex; flex-direction: column; gap: 6px; }
+.dt-grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.dt-changes { display: flex; flex-direction: column; gap: 2px; font-size: 13px; line-height: 20px; }
+.dt-changes li::before { content: '· '; color: var(--dsw-alias-label-caption); }
+.dt-main { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+.dt-modal.dt-glossary-modal { width: min(680px, 100%); }
+.dt-nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
+.dt-nav-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-nav-item[aria-current='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); font-weight: 500; }
+.dt-nav-item:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.dt-changed-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-brand-primary); flex: none; }
+.dt-add-skill { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.dt-prompt-main { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dt-editor { min-height: 360px; }
+.dt-inline-select { width: auto; }
+.dt-preview-part { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 2px 12px; border-left: 2px solid var(--dsw-alias-border-l3); }
+.dt-preview-head { font-size: 13px; line-height: 20px; display: flex; align-items: baseline; gap: 8px; }
+div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
+.dt-card { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 16px; min-width: 0; }
+.dt-card-head { display: flex; align-items: center; gap: 12px; min-height: 28px; }
+.dt-card-head .dt-row-main { flex: 1 1 0; min-width: 64px; }
+.dt-card-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.dt-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dt-rows-item { display: grid; grid-template-columns: repeat(var(--dt-columns), minmax(0, 1fr)) auto; gap: 8px; align-items: center; }
+.dt-filter-gap { flex: 1; }
+.dt-page-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.dt-page-head > .dt-btn { margin-left: -10px; }
+.dt-page-title { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; width: 100%; }
+.dt-page-title h2 { margin: 0; flex: 1 1 auto; min-width: 0; font-size: 20px; line-height: 28px; font-weight: 500; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.dt-status-line { margin-top: -16px; }
+.dt-plain-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 20px; }
+.dt-details { display: flex; flex-direction: column; gap: 2px; border-top: 0.5px solid var(--dsw-alias-border-l2); padding-top: 8px; }
+.dt-danger-zone { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 16px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.dt-danger-zone .dt-btn { color: var(--dsw-alias-state-error-primary); }
+.dt-md { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.dt-md p, .dt-md ul, .dt-md ol { margin: 0; }
+.dt-md ul, .dt-md ol { padding-left: 20px; display: flex; flex-direction: column; gap: 2px; }
+.dt-md-heading { font-weight: 500; }
+.dt-code { font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 12px; padding: 0 4px; border-radius: 4px; background: var(--dsw-alias-bg-module-platform); }
+.dt-dot-wrap { display: inline-flex; flex: none; }
+.dt-search-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dt-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
+.dt-legend-title { margin: 16px 0 6px; font-size: 13px; color: var(--dsw-alias-label-tertiary); }
+.dt-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; }
+.dt-legend li { display: flex; align-items: center; gap: 6px; }
+.dt-legend .dt-dot { margin-top: 0; }
+.dt-savebar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding: 12px 0; background: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-1)); border-top: 0.5px solid var(--dsw-alias-border-l2); }
+.dt-savebar .dt-hint { margin-right: auto; }
+.dt-card > .dt-savebar, .dt-block > .dt-savebar { margin: 0 -16px -16px; padding: 12px 16px; border-radius: 0 0 16px 16px; }
+.dt-glossary { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 20px; }
+.dt-glossary th, .dt-glossary td { text-align: left; padding: 6px 8px; border-bottom: 0.5px solid var(--dsw-alias-border-l2); vertical-align: top; }
+.dt-glossary th { color: var(--dsw-alias-label-tertiary); font-weight: 400; }
+.dt-glossary th.dt-glossary-group { color: var(--dsw-alias-label-secondary); font-weight: 600; padding-top: 14px; }
+.dt-glossary th:nth-child(-n+2), .dt-glossary td:nth-child(-n+2) { white-space: nowrap; }
+.dt-values { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0 0; font-size: 13px; }
+.dt-values dt { color: var(--dsw-alias-label-tertiary); }
+.dt-values dd { margin: 0; }
+.dt-pre { margin: 0; padding: 12px; border-radius: 10px; background: var(--dsw-alias-bg-module-platform); font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
+.dt-pre ins { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, green) 18%, transparent); text-decoration: none; }
+.dt-pre del { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent); text-decoration: none; }
+.dt-prompt { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 20px; align-items: start; }
+.dt-prompt-nav { display: flex; flex-direction: column; gap: 2px; }
+.dt-prompt-nav button { justify-content: flex-start; }
+.dt-disclosure-body { padding: 8px 0 8px 28px; display: flex; flex-direction: column; gap: 8px; }
+@container (max-width: 640px) {
+  .dt-tab { padding: 0 8px; font-size: 13px; }
+  .dt-segment { padding: 0 10px; }
+  .dt-head { align-items: center; }
+  .dt-search-results { right: auto; left: 0; width: 100%; }
+  .dt-page-title h2 { font-size: 17px; line-height: 24px; }
+  .dt-status-line { margin-top: -12px; }
+  .dt-page .dt-tabs { display: flex; flex-wrap: nowrap; scrollbar-width: thin; }
+  .dt-page .dt-tab { flex: none; }
+  .dt-page .dt-tabs[data-more='end'] { mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+  .dt-page .dt-tabs[data-more='start'] { mask-image: linear-gradient(to right, transparent, #000 40px); }
+  .dt-page .dt-tabs[data-more='both'] { mask-image: linear-gradient(to right, transparent, #000 40px, #000 calc(100% - 40px), transparent); }
+  .dt-kv { grid-template-columns: 1fr; gap: 2px; }
+  .dt-grid3, .dt-prompt { grid-template-columns: 1fr; }
+  .dt-search { width: 100%; }
+  .dt-filters .dt-search { margin-left: 0; }
+}
+/* Local UI primitive styles (see controls.tsx). */
+.dt-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: none; border-radius: 18px; cursor: pointer; font: inherit; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-primary); background: transparent; padding: 0 14px; white-space: nowrap; }
+.dt-btn:disabled { cursor: not-allowed; opacity: 0.4; }
+.dt-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dt-btn-md { height: 36px; }
+.dt-btn-sm { height: 28px; font-size: 12px; line-height: 18px; padding: 0 10px; border-radius: 14px; }
+.dt-btn-primary { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
+.dt-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
+.dt-btn-ghost:hover:not(:disabled), .dt-btn-outline:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-btn-ghost:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
+.dt-btn-outline { border: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-btn-icon { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; }
+.dt-tag { display: inline-flex; align-items: center; border-radius: 999px; padding: 1px 8px; font-size: 11px; line-height: 17px; font-weight: 500; white-space: nowrap; }
+.dt-tag[data-tone='outline'] { border: 0.5px solid var(--dsw-alias-border-l4); color: var(--dsw-alias-label-tertiary); }
+.dt-tag[data-tone='neutral'] { background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-secondary); }
+.dt-tag[data-tone='quiet'] { color: var(--dsw-alias-label-tertiary); }
+.dt-tag[data-tone='success'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent); color: var(--dsw-alias-state-success-primary); }
+.dt-tag[data-tone='info'] { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); color: var(--dsw-alias-state-business-primary); }
+.dt-tag[data-tone='warning'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); color: var(--dsw-alias-state-warn-primary); }
+.dt-tag[data-tone='danger'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); }
+.dt-pill { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border: none; border-radius: 12px; font: inherit; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); cursor: pointer; }
+.dt-pill:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-pill-active, .dt-pill-active:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-button-ghost-active-fill); box-shadow: inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border); }
+.dt-tabs { display: grid; padding: 4px; border-radius: 12px; background: var(--dsw-alias-bg-module-platform); }
+.dt-tab { box-sizing: border-box; height: 34px; padding: 0 12px; border: 0.5px solid transparent; border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; transition: color 180ms ease, background 180ms ease; }
+.dt-tab:hover { color: var(--dsw-alias-label-primary); }
+.dt-tab[aria-selected='true'] { color: var(--dsw-alias-label-primary); font-weight: 600; background: var(--dsw-alias-bg-layer-3); border-color: var(--dsw-alias-border-l3); }
+.dt-tab:focus-visible { outline: none; text-decoration: underline; text-underline-offset: 4px; }
+.dt-segment { height: 28px; padding: 0 16px; border: 0; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 13px; line-height: 20px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: color 120ms ease, background 160ms ease; }
+.dt-segment:hover:not(:disabled), .dt-segment[aria-selected='true'] { color: var(--dsw-alias-label-primary); }
+.dt-segment[aria-selected='true'] { background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-elevation-soft); }
+.dt-segment:disabled { cursor: default; opacity: 0.4; }
+.dt-segment:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.dt-input { box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; height: 32px; min-width: 0; padding: 0 8px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
+.dt-input:focus-within { border-color: var(--dsw-alias-brand-primary); }
+.dt-input-icon { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; color: var(--dsw-alias-label-tertiary); }
+.dt-input input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font: inherit; font-size: 14px; line-height: 22px; color: var(--dsw-alias-label-primary); }
+.dt-input input::placeholder { color: var(--dsw-alias-label-dimmed); }
+.dt-input input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.dt-field .dt-input, .dt-search .dt-input, .dt-add-skill .dt-input { display: flex; width: 100%; }
+.dt-switch { box-sizing: border-box; flex: 0 0 auto; width: 36px; height: 20px; padding: 2px; border: 0; border-radius: 10px; background: var(--dsw-alias-border-l3); cursor: pointer; }
+.dt-switch[aria-checked='true'] { background: var(--dsw-alias-brand-primary); }
+.dt-switch:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dt-switch-thumb { display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--dsw-alias-label-primary-foreground); transition: transform 120ms ease; }
+.dt-switch[aria-checked='true'] .dt-switch-thumb { transform: translateX(16px); }
+.dt-state-dot { position: relative; display: inline-block; flex: none; width: 10px; height: 10px; color: var(--dsw-alias-state-idle-primary); }
+.dt-state-dot::after { content: ''; position: absolute; inset: 20%; border-radius: 50%; background: currentColor; }
+.dt-state-dot[data-state='done'] { color: var(--dsw-alias-state-success-primary); }
+.dt-state-dot[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
+.dt-state-dot[data-state='error'] { color: var(--dsw-alias-state-error-primary); }
+.dt-spinner { flex: none; color: var(--dsw-alias-label-tertiary); }
+.dt-spinner g { transform-origin: center; animation: dt-spin 1.5s linear infinite; }
+.dt-spinner circle { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.dt-spinner circle:first-child { opacity: 0.25; }
+.dt-spinner circle:last-child { stroke-dasharray: 18 150; }
+@keyframes dt-spin { to { transform: rotate(360deg); } }
+.dt-disclosure-row { display: flex; align-items: center; gap: 4px; min-height: 28px; min-width: 0; border-radius: 8px; cursor: pointer; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dt-disclosure-row:hover { color: var(--dsw-alias-label-primary); }
+.dt-disclosure-row:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dt-disclosure-lead { position: relative; display: inline-flex; flex: none; width: 24px; height: 24px; align-items: center; justify-content: center; }
+.dt-disclosure-icon { display: inline-flex; align-items: center; justify-content: center; }
+.dt-disclosure-chevron { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; }
+.dt-disclosure-row:hover .dt-disclosure-icon, .dt-disclosure[data-open] .dt-disclosure-icon { visibility: hidden; }
+.dt-disclosure-row:hover .dt-disclosure-chevron, .dt-disclosure[data-open] .dt-disclosure-chevron { display: inline-flex; }
+.dt-disclosure-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-modal-root { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: max(24px, var(--dsh-frame-top-clearance, 24px)) 24px; }
+.dt-modal-mask { position: absolute; inset: 0; background: var(--dsw-alias-bg-mask-1); backdrop-filter: var(--dsw-mask-blur); }
+.dt-modal { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 20px; width: min(380px, 100%); max-height: 100%; padding: 0 0 24px; overflow: hidden; border-radius: 24px; background: var(--dsw-alias-bg-layer-2); box-shadow: var(--dsw-elevation-prominent); color: var(--dsw-alias-label-primary); outline: none; }
+.dt-modal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 22px 14px 0 24px; }
+.dt-modal-header h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
+.dt-modal-close { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: none; border-radius: 8px; background: transparent; cursor: pointer; color: var(--dsw-alias-label-secondary); }
+.dt-modal-close:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-modal-description { margin: -8px 0 0; padding: 0 24px; font-size: 14px; line-height: 22px; }
+.dt-modal-body { min-width: 0; min-height: 0; overflow: auto; padding: 0 24px; }
+.dt-modal-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 24px; }
+.dt-toast { position: fixed; top: 40px; left: 50%; z-index: 1100; pointer-events: none; width: max-content; max-width: min(640px, calc(100vw - 48px)); padding: 12px 16px; border-radius: 14px; background: var(--dsw-alias-toast-bg); color: var(--dsw-static-neutral-bluish-00); font-size: 14px; line-height: 22px; box-shadow: var(--dsw-shadow-lv3); transform: translateX(-50%); animation: dt-toast-in 160ms ease-out, dt-toast-fade 1000ms ease var(--dt-toast-hold, 3000ms) forwards; }
+@keyframes dt-toast-in { from { opacity: 0; transform: translate(-50%, -6px); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes dt-toast-fade { to { opacity: 0; visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .dt-tab, .dt-segment, .dt-switch-thumb, .dt-spinner g, .dt-btn-busy .dt-btn-icon svg, .dt-tooltip { transition: none; animation: none; }
+  .dt-toast { animation: dt-toast-fade 1000ms ease var(--dt-toast-hold, 3000ms) forwards; }
+}
+.dt-page .dt-tab { height: 34px; padding: 0 2px; border: 0; border-radius: 0; color: var(--dsw-alias-label-tertiary); font-size: 14px; }
+.dt-page .dt-tab[aria-selected='true'] { background: none; color: var(--dsw-alias-label-primary); font-weight: 500; box-shadow: inset 0 -1.5px 0 var(--dsw-alias-label-primary); }
+.dt-status-head { display: flex; align-items: center; gap: 8px; }
+.dt-status-title { margin: 0; flex: 1; display: flex; align-items: center; gap: 4px; font-size: 15px; line-height: 22px; font-weight: 600; }
+.dt-status-text { margin-left: auto; flex: none; font-size: 12px; font-weight: 400; color: var(--dsw-alias-label-secondary); }
+.dt-status-line .dt-status-text { margin-left: 0; }
+.dt-status-text[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
+.dt-status-text[data-state='error'] { color: var(--dsw-alias-state-error-primary); }
+.dt-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dt-lv { white-space: nowrap; }
+.dt-lv-label { color: var(--dsw-alias-label-caption); }
+.dt-lv-value { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.dt-chip { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 6px; overflow: hidden; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+.dt-chip-source { padding: 0 6px; color: var(--dsw-alias-label-tertiary); background: var(--dsw-alias-bg-module-platform); }
+.dt-chip-fact { padding: 0 6px; border-left: 0.5px solid var(--dsw-alias-border-l3); white-space: nowrap; }
+.dt-chip-label { margin-right: 4px; color: var(--dsw-alias-label-caption); }
+.dt-chip-link { position: relative; z-index: 1; text-decoration: none; cursor: pointer; transition: border-color 120ms ease; }
+.dt-chip-link:hover { border-color: var(--dsw-alias-brand-primary); }
+.dt-chip-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dt-chip-open { display: inline-flex; align-items: center; padding: 0 5px; border-left: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-brand-primary); }
+.dt-chip-problem, .dt-chip-problem .dt-chip-label { color: var(--dsw-alias-state-error-primary); }
+.dt-cards { gap: 8px; }
+.dt-att .dt-inline-link { font-size: 13px; font-weight: 500; }
+.dt-list > .dt-att { margin: 2px 8px; }
+.dt-att { padding: 10px 12px 10px 16px; border: 0; border-radius: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-att::before { content: ''; position: absolute; left: 6px; top: 10px; bottom: 10px; width: 2px; border-radius: 1px; background: var(--dsw-alias-state-warn-primary); opacity: 0.7; }
+.dt-att-error::before { background: var(--dsw-alias-state-error-primary); }
+.dt-att-what { font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-state-warn-primary); }
+.dt-att-error .dt-att-what, .dt-att-error .dt-att-what .dt-open { color: var(--dsw-alias-state-error-primary); }
+.dt-stats { display: flex; flex-wrap: wrap; gap: 6px 20px; }
+.dt-stat { display: inline-flex; align-items: baseline; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-caption); }
+.dt-stat-value { font-size: 14px; font-weight: 500; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dt-more-link { font-size: 12px; font-weight: 400; }
+.dt-settings { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 24px; align-items: start; }
+.dt-settings-nav { position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; }
+.dt-settings-link { padding: 6px 10px; border: 0; border-radius: 8px; background: none; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.dt-settings-link:hover { color: var(--dsw-alias-label-primary); }
+.dt-settings-link[aria-current='page'] { background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); font-weight: 500; }
+.dt-settings-link[data-stage] + .dt-settings-link:not([data-stage]) { margin-top: 10px; }
+.dt-settings-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.dt-settings-title { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; }
+.dt-prompt-controls .dt-segmented { width: min(100%, 16rem); }
+.dt-pre[lang="zh-CN"] { font-family: inherit; font-size: 13px; line-height: 1.7; }
+.dt-subtabs { display: flex; gap: 16px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-subtab { padding: 0 0 6px; border: 0; background: none; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; cursor: pointer; }
+.dt-subtab[aria-selected='true'] { color: var(--dsw-alias-label-primary); font-weight: 500; box-shadow: inset 0 -1.5px 0 var(--dsw-alias-label-primary); }
+.dt-part { display: flex; flex-direction: column; gap: 12px; }
+.dt-rows-summary { text-align: left; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.dt-table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 18px; }
+.dt-table th { text-align: left; font-weight: 400; color: var(--dsw-alias-label-caption); padding: 2px 8px 2px 0; }
+.dt-table td { padding: 4px 8px 4px 0; border-top: 0.5px solid var(--dsw-alias-border-l3); vertical-align: top; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+@container (max-width: 640px) {
+  .dt-settings { grid-template-columns: 1fr; gap: 12px; }
+  .dt-settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+  .dt-settings-link[data-stage] + .dt-settings-link:not([data-stage]) { margin-top: 0; }
+  .dt-page .dt-tabs { gap: 14px; }
+}
+.dt-list > .dt-ticket { display: grid; grid-template-columns: 112px minmax(0, 1fr); column-gap: 12px; align-items: start; margin: 0; padding: 12px 8px 12px 18px; border-radius: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-list > .dt-ticket[data-state]::before { content: ''; position: absolute; left: 6px; top: 12px; bottom: 12px; width: 2px; border-radius: 1px; background: var(--dsw-alias-state-warn-primary); opacity: 0.7; }
+.dt-list > .dt-ticket[data-state='error']::before { background: var(--dsw-alias-state-error-primary); }
+.dt-ticket-stage { align-self: stretch; padding-top: 1px; border-right: 0.5px solid var(--dsw-alias-border-l3); }
+.dt-ticket-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dt-ticket-body .dt-row-title .dt-open { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-ticket-meta { flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+.dt-ticket-meta .dt-chip { flex: none; }
+.dt-ticket-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }
+.dt-ticket-note-error { color: var(--dsw-alias-state-error-primary); }
+.dt-ticket-actions { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; min-height: 30px; margin-top: 2px; }
+/* Pass pointer events through action containers to the row link, keeping only child controls interactive. */
+.dt-ticket-actions, .dt-row-buttons, .dt-row-actions { pointer-events: none; }
+.dt-ticket-actions > *, .dt-row-buttons > *, .dt-row-actions > * { pointer-events: auto; }
+.dt-line { min-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dt-row-meta.dt-line { flex-wrap: nowrap; }
+.dt-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-error-text { color: var(--dsw-alias-state-error-primary); }
+.dt-stage { display: inline-flex; align-items: flex-start; gap: 5px; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.dt-stage svg { flex: none; margin-top: 2px; }
+.dt-stage[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
+.dt-stage[data-state='error'] { color: var(--dsw-alias-state-error-primary); }
+.dt-stage[data-state='ongoing'] { color: var(--dsw-alias-state-business-primary); }
+.dt-icon-link { display: inline-flex; align-items: center; gap: 4px; }
+a.dt-btn, a.dt-btn:hover { text-decoration: none; }
+.dt-section-icon { display: inline-flex; align-self: center; color: var(--dsw-alias-label-tertiary); }
+.dt-trigger-link { display: flex; flex-direction: column; gap: 2px; width: 100%; margin: -4px 0 -4px -8px; padding: 4px 8px; border: 0; border-radius: 8px; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.dt-trigger-link:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-trigger-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.dt-trigger-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.dt-kv-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dt-banner-actions { margin-top: 6px; }
+@container (max-width: 640px) {
+  .dt-list > .dt-ticket { grid-template-columns: 1fr; row-gap: 4px; }
+  .dt-ticket-stage { border-right: 0; }
+}
+.dt-nav-group { margin: 10px 10px 2px; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-nav-group:first-child { margin-top: 0; }
+.dt-prompt-nav .dt-nav-item { flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
+.dt-nav-item > span { display: inline-flex; align-items: center; gap: 6px; }
+.dt-nav-item small { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--dsw-alias-label-caption); }
+.dt-preview-part[data-editable] { border-left-color: var(--dsw-alias-brand-primary); }
+.dt-preview-head b { font-weight: 500; }
+.dt-preview-head > span { font-size: 12px; color: var(--dsw-alias-label-caption); }
+.dt-changed-tag { margin-left: 6px; padding: 0 5px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 4px; font-size: 11px; line-height: 16px; font-weight: 400; color: var(--dsw-alias-label-secondary); }
+.dt-updated-tag { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); }
+.dt-default-updated { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 2px 12px; border-left: 2px solid var(--dsw-alias-state-warn-primary); }
+.dt-diff-fold { color: var(--dsw-alias-label-caption); font-style: italic; }
+.dt-compare { margin-left: auto; }
+.dt-admission th { white-space: nowrap; }
+.dt-admission thead tr:first-child th:not(:first-child) { color: var(--dsw-alias-label-secondary); font-weight: 500; }
+.dt-admission td { vertical-align: middle; }
+.dt-admission-scope { color: var(--dsw-alias-label-primary); font-size: 13px; }
+.dt-admission-scope small { display: block; font-size: 11px; color: var(--dsw-alias-label-caption); }
+.dt-admission-na { color: var(--dsw-alias-label-caption); }
+.dt-admission-cell { display: flex; align-items: center; gap: 4px; }
+.dt-admission-cell .dt-select { flex: 1; min-width: 0; }
+.dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
+.dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
+.dt-field-segmented { max-width: 240px; }
+
+/*
+ * 宿主(DeepSeek Harness)的 --dsw-alias-* 令牌值不随本仓库提供。
+ * 这里是为了在宿主之外渲染面板而写的估计值(浅色主题),只影响"当前效果"页里面板的取色,
+ * 不代表宿主真实数值。brand 取 DeepSeek 品牌蓝,其余为中性灰和常见状态色。
+ */
+.cur {
+  --dsw-alias-label-primary: #1b1c1f; --dsw-alias-label-secondary: #4b4e55; --dsw-alias-label-tertiary: #7a7d85;
+  --dsw-alias-label-caption: #9a9da5; --dsw-alias-label-dimmed: #b4b6bc; --dsw-alias-label-primary-foreground: #ffffff;
+  --dsw-alias-border-l2: rgba(0, 0, 0, .06); --dsw-alias-border-l3: rgba(0, 0, 0, .10); --dsw-alias-border-l4: rgba(0, 0, 0, .16);
+  --dsw-alias-brand-primary: #4d6bfe; --dsw-alias-link: #4d6bfe;
+  --dsw-alias-bg-base: #ffffff; --dsw-alias-bg-layer-1: #ffffff; --dsw-alias-bg-layer-2: #ffffff; --dsw-alias-bg-layer-3: #ffffff;
+  --dsw-alias-bg-module-platform: #f3f4f6; --dsw-alias-bg-mask-1: rgba(0, 0, 0, .4);
+  --dsw-alias-interactive-bg-hover: rgba(0, 0, 0, .05); --dsw-alias-interactive-bg-active: rgba(0, 0, 0, .08);
+  --dsw-alias-button-primary-fill: #1b1c1f; --dsw-alias-button-primary-hover: #3a3c42;
+  --dsw-alias-button-ghost-active-fill: #eef1ff; --dsw-alias-button-ghost-active-border: #4d6bfe;
+  --dsw-alias-state-error-primary: #e5484d; --dsw-alias-state-warn-primary: #e2891b; --dsw-alias-state-success-primary: #30a46c;
+  --dsw-alias-state-business-primary: #4d6bfe; --dsw-alias-state-idle-primary: #9a9da5;
+  --dsw-alias-tooltip-bg: #1b1c1f; --dsw-alias-toast-bg: #1b1c1f; --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-elevation-soft: 0 1px 2px rgba(0, 0, 0, .08); --dsw-elevation-prominent: 0 8px 24px rgba(0, 0, 0, .14);
+  --dsw-shadow-lv3: 0 8px 24px rgba(0, 0, 0, .18); --dsw-mask-blur: blur(2px);
+  --ds-font-family-code: "SF Mono", Menlo, monospace; --dsh-frame-top-clearance: 0px;
+}
+
+.cur { background: #fff; color: var(--dsw-alias-label-primary); font: 14px/1.5 -apple-system, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif; }
+.cur button { font-family: inherit; }
+/* 对照报告自身的样式。前缀 r- 是报告;.cur 是"当前实现"的容器;.tgt 是"目标原型"的容器;.sw 是按 Swift 源码还原的 Mate。 */
+:root { --r-ink: #1f2124; --r-ink2: #5b5f66; --r-ink3: #90949b; --r-rule: #e3e1dc; --r-bg: #f3f2ef; --r-card: #fff;
+  --c-missing: #b83a2e; --c-missing-bg: #f6deda; --c-differ: #b44a22; --c-differ-bg: #fbe6dc; --c-match: #2f6e48; --c-match-bg: #e1f0e6;
+  --c-design: #5b5f66; --c-design-bg: #ebe9e4; }
+html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+body.r-body { margin: 0; background: var(--r-bg); color: var(--r-ink); font: 14px/1.6 -apple-system, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+.r-wrap { max-width: 1280px; margin: 0 auto; padding: 0 32px 120px; }
+.r-mono { font-family: "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
+
+.r-top { position: sticky; top: 0; z-index: 30; background: rgba(243, 242, 239, .94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--r-rule); }
+.r-top .r-wrap { display: flex; align-items: center; gap: 22px; padding-top: 10px; padding-bottom: 10px; }
+.r-top b { font-size: 13px; }
+.r-top a { font-size: 13px; color: var(--r-ink2); text-decoration: none; }
+.r-top a:hover { color: var(--r-ink); }
+.r-head { padding: 44px 0 8px; }
+.r-head h1 { margin: 0; font-size: 28px; line-height: 1.3; }
+.r-head p { margin: 8px 0 0; max-width: 780px; color: var(--r-ink2); }
+.r-meta { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--r-ink3); }
+.r-meta span b { color: var(--r-ink2); font-weight: 500; }
+
+.r-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 4px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.r-chip[data-cat='missing'] { color: var(--c-missing); background: var(--c-missing-bg); }
+.r-chip[data-cat='differ'] { color: var(--c-differ); background: var(--c-differ-bg); }
+.r-chip[data-cat='match'] { color: var(--c-match); background: var(--c-match-bg); }
+.r-chip[data-cat='design'] { color: var(--c-design); background: var(--c-design-bg); }
+.r-chip[data-impact='高'] { color: #fff; background: var(--r-ink); }
+.r-chip[data-impact='中'] { color: var(--r-ink); background: #e3e1dc; }
+.r-chip[data-impact='低'] { color: var(--r-ink3); background: transparent; box-shadow: inset 0 0 0 1px var(--r-rule); }
+
+h2.r-h2 { margin: 56px 0 6px; font-size: 20px; display: flex; align-items: baseline; gap: 10px; }
+h2.r-h2 small { font-size: 12px; font-weight: 400; color: var(--r-ink3); }
+h3.r-h3 { margin: 34px 0 6px; font-size: 15px; }
+p.r-lead { margin: 0 0 14px; color: var(--r-ink2); max-width: 820px; }
+
+.r-score { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 22px; }
+.r-score button { text-align: left; padding: 14px 16px; border: 1px solid var(--r-rule); border-radius: 8px; background: var(--r-card); cursor: pointer; font: inherit; color: inherit; }
+.r-score button:hover { border-color: var(--r-ink3); }
+.r-score .n { display: block; font: 600 30px/1.1 -apple-system, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.r-score [data-cat='missing'] .n { color: var(--c-missing); } .r-score [data-cat='differ'] .n { color: var(--c-differ); }
+.r-score [data-cat='match'] .n { color: var(--c-match); } .r-score [data-cat='design'] .n { color: var(--c-design); }
+.r-score b { display: block; margin-top: 4px; font-size: 13px; }
+.r-score small { color: var(--r-ink3); font-size: 12px; }
+.r-find { margin: 22px 0 0; display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.r-find div { padding: 14px 16px; border-radius: 8px; background: var(--r-card); border: 1px solid var(--r-rule); font-size: 13px; }
+.r-find b { display: block; margin-bottom: 4px; font-size: 14px; }
+.r-find ol, .r-find ul { margin: 6px 0 0; padding-left: 18px; color: var(--r-ink2); }
+
+/* 对照 */
+.r-cmp { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 14px; }
+.r-cmp.eq { grid-template-columns: 1fr 1fr; }
+.r-side > header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: var(--r-ink2); }
+.r-side > header i { font-style: normal; font-weight: 400; color: var(--r-ink3); letter-spacing: 0; }
+.r-tagcur, .r-tagtgt { padding: 1px 7px; border-radius: 3px; font-size: 11px; letter-spacing: .04em; }
+.r-tagcur { background: var(--r-ink); color: #fff; } .r-tagtgt { background: #e2683c; color: #fff; }
+.r-frame { border: 1px solid var(--r-rule); border-radius: 10px; background: #fff; overflow: hidden; position: relative; }
+.r-frame.dark { background: #3d4249; border-color: #3d4249; }
+.cur-frame { height: 640px; }
+.cur-frame.short { height: 470px; }
+.cur-frame .dt-page { height: 100%; }
+.r-cap { margin: 8px 0 0; font-size: 12px; color: var(--r-ink3); }
+
+.r-pin { position: absolute; z-index: 5; right: -3px; top: -3px; width: 18px; height: 18px; border-radius: 50%; background: var(--r-ink); color: #fff; font: 600 10px/18px -apple-system, system-ui, sans-serif; text-align: center; box-shadow: 0 0 0 2px #fff; pointer-events: none; font-style: normal; }
+.r-pin[data-cat='missing'] { background: var(--c-missing); } .r-pin[data-cat='differ'] { background: var(--c-differ); }
+.r-pin[data-cat='match'] { background: var(--c-match); } .r-pin[data-cat='design'] { background: var(--c-design); }
+.r-pin.tl { left: -9px; right: auto; top: -9px; }
+.r-pin.pad { left: 4px; right: auto; top: 4px; }
+.r-pin.r { left: 100%; right: auto; top: 50%; margin: -9px 0 0 6px; }
+.r-pin.in { left: 8px; right: auto; top: 8px; }
+.r-cmp.wide { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); }
+.r-marks { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.r-marks li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; align-items: start; padding: 8px 10px; border-radius: 6px; background: var(--r-card); border: 1px solid var(--r-rule); font-size: 13px; }
+.r-marks li > i { position: static; margin-top: 2px; }
+.r-marks b { font-weight: 600; }
+.r-marks span { color: var(--r-ink2); }
+.r-marks .r-chip { margin-left: 6px; height: 18px; font-size: 11px; vertical-align: 1px; }
+
+/* 阶段对照表 */
+table.r-t { width: 100%; border-collapse: collapse; background: var(--r-card); border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px var(--r-rule); font-size: 13px; }
+table.r-t th, table.r-t td { padding: 9px 12px; text-align: left; border-bottom: 1px solid #efedea; vertical-align: top; }
+table.r-t th { background: #faf9f7; color: var(--r-ink3); font-weight: 500; font-size: 12px; }
+table.r-t tr:last-child td { border-bottom: 0; }
+table.r-t td.n { width: 34px; }
+.r-stagecell { min-width: 150px; }
+.r-stagecell .cur { display: inline-block; }
+
+/* 总表 */
+.r-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; align-items: center; }
+.r-filters button { height: 28px; padding: 0 11px; border: 1px solid var(--r-rule); border-radius: 14px; background: var(--r-card); cursor: pointer; font: inherit; font-size: 12px; color: var(--r-ink2); }
+.r-filters button[aria-pressed='true'] { background: var(--r-ink); color: #fff; border-color: var(--r-ink); }
+.r-filters .sp { width: 10px; }
+#diffTable td.n { font: 600 12px -apple-system, system-ui; color: var(--r-ink3); }
+#diffTable tr[hidden] { display: none; }
+#diffTable .area b { display: block; font-weight: 600; }
+#diffTable .area small { color: var(--r-ink3); font-size: 11px; }
+#diffTable td.what { max-width: 280px; color: var(--r-ink2); }
+#diffTable td.remark { max-width: 260px; color: var(--r-ink2); }
+#diffTable .src { overflow-wrap: anywhere; display: block; margin-top: 4px; color: var(--r-ink3); font: 11px "SF Mono", Menlo, monospace; }
+.r-flash { animation: rflash 1.6s ease-out; }
+@keyframes rflash { 0% { background: #fff3c4; } }
+
+details.r-more { margin-top: 14px; border: 1px solid var(--r-rule); border-radius: 10px; background: var(--r-card); }
+details.r-more > summary { padding: 12px 16px; cursor: pointer; font-size: 13px; font-weight: 500; }
+details.r-more[open] > summary { border-bottom: 1px solid var(--r-rule); }
+details.r-more .body { padding: 14px 16px; }
+.r-note { padding: 12px 14px; border-radius: 8px; background: #fff7e0; border: 1px solid #f0e2b0; font-size: 13px; color: #5c4a14; }
+.r-note b { color: #3b3520; }
+.r-prio { counter-reset: p; list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+.r-prio li { counter-increment: p; display: grid; grid-template-columns: 30px 1fr; gap: 10px; padding: 12px 14px; border-radius: 8px; background: var(--r-card); border: 1px solid var(--r-rule); font-size: 13px; }
+.r-prio li::before { content: 'P' counter(p); font: 600 12px/22px -apple-system, system-ui; color: #fff; background: var(--r-ink); border-radius: 4px; text-align: center; height: 22px; }
+.r-prio b { display: block; font-size: 14px; margin-bottom: 2px; }
+.r-prio span { color: var(--r-ink2); }
+
+/* Swift 还原:用桌面做底,所有尺寸来自 Views.swift */
+.sw-desk { position: relative; padding: 28px; min-height: 180px; display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; background: #3d4249; }
+.sw { font-family: -apple-system, "SF Pro Text", "PingFang SC", system-ui, sans-serif; color: #24272c; }
+.sw svg { display: block; overflow: visible; }
+.sw-label { position: absolute; left: 10px; top: 6px; font-size: 10px; color: #aeb2b8; letter-spacing: .04em; }
+.sw-companion { position: relative; width: 86px; height: 84px; }
+.sw-companion .ring { position: absolute; left: 0; top: 7px; width: 70px; height: 70px; border-radius: 50%; border: 2px solid rgba(76, 154, 106, .75); box-sizing: border-box; }
+.sw-companion .face { position: absolute; left: 0; top: 7px; width: 70px; height: 70px; display: grid; place-items: center; filter: drop-shadow(0 4px 4px rgba(0, 0, 0, .26)); }
+.sw-badge { position: absolute; right: 8px; top: 7px; padding: 3px 6px; border-radius: 999px; background: #fbfaf8; font: 600 11px/1 "SF Mono", Menlo, monospace; color: #24272c; }
+.sw-notice { width: 338px; height: 128px; display: grid; place-items: center; }
+.sw-notice > div { width: 316px; height: 105px; box-sizing: border-box; padding: 13px; border-radius: 14px; background: #fbfaf8; box-shadow: 0 4px 10px rgba(0, 0, 0, .24); display: flex; flex-direction: column; gap: 6px; }
+.sw-notice .top { flex: none; display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; }
+.sw-notice .top .x { margin-left: auto; font-weight: 400; color: #5b5f66; }
+.sw-notice h5 { flex: none; margin: 0; font-size: 15px; line-height: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sw-notice .row { flex: none; display: flex; align-items: center; gap: 12px; }
+.sw-notice .row p { margin: 0; flex: 1; font-size: 12px; line-height: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.sw-btn { flex: none; height: 20px; padding: 0 9px; border-radius: 5px; border: 1px solid rgba(0, 0, 0, .18); background: #fff; font-size: 11px; line-height: 18px; box-shadow: 0 .5px 1px rgba(0, 0, 0, .12); }
+.sw-note { width: 260px; height: 128px; box-sizing: border-box; padding: 11px; border-radius: 2px; background: #f6e7a8; box-shadow: 0 4px 10px rgba(0, 0, 0, .28); display: flex; flex-direction: column; gap: 5px; }
+.sw-note .top { height: 18px; display: flex; align-items: center; justify-content: space-between; font: 11px "SF Mono", Menlo, monospace; color: rgba(36, 39, 44, .65); }
+.sw-note .top em { font: 500 11px -apple-system, system-ui; font-style: normal; padding: 2px 4px; border-radius: 4px; color: #fff; }
+.sw-note h5 { margin: 0; display: flex; justify-content: space-between; gap: 4px; font-size: 13px; font-weight: 600; line-height: 1.3; }
+.sw-note p { margin: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sw-note .foot { margin-top: auto; display: flex; align-items: center; justify-content: flex-end; gap: 10px; font-size: 11px; font-weight: 500; }
+.sw-note .go { padding: 5px 8px; border-radius: 6px; background: #24272c; color: #fff; }
+.sw-menu { width: 236px; padding: 5px; border-radius: 8px; background: rgba(250, 249, 247, .96); box-shadow: 0 0 0 .5px rgba(0, 0, 0, .25), 0 10px 24px rgba(0, 0, 0, .35); font-size: 13px; }
+.sw-menu div { padding: 3px 10px; border-radius: 4px; display: flex; justify-content: space-between; }
+.sw-menu div.dim { color: #8a8e94; }
+.sw-menu hr { margin: 4px 0; border: 0; border-top: 1px solid rgba(0, 0, 0, .12); }
+.sw-menu .hl { background: #2f6ff0; color: #fff; }
+.sw-detail { width: 388px; height: 400px; display: grid; place-items: center; }
+.sw-detail > div { width: 368px; height: 376px; border-radius: 14px; background: #fbfaf8; box-shadow: 0 5px 12px rgba(0, 0, 0, .24); overflow: hidden; }
+.sw-detail header { display: flex; align-items: center; gap: 10px; padding: 14px; border-bottom: 1px solid rgba(0, 0, 0, .1); font-size: 15px; font-weight: 600; }
+.sw-detail header .x { margin-left: auto; font-weight: 400; color: #5b5f66; }
+.sw-detail .b { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.sw-detail h5 { margin: 0; font-size: 18px; font-weight: 600; }
+.sw-detail .sub { font-size: 12px; color: #6b6f76; }
+.sw-detail .t { font: 11px "SF Mono", Menlo, monospace; color: #6b6f76; }
+.sw-detail p { margin: 0; font-size: 13px; }
+.sw-detail a { color: #2f6ff0; font-size: 13px; }
+.sw-faces { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+.sw-face { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 6px 10px; border-radius: 8px; background: #3d4249; color: #e8e6e1; font-size: 11px; text-align: center; position: relative; }
+.sw-face b { font-size: 12px; color: #fff; font-weight: 500; }
+.sw-face small { color: #aeb2b8; font: 10px "SF Mono", Menlo, monospace; }
+.sw-face.gap { background: repeating-linear-gradient(-45deg, #4b5057 0 7px, #444950 7px 14px); }
+.sw-face.gap .ghost { width: 56px; height: 56px; border: 1.5px dashed #8a8e94; border-radius: 16px; display: grid; place-items: center; color: #aeb2b8; font-size: 18px; }
+.sw-face .r-pin { right: 6px; top: 6px; }
+.r-rowhead { margin: 18px 0 8px; font-size: 12px; font-weight: 600; color: var(--r-ink2); display: flex; align-items: center; gap: 8px; }
+
+/* 目标面板(按 design-prototypes/mate/mate.css 的 .panel 还原) */
+.tp { width: 100%; max-width: 380px; background: #fff; border-radius: 14px; box-shadow: 0 20px 44px -12px rgba(0, 0, 0, .55); font-size: 13px; color: var(--n-900); }
+.tp .p-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--n-150); }
+.tp .p-head b { font-size: 15px; } .tp .p-head small { display: block; font-size: 11px; color: var(--n-500); }
+.tp .p-head .btn { margin-left: auto; }
+.tp section { padding: 12px 16px; border-bottom: 1px solid var(--n-150); position: relative; }
+.tp h4 { margin: 0 0 8px; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--n-500); letter-spacing: .06em; }
+.tp ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.tp li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; }
+.tp li .sub { grid-column: 1 / 3; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 11px; color: var(--n-500); }
+.tp li .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp .auto { display: grid; gap: 4px; font-size: 12px; } .tp .auto > span:not(.seg) { margin-top: 6px; color: var(--n-600); }
+.tp .talk { display: flex; gap: 6px; padding: 12px 16px; }
+.tp .talk input { flex: 1; height: 32px; padding: 0 10px; border: 1px solid var(--n-200); border-radius: 6px; font: inherit; }
+.tgt-stack { display: flex; flex-direction: column; gap: 14px; padding: 22px; align-items: flex-start; }
+.tgt-stack .bub { animation: none; max-width: 380px; }
+.tgt-stack .bub .bar { animation: none; transform: scaleX(.6); }
+.tgt-stack .note { transform: rotate(-1.6deg); }
+.r-states { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+.r-states .st { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 6px 10px; border-radius: 8px; background: #3d4249; color: #e8e6e1; font-size: 11px; text-align: center; position: relative; }
+.r-states .st b { font-size: 12px; color: #fff; font-weight: 500; } .r-states .st small { color: #aeb2b8; font: 10px "SF Mono", Menlo, monospace; }
+.r-states .st.miss { box-shadow: inset 0 0 0 1.5px #e2683c; }
+@media (max-width: 1000px) { .r-cmp, .r-cmp.eq, .r-find, .r-score { grid-template-columns: 1fr; } .r-top a.opt { display: none; } }
+@media print { .r-top { display: none; } }
+
+</style>
+</head>
+<body class="r-body">
+<div class="r-top"><div class="r-wrap"><b>UI 对照</b><a href="#summary">总览</a><a href="#panel">DSH 面板</a><a href="#mate">Mate 桌面伴侣</a><a href="#table">差异总表</a><a href="#next">建议顺序</a><a href="#notes" class="opt">说明与局限</a></div></div>
+<div class="r-wrap">
+
+<header class="r-head" id="summary">
+  <h1>当前 UI 实现 vs 目标原型</h1>
+  <p>左边是仓库里已经实现的界面,右边是 <code>design-prototypes/mate</code> 里的目标。每处差异用编号标在画面上,编号和下面的"差异总表"一一对应。</p>
+  <div class="r-meta"><span><b>提交</b> <span id="metaCommit" class="r-mono"></span></span><span><b>工作区</b> <span id="metaDirty"></span></span>
+    <span><b>对照项</b> <span id="diffCount"></span> 条</span><span><b>生成于</b> 2026/12/4 17:07:20</span></div>
+  <div class="r-score">
+    <button data-cat="missing"><span class="n"></span><b>缺失</b><small>目标有,当前没有</small></button>
+    <button data-cat="differ"><span class="n"></span><b>偏差</b><small>两边都有,做法不同</small></button>
+    <button data-cat="match"><span class="n"></span><b>一致</b><small>已与目标对齐</small></button>
+    <button data-cat="design"><span class="n"></span><b>按设计不同</b><small>面板沿用宿主令牌(AGENTS.md)</small></button>
+  </div>
+  <div class="r-find">
+    <div><b>最大的差距是"主动"本身</b>当前的提醒只在工单状态变化时出现,没有先说后做、没有倒计时、没有个人主动程度、也不看用户此刻在做什么。目标的核心(它自己往前推、到点提醒)在界面上还没有对应物。</div>
+    <div><b>"从行为里长出来的事"在前台完全不可见</b>后端已经有事项记忆,并写进 Obsidian。面板和 Mate 都不展示它,用户既看不到它在留意什么,也没法纠正它。</div>
+    <div><b>已经对齐的部分</b><ul><li>Mate 的六个颜色值与目标完全一致</li><li>九个工单阶段的名称一致,"要你"与"失败"的配色分工一致</li><li>桌面便签的概念、颜色、2px 圆角、6 秒眨眼与减少动效处理已落地</li></ul></div>
+    <div><b>形象和动效差一截</b>Mate 只有 5 种状态(目标 9 种),待回答和受阻不可区分;进度环不表示进度;举手形状不同;除眨眼外没有任何动画。</div>
+  </div>
+</header>
+
+<h2 class="r-h2" id="panel">一、DSH 面板 <small>src/client · 真实组件渲染</small></h2>
+<p class="r-lead">下面左侧是真实的面板组件,用测试夹具数据渲染,样式用的是仓库里的 <code>client.css</code>。右侧是目标原型里的面板,使用<strong>同样的工单</strong>,所以能看出结构和表达上的差别。按 AGENTS.md,面板继续用宿主令牌,所以圆角、字号这类标成"按设计不同";颜色含义、标签映射和说话方式则应该借用。</p>
+
+<h3 class="r-h3">1. 概览页</h3>
+<div class="r-cmp">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>概览 · 待处理工单 6 件,每种阶段一件</i></header><div class="r-frame cur cur-frame " id="cur-overview" data-page="overview"></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>展开面板 · 同样的工单</i></header><div class="r-frame tgt cur-frame" style="overflow:auto;background:#3d4249;padding:14px;display:flex;justify-content:center"><div id="tgt-overview" style="width:100%"></div></div></div>
+</div>
+<ul class="r-marks" id="marks-overview"></ul>
+
+<h3 class="r-h3">2. 阶段标记逐项对照</h3>
+<p class="r-lead">左列是面板里真实渲染的标记,右列是目标的同名标签。</p>
+<table class="r-t"><thead><tr><th>当前(真实渲染)</th><th>目标</th><th>判定</th><th>差别</th></tr></thead><tbody id="stageRows"></tbody></table>
+
+<h3 class="r-h3">3. 工单详情:"为什么能做"</h3>
+<div class="r-cmp wide">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>工单页(授权详情在页面中部)</i></header><div class="r-frame cur cur-frame " id="cur-ticket" data-page="ticket"></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>"要你"档气泡:范围 + 依据 + 倒计时,在决策发生的地方展开</i></header><div class="r-frame tgt dark" style="min-height:300px" id="tgt-ticket"></div></div>
+</div>
+<ul class="r-marks" id="marks-ticket"></ul>
+
+<details class="r-more"><summary>其余页面(触发、评估、来源、设置)· 当前实现</summary><div class="body">
+  <p class="r-lead">目标原型没有定义这些管理页,它们保持 DSH 原生风格,与概览、执行页共用同一套组件。放在这里是为了完整记录现状。</p><h3 class="r-h3">触发</h3><div class="r-frame cur cur-frame short" id="cur-trigger" data-page="trigger"></div><h3 class="r-h3">评估</h3><div class="r-frame cur cur-frame short" id="cur-eval" data-page="eval"></div><h3 class="r-h3">来源</h3><div class="r-frame cur cur-frame short" id="cur-source" data-page="source"></div><h3 class="r-h3">设置</h3><div class="r-frame cur cur-frame short" id="cur-settings" data-page="settings"></div>
+</div></details>
+
+<h2 class="r-h2" id="mate">二、Mate 桌面伴侣 <small>desktop/mate · SwiftUI,按源码还原</small></h2>
+<div class="r-note"><b>这一部分不是截图。</b>Mate 是原生 macOS 应用,需要运行中的 DSH 和一块真实桌面,截图会带入用户屏幕上的其他内容,所以我没有运行它。下面是按 <code>Views.swift</code> 和 <code>MateApp.swift</code> 里的尺寸、颜色、字号、圆角、阴影逐项还原的 HTML,用来对照形态。阴影和系统控件(按钮、菜单)是近似值。</div>
+
+<h3 class="r-h3">1. 形象:5 种 vs 9 种</h3>
+<div class="r-rowhead"><span class="r-tagcur">当前实现</span> Face.Mood · 54pt</div><div class="sw-faces" id="swFaces"></div>
+<div class="r-rowhead"><span class="r-tagtgt">目标原型</span> 橙框的是当前没有的状态</div><div class="r-states" id="tgtFaces"></div>
+<ul class="r-marks" id="marks-faces"></ul>
+
+<h3 class="r-h3">2. 常驻角色:进度环与角标</h3>
+<div class="r-cmp eq">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>干活 · 要你(2 件)</i></header><div class="r-frame sw-desk" style="min-height:130px"><span class="sw-label">桌面(示意)</span><div id="swCompanion" style="display:flex;gap:28px"></div></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>干活(弧线进度) · 憋着(角标=攒着的件数)</i></header><div class="r-frame sw-desk tgt" style="min-height:130px"><span class="sw-label">桌面(示意)</span><div id="tgtCompanion" style="display:flex;gap:28px"></div></div></div>
+</div>
+<ul class="r-marks" id="marks-companion"></ul>
+
+<h3 class="r-h3">3. 气泡</h3>
+<p class="r-lead">同一件事:登录页回调是否保留原始 query。左边是当前通知会显示的内容,右边是目标会怎么说。</p>
+<div class="r-cmp eq">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>NoticeView 338×128 · 12 秒后自动消失</i></header><div class="r-frame sw-desk" style="min-height:190px"><span class="sw-label">桌面(示意)</span><div id="swNotice"></div></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>要你档 · 来源、范围、为什么</i></header><div class="r-frame dark tgt" id="tgtNotice"></div></div>
+</div>
+<ul class="r-marks" id="marks-notice"></ul>
+
+<h3 class="r-h3">4. 桌面便签</h3>
+<div class="r-cmp eq">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>260×128 · 可拖动 · 待验收的工单</i></header><div class="r-frame sw-desk" style="min-height:170px"><span class="sw-label">桌面(示意)</span><div id="swNote"></div></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>放的是成果 · 倾斜 · 点开拿走</i></header><div class="r-frame sw-desk tgt" style="min-height:170px"><span class="sw-label">桌面(示意)</span><div id="tgtNote"></div></div></div>
+</div>
+<ul class="r-marks" id="marks-note"></ul>
+
+<h3 class="r-h3">5. 点开之后:菜单与详情窗</h3>
+<div class="r-cmp wide">
+  <div class="r-side"><header><span class="r-tagcur">当前实现</span><i>点角色弹系统菜单;点工单开 388×400 详情窗</i></header><div class="r-frame sw-desk" style="min-height:430px"><span class="sw-label">桌面(示意)</span><div id="swMenu" style="display:flex;gap:24px;align-items:flex-start"></div></div></div>
+  <div class="r-side"><header><span class="r-tagtgt">目标原型</span><i>它转过身来展开面板(见上面 1. 概览页的右侧)</i></header>
+    <div class="r-note" style="margin-top:0">目标里点开它是一个面板,而不是菜单:要你、手上在做、替你盯着、在留意的事、攒着等你空、主动程度,底部可以直接跟它说话。当前的菜单只有"当前工单""最近成果"两个子菜单和三个开关。</div></div>
+</div>
+<ul class="r-marks" id="marks-menu"></ul>
+
+<h2 class="r-h2" id="table">三、差异总表 <small>共 <span id="shown"></span> 条</small></h2>
+<p class="r-lead">每一行都能在"出处"里写的文件或函数里核对。"影响"指对"它主动推进、主动提醒"这条核心的影响。</p>
+<div class="r-filters">
+  <button data-k="cat" data-v="all">全部</button><button data-k="cat" data-v="missing">缺失</button><button data-k="cat" data-v="differ">偏差</button><button data-k="cat" data-v="match">一致</button><button data-k="cat" data-v="design">按设计不同</button><span class="sp"></span>
+  <button data-k="surface" data-v="all">全部位置</button><button data-k="surface" data-v="panel">DSH 面板</button><button data-k="surface" data-v="mate">Mate</button><span class="sp"></span>
+  <button data-k="impact" data-v="all">全部影响</button><button data-k="impact" data-v="高">高</button><button data-k="impact" data-v="中">中</button><button data-k="impact" data-v="低">低</button>
+</div>
+<table class="r-t" id="diffTable"><thead><tr><th>#</th><th>项目</th><th>当前实现</th><th>目标原型</th><th>判定</th><th>说明与出处</th></tr></thead><tbody id="diffBody"></tbody></table>
+
+<h2 class="r-h2" id="next">四、建议的补齐顺序</h2>
+<p class="r-lead">按"对核心的影响"和"改动成本"排,不是全部都要做。</p>
+<ol class="r-prio">
+  <li><div><b>补全 Mate 的状态机</b><span>先加 blocked、done 两个状态,再加 countdown。待回答和受阻已经能从 <code>action</code> 区分,"刚完成"可以从 <code>results</code> 得到,数据都在,只改 <code>Views.swift</code>。顺手把举手改成同一种形状、进度环改成真进度。</span></div></li>
+  <li><div><b>把事项送到前台</b><span><code>mateSnapshot</code> 增加事项,Mate 菜单和面板加"在留意的事",每项带来历和"不是我的事 / 已经结束"。这是"从我的行为里长出来"的唯一可见入口。</span></div></li>
+  <li><div><b>让通知说清楚</b><span>在气泡里带上来源(谁、哪个群)、范围(能做什么、不会做什么)和一句第一人称的话。需要后端把 report 摘要和授权范围结构化后传出来。</span></div></li>
+  <li><div><b>先说后做,以及个人主动程度</b><span>后端要新增一种接单方式和个人设置(只能比团队规则更保守),前端加倒计时和设置面板。动手前先对照 docs/000 和 docs/002,确认不违反"没人要求的工作先只记录"。</span></div></li>
+  <li><div><b>此刻信号与自动勿扰</b><span>读取 Codex 当前文件、读日历,使"在对的时刻开口"和"开会时憋着,会后一次说完"成立。再往后才是在群里替用户发消息。</span></div></li>
+</ol>
+
+<h2 class="r-h2" id="notes">说明与局限</h2>
+<ul style="color:var(--r-ink2);max-width:860px;padding-left:20px">
+  <li><b>面板是真实渲染,令牌是估计值。</b>面板的 <code>--dsw-alias-*</code> 取自宿主,仓库里没有它的真实数值。我用了常见的中性灰、状态色和 DeepSeek 品牌蓝(<code>#4D6BFE</code>)代替,见 <code>host-tokens.css</code>。所以面板里的具体色相不可当真,结构、间距、形状、文案可以。</li>
+  <li><b>面板数据是测试夹具。</b>工单、线程和计数来自 <code>tests/fixtures/panel-server.ts</code> 加上我补的几张不同阶段的工单,不是真实运行数据。</li>
+  <li><b>Mate 是按源码还原,不是截图,也没有运行。</b>SwiftUI 的阴影半径、系统按钮和菜单的外观是近似的。</li>
+  <li><b>目标原型是现场渲染的。</b>用的是 <code>design-prototypes/mate</code> 里同一份 <code>tokens.css</code>、<code>components.css</code>、<code>assets.js</code>,规范改了,重新生成即可。</li>
+  <li><b>重新生成:</b><code>npx vitest run --config design-prototypes/current/capture.config.ts</code>,然后 <code>node design-prototypes/current/build.mjs</code>。</li>
+</ul>
+</div>
+
+<template id="page-overview"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-overview" class="dt-main"><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">HiFox</span><span style="margin-left: auto;"><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm">配置 HiFox</button></span></h2><p class="dt-hint">当前桌面配置未接入 HiFox。</p><div><dl class="dt-kv"><div style="display: contents;"><dt>钉钉实时监听</dt><dd>不可用</dd></div></dl></div></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">待处理工单</span><span class="dt-count">6</span></h2><ul class="dt-list dt-cards"><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg>待回答</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">登录页回调是否保留原始 query</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note" title="旧版 SSO 只回传 state,保留的话要多跳一次">旧版 SSO 只回传 state,保留的话要多跳一次</span></div><div class="dt-ticket-actions"><a class="dt-btn dt-btn-outline dt-btn-sm" href="https://example.test" target="_blank" rel="noopener noreferrer"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H10l-5 4V6a1 1 0 0 1 1-1z"></path></svg></span>去飞书回答</a><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6v3H9zM7 5H5v15h14V5h-2M9 13l2 2 4-4"></path></svg>待验收</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">订单导出按月拆分</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.6 5.6l12.8 12.8"></path></svg>受阻</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">同步钉钉成员</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note" title="缺少通讯录读取权限 contact:user.base:readonly">缺少通讯录读取权限 contact:user.base:readonly</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="error"><div class="dt-ticket-stage"><span class="dt-stage" data-state="error"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.5h.01"></path></svg>执行失败</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">截图工具兼容性</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note dt-ticket-note-error" title="LlmError: no adapter registered for provider &quot;provider-a&quot;">LlmError: no adapter registered for provider "provider-a"</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="error"><div class="dt-ticket-stage"><span class="dt-stage" data-state="error"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.5h.01"></path></svg>验收未通过</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">发布说明 0.2</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note dt-ticket-note-error" title="缺少 4 项已合并 PR 的说明">缺少 4 项已合并 PR 的说明</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5"></path></svg>输入未送达</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">数据看板导出</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-lv"><span class="dt-lv-label">未送达</span> <span class="dt-lv-value">1</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li></ul></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">系统问题</span><span class="dt-count">2</span></h2><ul class="dt-list dt-cards"><li class="dt-row dt-link dt-att dt-att-error"><div class="dt-row-main"><div class="dt-att-what"><button type="button" class="dt-open dt-open-wrap">飞书 来源异常</button></div><p class="dt-error dt-clamp dt-mono">socket closed</p><p class="dt-hint">来源会在每次轮询时自动重试。持续出现时检查网络和该来源的登录状态。</p></div></li><li class="dt-row dt-link dt-att dt-att-error"><div class="dt-row-main"><div class="dt-att-what"><button type="button" class="dt-open dt-open-wrap">评估未完成：这个文案好奇怪</button></div><p class="dt-error dt-clamp dt-mono">评估超时未决定</p><div class="dt-row-meta dt-row-buttons"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重新评估</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l16 16M9.9 5.2A9 9 0 0 1 21 12a12 12 0 0 1-2.4 3.2M6.3 6.4A12 12 0 0 0 3 12c2 4 5.5 6 9 6 1.4 0 2.7-.3 3.9-.9"></path></svg></span>不再提示</button></div></div></li></ul></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">过去 24 小时</span><span style="margin-left: auto;"><button type="button" class="dt-textlink dt-more-link">详情 ›</button></span></h2><div class="dt-stats"><span class="dt-stat"><span class="dt-stat-label">到达</span><span class="dt-stat-value">12</span></span><span class="dt-stat"><span class="dt-stat-label">被过滤</span><button type="button" class="dt-textlink dt-stat-value">2</button></span><span class="dt-stat"><span class="dt-stat-label">已评估</span><span class="dt-stat-value">5</span></span><span class="dt-stat"><span class="dt-stat-label">接单或续做</span><button type="button" class="dt-textlink dt-stat-value">1</button></span></div></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">执行器</span><span style="margin-left: auto;"><button type="button" class="dt-textlink dt-more-link">详情 ›</button></span></h2><div class="dt-stats"><span class="dt-stat"><span class="dt-stat-label">执行中</span><span class="dt-stat-value">2 / 3</span></span><span class="dt-stat"><span class="dt-stat-label">排队</span><span class="dt-stat-value">0</span></span><span class="dt-stat"><span class="dt-stat-label">等待新触发</span><span class="dt-stat-value">1</span></span></div></section></main></div></div></template>
+<template id="page-execution"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-execution" class="dt-main"><div class="dt-status-head"><h2 class="dt-status-title">状态<button type="button" class="dt-info" aria-label="执行器的状态，以及按在等谁分组的工单。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></h2><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"></path></svg></span>设置</button></div><div class="dt-row-meta dt-status-line"><span class="dt-status-text" data-state="ongoing">执行器运行中</span><span class="dt-lv"><span class="dt-lv-label">执行中</span> <span class="dt-lv-value">2 / 3</span></span><span class="dt-lv"><span class="dt-lv-label">排队</span> <span class="dt-lv-value">0</span></span><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6v12M15 6v12"></path></svg></span>暂停处理</button></div><div class="dt-filters"><button type="button" class="dt-pill dt-pill-active" aria-pressed="true">进行中</button><button type="button" class="dt-pill" aria-pressed="false">待处理</button><button type="button" class="dt-pill" aria-pressed="false">执行中</button><button type="button" class="dt-pill" aria-pressed="false">等待新触发</button><button type="button" class="dt-pill" aria-pressed="false">已结束</button></div><ul class="dt-list"><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg>待回答</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">登录页回调是否保留原始 query</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note" title="旧版 SSO 只回传 state,保留的话要多跳一次">旧版 SSO 只回传 state,保留的话要多跳一次</span></div><div class="dt-ticket-actions"><a class="dt-btn dt-btn-outline dt-btn-sm" href="https://example.test" target="_blank" rel="noopener noreferrer"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H10l-5 4V6a1 1 0 0 1 1-1z"></path></svg></span>去飞书回答</a><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6v3H9zM7 5H5v15h14V5h-2M9 13l2 2 4-4"></path></svg>待验收</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">订单导出按月拆分</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.6 5.6l12.8 12.8"></path></svg>受阻</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">同步钉钉成员</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note" title="缺少通讯录读取权限 contact:user.base:readonly">缺少通讯录读取权限 contact:user.base:readonly</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="error"><div class="dt-ticket-stage"><span class="dt-stage" data-state="error"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.5h.01"></path></svg>执行失败</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">截图工具兼容性</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note dt-ticket-note-error" title="LlmError: no adapter registered for provider &quot;provider-a&quot;">LlmError: no adapter registered for provider "provider-a"</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="error"><div class="dt-ticket-stage"><span class="dt-stage" data-state="error"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.5h.01"></path></svg>验收未通过</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">发布说明 0.2</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-ticket-note dt-ticket-note-error" title="缺少 4 项已合并 PR 的说明">缺少 4 项已合并 PR 的说明</span></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket" data-state="warning"><div class="dt-ticket-stage"><span class="dt-stage" data-state="warning"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5"></path></svg>输入未送达</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">数据看板导出</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><span class="dt-lv"><span class="dt-lv-label">未送达</span> <span class="dt-lv-value">1</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>重试</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z"></path></svg></span>停止</button></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="ongoing"><svg class="dt-spinner" data-state="ongoing" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><g><circle cx="12" cy="12" r="9.5"></circle><circle cx="12" cy="12" r="9.5"></circle></g></svg>执行中</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">重建搜索索引</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="ongoing"><svg class="dt-spinner" data-state="ongoing" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><g><circle cx="12" cy="12" r="9.5"></circle><circle cx="12" cy="12" r="9.5"></circle></g></svg>执行中</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">缓存 TTL 调优</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="idle"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"></path></svg>排队中</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">夜间 e2e 不稳定</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="idle"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2"></path></svg>等待新触发</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">周五发布 0.2</button></div><div class="dt-row-meta dt-ticket-meta"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">数据组</span></span><time datetime="2026-09-23T02:20:00Z" title="2026/9/23 10:20:00">40分钟前</time></div><div class="dt-ticket-actions"></div></div></li></ul></main></div></div></template>
+<template id="page-ticket"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-execution" class="dt-main"><div class="dt-page-head"><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></span>概览</button><div class="dt-page-title"><h2>修复回归</h2><span class="dt-actions"><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开 Session</button></span></div></div><div class="dt-row-meta dt-status-line"><span class="dt-stage" data-state="ongoing"><svg class="dt-spinner" data-state="ongoing" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><g><circle cx="12" cy="12" r="9.5"></circle><circle cx="12" cy="12" r="9.5"></circle></g></svg>执行中</span><span class="dt-lv"><span class="dt-lv-label">授权</span> <span class="dt-lv-value">明确</span></span><span class="dt-lv"><span class="dt-lv-label">发起</span> <span class="dt-lv-value">飞书 · Alice</span></span><span class="dt-lv"><span class="dt-lv-label">更新</span> <span class="dt-lv-value">3小时前</span></span></div><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z"></path></svg></span><span class="dt-section-name">授权详情</span></h2><dl class="dt-kv"><div style="display: contents;"><dt>触发</dt><dd><button type="button" class="dt-trigger-link"><span class="dt-trigger-text">@bot 修一下</span><span class="dt-row-meta"><span>飞书 · Alice</span><time datetime="2026-09-22T00:00:00Z" title="2026/9/22 08:00:00">9月22日 08:00</time></span></button></dd></div><div style="display: contents;"><dt>决定</dt><dd><div class="dt-kv-stack"><span>接单</span><p class="dt-hint">名单里的人明确请求，由主 Session 接单</p></div></dd></div><div style="display: contents;"><dt>范围</dt><dd>修复登录页回归</dd></div><div style="display: contents;"><dt>点名方式</dt><dd>@ 智能体</dd></div><div style="display: contents;"><dt>策略版本</dt><dd><button type="button" class="dt-textlink dt-mono">abcdef12</button></dd></div></dl></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">未送达的输入</span><span class="dt-count">1</span></h2><p class="dt-hint">未送达：等待派工运行</p><ul class="dt-list"><li class="dt-row"><span class="dt-dot-wrap" title="未送达" role="img" aria-label="未送达"><span class="dt-state-dot dt-dot" data-state="warning" aria-hidden="true"></span></span><div class="dt-row-main"><div class="dt-row-title"><button type="button" class="dt-open">Alice：顺便改标题</button></div><div class="dt-row-meta"><span>触发</span><time datetime="2026-09-22T00:03:00Z" title="2026/9/22 08:03:00">9月22日 08:03</time></div></div></li></ul></section><section class="dt-section"><h2 class="dt-section-title"><span class="dt-section-name">订阅的线程</span><span class="dt-count">1</span></h2><ul class="dt-list"><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="done"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5"></path></svg>已订阅</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">这个文案好奇怪</button></div><div class="dt-row-quote dt-line"></div><div class="dt-row-meta dt-line"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">团队群</span></span><time datetime="2026-09-23T00:00:00Z" title="2026/9/23 08:00:00">3小时前</time></div></div></li></ul></section><div class="dt-details"><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">执行环境</span></div></div><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H10l-5 4V6a1 1 0 0 1 1-1z"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">渠道</span></div></div><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">已送达的输入 · 1</span></div></div><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4L8 20M16 4l-2 16M5 9h15M4 15h15"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">标识</span></div></div></div><div class="dt-danger-zone"><span class="dt-hint">停止后当前派工结束，Session 和执行目录保留；停止收回授权，之后线程里的消息不再恢复它，要继续需要重新接单。</span><button type="button" class="dt-btn dt-btn-outline dt-btn-sm">停止</button></div></main></div></div></template>
+<template id="page-trigger"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-trigger" class="dt-main"><div class="dt-status-head"><h2 class="dt-status-title">状态<button type="button" class="dt-info" aria-label="触发按线程归组；线程决定它们扇出给哪些工单、由哪次评估处理。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></h2></div><div class="dt-filters"><button type="button" class="dt-pill dt-pill-active" aria-pressed="true">已被订阅</button><button type="button" class="dt-pill" aria-pressed="false">评估中</button><button type="button" class="dt-pill" aria-pressed="false">24 小时内有新触发</button><button type="button" class="dt-pill" aria-pressed="false">全部线程</button></div><ul class="dt-list"><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="done"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5"></path></svg>已订阅</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">登录页回调是否保留原始 query</button></div><div class="dt-row-quote dt-line">Alice：保留 state,其余去掉就行</div><div class="dt-row-meta dt-line"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">团队群</span></span><span class="dt-lv"><span class="dt-lv-label">扇出给</span> <span class="dt-lv-value">修复回归</span></span><time datetime="2026-09-23T00:00:00Z" title="2026/9/23 08:00:00">3小时前</time></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="ongoing"><svg class="dt-spinner" data-state="ongoing" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><g><circle cx="12" cy="12" r="9.5"></circle><circle cx="12" cy="12" r="9.5"></circle></g></svg>评估进行中</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">导出又超时了</button></div><div class="dt-row-quote dt-line"></div><div class="dt-row-meta dt-line"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">团队群</span></span><time datetime="2026-09-23T00:00:00Z" title="2026/9/23 08:00:00">3小时前</time></div></div></li><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="idle"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2"></path></svg>工单已结束</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open">中午吃什么</button></div><div class="dt-row-quote dt-line"></div><div class="dt-row-meta dt-line"><span class="dt-chip"><span class="dt-chip-source">飞书</span><span class="dt-chip-fact">团队群</span></span><time datetime="2026-09-23T00:00:00Z" title="2026/9/23 08:00:00">3小时前</time></div></div></li></ul></main></div></div></template>
+<template id="page-eval"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-eval" class="dt-main"><div class="dt-status-head"><h2 class="dt-status-title">状态<button type="button" class="dt-info" aria-label="评估按策略对触发做出的决定，每条写明理由。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></h2><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"></path></svg></span>设置</button></div><div class="dt-filters"><button type="button" class="dt-pill dt-pill-active" aria-pressed="true">接单与续做</button><button type="button" class="dt-pill" aria-pressed="false">停止</button><button type="button" class="dt-pill" aria-pressed="false">忽略</button><button type="button" class="dt-pill" aria-pressed="false">未完成</button><button type="button" class="dt-pill" aria-pressed="false">全部</button></div><ul class="dt-list"><li class="dt-row dt-link dt-ticket"><div class="dt-ticket-stage"><span class="dt-stage" data-state="done"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 12.5l2.5 2.5 4.5-5"></path></svg>接单</span></div><div class="dt-ticket-body"><div class="dt-row-title"><button type="button" class="dt-open" title="名单里的人明确请求，由主 Session 接单">@bot 修一下</button></div><div class="dt-row-quote dt-line">@bot 修一下</div><div class="dt-row-meta dt-line"><span class="dt-line-text">名单里的人明确请求，由主 Session 接单</span><time datetime="2026-09-22T00:00:00Z" title="2026/9/22 08:00:00">9月22日 08:00</time></div></div></li></ul></main></div></div></template>
+<template id="page-source"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-source" class="dt-main"><div class="dt-form"><div class="dt-status-head"><h2 class="dt-status-title">状态<button type="button" class="dt-info" aria-label="每个来源是否在运行、过去 24 小时到达和被过滤的触发，以及被过滤的原因。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></h2><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"></path></svg></span>设置</button></div><ul class="dt-list"><li class="dt-row"><span class="dt-dot-wrap" title="出错" role="img" aria-label="出错"><span class="dt-state-dot dt-dot" data-state="error" aria-hidden="true"></span></span><div class="dt-row-main"><div class="dt-row-title"><span class="dt-row-name">飞书</span><span class="dt-status-text" data-state="error">出错</span></div><div class="dt-row-meta"><span class="dt-lv"><span class="dt-lv-label">24 小时到达</span> <span class="dt-lv-value">12</span></span><span class="dt-lv"><span class="dt-lv-label">被过滤</span> <span class="dt-lv-value">2</span></span><span class="dt-lv"><span class="dt-lv-label">最近</span> <span class="dt-lv-value">3小时前</span></span></div><p class="dt-error dt-clamp">飞书来源：<span class="dt-mono">socket closed</span></p><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7.5V18l-4 2v-7.5z"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">24 小时内最近被过滤的触发</span></div></div></div></li></ul></div></main></div></div></template>
+<template id="page-settings"><div class="dt-page"><div class="dt-column"><header class="dt-head"><div class="dt-head-title"><h1 class="dt-title">Superagent</h1></div><div class="dt-toolbar"><form class="dt-search" role="search"><span class="dt-input"><span class="dt-input-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"></path></svg></span><input type="search" placeholder="搜索工单、线程、触发或链接" aria-label="搜索" value=""></span></form><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="术语表" title="术语表" aria-haspopup="dialog"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></span></button><button type="button" class="dt-btn dt-btn-outline dt-btn-sm"><span class="dt-btn-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"></path></svg></span>打开主 Session</button></div></header><div role="tablist" aria-label="dsh-superagent 页面" class="dt-tabs dt-tabs" style="grid-template-columns: repeat(7, minmax(0, 1fr));"><button type="button" role="tab" id="dt-tab-overview" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">概览</button><button type="button" role="tab" id="dt-tab-source" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">来源</button><button type="button" role="tab" id="dt-tab-trigger" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">触发</button><button type="button" role="tab" id="dt-tab-eval" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">评估</button><button type="button" role="tab" id="dt-tab-execution" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">执行</button><button type="button" role="tab" id="dt-tab-dreaming" aria-controls="dt-page" aria-selected="false" tabindex="-1" class="dt-tab">Dreaming</button><button type="button" role="tab" id="dt-tab-settings" aria-controls="dt-page" aria-selected="true" tabindex="0" class="dt-tab">设置</button></div><main id="dt-page" role="tabpanel" aria-labelledby="dt-tab-settings" class="dt-main"><div class="dt-settings"><nav class="dt-settings-nav" aria-label="设置"><button type="button" class="dt-settings-link" data-stage="true" aria-current="page">来源</button><button type="button" class="dt-settings-link" data-stage="true">评估</button><button type="button" class="dt-settings-link" data-stage="true">执行</button><button type="button" class="dt-settings-link">HiFox</button><button type="button" class="dt-settings-link">提示词</button><button type="button" class="dt-settings-link">部署</button></nav><div class="dt-settings-body"><h2 class="dt-settings-title">来源</h2><div class="dt-form"><form id="dt-source-feishu" class="dt-card"><fieldset class="dt-fieldset"><div class="dt-card-head"><div class="dt-row-main"><div class="dt-row-title"><span class="dt-card-title">飞书</span><button type="button" class="dt-info" aria-label="接收下列群和私聊中发给机器人的消息，补收群历史并轮询订阅的线程。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></div></div><button type="button" role="switch" aria-checked="true" aria-label="运行来源：飞书" class="dt-switch"><span class="dt-switch-thumb"></span></button></div><div class="dt-field"><span class="dt-field-head"><label for=":r0:">机器人的 lark-cli</label><button type="button" class="dt-info" aria-label="命令名或绝对路径，指向只允许机器人身份（strict mode bot）的 lark-cli 配置；执行器以 lark-cli 调用它。保存时读取应用和机器人，然后重启 dsh-superagent。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></span><span class="dt-input"><input spellcheck="false" id=":r0:" value="lark-bot"></span><small>当前机器人 Widgets Bot</small></div><div class="dt-field"><div class="dt-subhead"><span class="dt-field-head">接收的群<button type="button" class="dt-info" aria-label="“仅 @”只接收 @ 机器人的消息和已有工单的线程；“全部消息”也接收其余消息，评估可以按规则从中推断工作，需要机器人有读取全部消息的权限。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button><span class="dt-count">1</span></span><span class="dt-subhead-actions"><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-busy="false"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"></path></svg></span>刷新群列表</button><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></span>添加</button></span></div><ul class="dt-rows" style="--dt-columns: 2;"><li class="dt-rows-item"><span class="dt-row-label" title="oc_team">团队群</span><select class="dt-select" aria-label="接收"><option value="mentions">仅 @</option><option value="all">全部消息</option></select><button type="button" class="dt-btn dt-btn-ghost dt-btn-sm" aria-label="移除：团队群"><span class="dt-btn-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"></path></svg></span></button></li></ul></div><div class="dt-field"><span class="dt-field-head"><label for=":r1:">其他群</label><button type="button" class="dt-info" aria-label="机器人已加入、但没列在上面的群。“仅 @”接收那里 @ 机器人的消息；谁的消息能发起工作看策略里的准入。"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"></path></svg></button></span><div role="tablist" aria-label="其他群" class="dt-segmented dt-segmented dt-field-segmented" style="grid-template-columns: repeat(2, minmax(0, 1fr));"><button type="button" role="tab" aria-selected="true" tabindex="0" class="dt-segment">不接收</button><button type="button" role="tab" aria-selected="false" tabindex="-1" class="dt-segment">仅 @</button></div></div><div class="dt-switch-row"><div class="dt-field-head">接收私聊</div><button type="button" role="switch" aria-checked="true" aria-label="接收私聊" class="dt-switch"><span class="dt-switch-thumb"></span></button></div><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">高级</span></div></div></fieldset></form><div class="dt-disclosure"><div class="dt-disclosure-row" role="button" tabindex="0" aria-expanded="false" data-disclosure-row="true"><span class="dt-disclosure-lead"><span class="dt-disclosure-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4M12 8v4l3 2"></path></svg></span><span class="dt-disclosure-chevron"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"></path></svg></span></span><span class="dt-disclosure-title">配置历史</span></div></div></div></div></div></main></div></div></template>
+<script type="application/json" id="diffs-data">[{"id":"countdown","surface":"mate","area":"先说后做","cat":"missing","impact":"高","cur":"没有。通知只告知\"待回答/待验收\"等工单状态,用户点\"查看工单\"之后才有下一步","tgt":"\"6 秒后我开始做 X,要拦就点等等\",带范围和倒计时环,不理会就开始","note":"这是目标的核心交互。需要后端新增\"先说后做\"的接单方式(docs/002、AGENTS.md 已列为缺口),前端再加倒计时状态","source":"MateApp.swift showNextNotice;NoticeView"},{"id":"autonomy","surface":"both","area":"个人主动程度","cat":"missing","impact":"高","cur":"只有团队级设置(accept 模式、暂停处理)和 Mate 菜单里的\"勿扰\"开关","tgt":"按 5 类事情分别设\"只提醒/先问我/先说后做/直接做\",团队规则锁定的项置灰","note":"个人设置只能比团队规则更保守,需先在 Policy 层定义上限","source":"MateApp.swift menuNeedsUpdate;src/client/settings"},{"id":"moment","surface":"both","area":"按\"此刻\"开口","cat":"missing","impact":"高","cur":"提醒只由工单状态变化触发(noticeKey 变化),没有\"用户正在看什么\"的信号","tgt":"按用户正在做的事、别人的节奏、截止时间开口,例如切到 auth/callback.ts 时提醒王静的问题","note":"需要读取 Codex 当前工作区和文件作为信号","source":"DSH.swift Ticket.noticeKey"},{"id":"matter-ui","surface":"both","area":"事项(从行为里长出来的事)","cat":"missing","impact":"高","cur":"后端已有 MatterMemory,并写入 Obsidian,但面板和 Mate 都不展示","tgt":"\"在留意的事\"分区:可推进/等变化/你在推进,带来历和纠错","note":"最大的产品缺口:用户看不到它在留意什么,也没法纠正","source":"src/app/matter-memory.ts;mate.ts mateSnapshot 只含 tickets 和 results"},{"id":"talk","surface":"both","area":"跟它说话","cat":"missing","impact":"中","cur":"没有输入框。Mate 点开是菜单,面板是管理页","tgt":"展开后底部直接说一句,例如\"导出那件先别动\"","note":"需要从面板或 Mate 到主 Session 的输入通道","source":"MateApp.swift openMenu"},{"id":"proxy","surface":"both","area":"替你发消息","cat":"missing","impact":"中","cur":"没有。渠道只能回到工单原对话,界面上也没有\"替你\"标记","tgt":"在相关群里替用户催人、回复,每条消息贴\"替你\"","note":"后端渠道限制,AGENTS.md \"要落地还缺什么\"已列出","source":"docs/001 Channel"},{"id":"hold","surface":"mate","area":"开会时憋着","cat":"differ","impact":"中","cur":"有手动\"勿扰\":眼睛眯成线,不弹气泡,便签降到桌面图标层;结束后一次弹一条","tgt":"读日历或勿扰信号自动憋着;角标显示攒着的件数;会后\"一次说完\"合并成一条","note":"行为方向一致,缺自动信号和合并。另外角标现在显示\"要你\"的工单数,不是攒着的件数","source":"MateApp.swift toggleQuiet、showNextNotice;Views.swift CompanionView"},{"id":"states","surface":"mate","area":"形象状态数","cat":"missing","impact":"高","cur":"5 种:idle、working、asking、quiet、disconnected","tgt":"9 种:idle、working、wants、countdown、listening、done、blocked、holding、sleeping","note":"缺 countdown、listening、done、blocked、sleeping。待回答和受阻现在共用 asking,看不出区别;disconnected 是当前独有","source":"Views.swift Face.Mood"},{"id":"hand","surface":"mate","area":"举手的形状","cat":"differ","impact":"低","cur":"倾斜 18° 的胶囊(宽 .13、高 .27 倍身体),在右上角","tgt":"右上角一个柿橙色圆点(直径约 .18 倍身体),出现时弹一下","note":"两种都能读成\"想开口\",建议统一成一种","source":"Views.swift Face(asking)"},{"id":"ring","surface":"mate","area":"进度环","cat":"differ","impact":"中","cur":"干活时是一圈静态绿线(2pt、75% 透明度),不表示进度","tgt":"3px 弧线随步骤推进;倒计时时变柿橙色并反向走完","note":"现在的环只说明\"在做\",看不出做到哪","source":"Views.swift CompanionView"},{"id":"eyes","surface":"mate","area":"眼睛几何与表情","cat":"differ","impact":"低","cur":"眼距 .16、眼宽 .12、眼高 .24(倍身体);没有\"弯成弧线\"和\"一只眯起\"","tgt":"眼距约 .11、眼宽 .107、眼高 .214;done 为弧线,blocked 一只眯起","note":"比例略大,差别小。表情缺失已在\"形象状态数\"里记录","source":"Views.swift Face.eye"},{"id":"blink","surface":"mate","area":"眨眼与减少动效","cat":"match","impact":"低","cur":"每 6 秒眨一次(0.18 秒);减少动效时不眨","tgt":"6 秒一次;支持 prefers-reduced-motion","note":"已对齐","source":"Views.swift TimelineView"},{"id":"motion","surface":"mate","area":"其余动效","cat":"missing","impact":"中","cur":"没有。源码里没有任何 withAnimation、transition、spring","tgt":"举手弹出 350ms、跳一次、气泡冒出 350ms/回收 300ms、便签落下 600ms/拿起 350ms","note":"气泡和便签现在是直接出现和消失,用户注意不到\"刚刚发生了什么\"","source":"grep desktop/mate/Sources(0 处)"},{"id":"color-mate","surface":"mate","area":"语义色取值","cat":"match","impact":"低","cur":"炭灰 #24272C、柿橙 #E2683C、苔绿 #4C9A6A、砖红 #B83A2E、便签黄 #F6E7A8、纸 #FBFAF8","tgt":"同样的六个值","note":"完全一致。仅缺雾蓝 #5C7CA3(没有\"等别人\"的界面)","source":"Views.swift 文件头"},{"id":"color-panel","surface":"panel","area":"执行中的颜色含义","cat":"differ","impact":"低","cur":"执行中用宿主\"业务蓝\"+旋转 spinner;等待新触发用灰色","tgt":"执行中苔绿;等待新触发雾蓝","note":"颜色含义可以借用(AGENTS.md)。受宿主令牌限制,可先只改\"等待新触发\"的色调","source":"src/client/marks.ts ticketMark"},{"id":"stage-attn","surface":"panel","area":"要你的阶段颜色","cat":"match","impact":"低","cur":"待回答、待验收、受阻、输入未送达用宿主警告橙;执行失败、验收未通过用红","tgt":"同样分两档:要你=柿橙,失败=砖红","note":"语义分工已对齐,只是色值来自宿主令牌","source":"marks.ts(失败与验收未通过已并入红色)"},{"id":"stage-name","surface":"both","area":"工单阶段名称","cat":"match","impact":"低","cur":"待回答、待验收、受阻、执行失败、验收未通过、输入未送达、排队中、执行中、等待新触发","tgt":"同样九个","note":"面板和 Mate 的 `status` 文案都与 docs/003 及目标一致","source":"locales.ts stage.*;DSH.swift Ticket.status"},{"id":"radius","surface":"panel","area":"圆角与按钮形状","cat":"design","impact":"低","cur":"按钮胶囊(18/14)、标签 999、卡片 16、输入 8、行 12、弹窗 24","tgt":"按钮 6、标签 4、气泡 14、便签 2、身体 16","note":"面板刻意复刻宿主控件(controls.tsx 开头注明)。bot 界面不受此限","source":"client.css .dt-btn、.dt-tag"},{"id":"type","surface":"panel","area":"字号","cat":"design","impact":"低","cur":"11、12、13、14、15、16、20px","tgt":"11、12、13、15、18、24px(Mate 实际用 11、12、13、15、18,一致)","note":"面板多出 14、16、20,来自宿主控件","source":"client.css 统计"},{"id":"icons","surface":"panel","area":"图标","cat":"differ","impact":"中","cur":"35 个内联图标,24 格、1.8 描边,在 controls.tsx。Mate 只用系统 SF Symbols","tgt":"30 个图标,16 格、1.5 描边,在 assets.js,含来源、业务概念、它的动作三组","note":"语义相近的约 8 个(受阻、排队、PR 等)。来源图标、授权、订阅、替你催、放你桌上、主动程度等约 20 个目标图标没有对应","source":"controls.tsx ICON_PATHS;assets.js ICONS"},{"id":"stage-tag","surface":"panel","area":"阶段标记的形态","cat":"differ","impact":"中","cur":"图标或状态点加文字,无底色;位于工单行左侧一列,配 2px 左边条","tgt":"带 4px 圆角柔色底的标签,实心表示状态、描边表示判断","note":"要你的行已有左边条,与目标\"受阻气泡左侧一道边\"一致,标签形态可保持","source":"rows.tsx TicketLine;widgets StageMark"},{"id":"source-chip","surface":"both","area":"来源标注","cat":"differ","impact":"中","cur":"面板:\"飞书 | 数据组\"两格文字 chip,无图标、无具体的人。Mate:详情窗有\"待验收 · 飞书 · Codex\"一行,通知里只有 summary 为空时才退回显示\"钉钉/飞书\"","tgt":"图标 + 地方 + 人,例如\"钉钉 · 数据组 · 王磊\";它说的每件事都带出处","note":"\"每件事带出处\"是信任的基础,Mate 通知目前最缺","source":"rows.tsx ThreadChip;DSH.swift sourceLabel"},{"id":"scope","surface":"both","area":"授权范围","cat":"missing","impact":"高","cur":"面板工单页有一行文字\"范围:修复登录页回归\"。Mate 通知和便签没有","tgt":"虚线框列出能做的,带删除线列出不会做的(例如合并、动数据库)","note":"\"要你\"档必须带范围,当前只在面板详情里有","source":"ticket.tsx;Views.swift NoticeView"},{"id":"why","surface":"both","area":"为什么能做","cat":"differ","impact":"中","cur":"面板工单页有\"授权详情\":触发、决定、范围、点名方式、策略版本。Mate 没有","tgt":"在气泡里展开:强度、命中的团队规则、你的主动程度设置、策略版本","note":"信息大多已有,缺的是放到决策发生的地方(气泡),以及\"你的主动程度设置\"一项","source":"ticket.tsx 授权详情"},{"id":"levels","surface":"both","area":"打扰档位","cat":"missing","impact":"中","cur":"没有分档。Mate 气泡一律 12 秒后自行消失","tgt":"轻(几秒消失)、中(带消失进度线,没理会就进攒着)、要你(一直等)","note":"现在\"要你\"的事 12 秒后气泡就没了,只剩便签;没有进度线提示还会停留多久","source":"MateApp.swift showNextNotice"},{"id":"bubble","surface":"mate","area":"气泡的内容与形状","cat":"differ","impact":"中","cur":"四角一致的 14px 圆角;头部是小脸+状态词+关闭;正文是标题和 summary;一个\"查看工单\"按钮","tgt":"靠它的一角收成 4px;头部有时间和档位标签;带来源、范围、为什么;按钮是具体动作","note":"按钮应是\"做吧/等等/我自己回\"这类具体动作,不是\"查看工单\"","source":"Views.swift NoticeView"},{"id":"voice","surface":"both","area":"说话方式","cat":"differ","impact":"中","cur":"系统口吻:\"待回答\"\"验收未完成\"\"已连接 DSH\"\"正在连接 DSH\"\"查看工单\"","tgt":"第一人称、先说结论、说具体的事:\"卡住了:缺 contact:user.base:readonly 权限。开好我接着做。\"","note":"summary 现在是原样转发 report 摘要。需要在生成端按目标话术约束","source":"DSH.swift Ticket.status;MateApp.swift menuNeedsUpdate"},{"id":"note","surface":"mate","area":"桌面便签","cat":"differ","impact":"中","cur":"260×128,可拖动、位置记忆、颜色与圆角(2px)对齐。只给\"要你\"阶段的工单出便签,带\"完成验收\"\"打开 Codex\"","tgt":"放的是做完的成果(PR、草稿);倾斜 ±1.6°;标注\"放你桌上 · 时间\";点开后拿走","note":"概念已落地。差别在内容:现在放的是待办,目标放的是成果。\"完成验收\"是当前独有的真实操作,值得保留","source":"Views.swift DesktopNoteView;MateApp.swift syncNotes"},{"id":"menu","surface":"mate","area":"点开之后","cat":"differ","impact":"中","cur":"点它弹出系统菜单:已连接 DSH、当前工单、最近成果、勿扰、隐藏角色、隐藏便签、退出;点工单再开 388×400 详情窗","tgt":"它转过身来展开面板:要你、手上在做、替你盯着、在留意的事、攒着、主动程度、跟它说话","note":"菜单适合管理,不适合\"同事坐在旁边\"的感觉。展开面板需要新窗口","source":"MateApp.swift openMenu、open"},{"id":"sections","surface":"panel","area":"概览页分区","cat":"differ","impact":"中","cur":"HiFox、待处理工单、工单笔记、系统问题、过去 24 小时、执行器","tgt":"要你、手上在做、替你盯着、在留意的事、攒着等你空、主动程度、跟它说话","note":"面板是管理视角(AGENTS.md 允许沿用)。\"手上在做\"在执行页里,\"替你盯着\"目前没有对应数据","source":"overview.tsx"}]</script>
+<script type="application/json" id="meta-data">{"commit":"01f2c78","dirty":"工作区另有 2 个未提交文件"}</script>
+<script>
+/* 超级助手 · 素材:图标、形象、标签。原型和规范页共用。 */
+const ICONS = {
+  // 来源
+  dingtalk: ['钉钉', 'M2.5 3.5h11v7H7l-3.5 3v-3h-1z'],
+  feishu: ['飞书', 'M2 8.5L14 2.5l-3 11-3-3.5zM8 10l1.5-3.5'],
+  codex: ['Codex', 'M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5'],
+  hifox: ['HiFox', 'M2.5 3l3 3.5h5l3-3.5v6.5L8 13.5 2.5 9.5zM6 9h.01M10 9h.01'],
+  calendar: ['日历', 'M2.5 4h11v9.5h-11zM2.5 7h11M5.5 2.5v3M10.5 2.5v3'],
+  // 领域
+  trigger: ['触发', 'M8 2.5v3M8 10.5v3M2.5 8h3M10.5 8h3M8 8h.01'],
+  matter: ['事项', 'M8 14V7.5M8 9.5C5 9.5 3.5 8 3.5 5.5 6.5 5.5 8 7 8 9.5zM8 7.5c0-2.6 1.6-4 4.5-4 0 2.6-1.8 4-4.5 4z'],
+  ticket: ['工单', 'M2 4.5h12V7a1.2 1.2 0 0 0 0 2.4v2.1H2V9.4A1.2 1.2 0 0 0 2 7zM10 4.5v7'],
+  assign: ['派工', 'M2.5 8h7M7 5l3 3-3 3M12 3v10'],
+  mandate: ['授权', 'M8 2.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM5.5 9.5L4.5 14 8 12.5l3.5 1.5-1-4.5'],
+  subscribe: ['订阅', 'M6.5 9.5l3-3M7 4.5l1-1a2.8 2.8 0 0 1 4 4l-1 1M9 11.5l-1 1a2.8 2.8 0 0 1-4-4l1-1'],
+  rule: ['团队规则', 'M4 2.5h8v11H4zM6.5 6h3M6.5 8.5h3M6.5 11h1.5'],
+  // 报告状态
+  progress: ['进展', 'M8 2.5a5.5 5.5 0 1 0 5.5 5.5M8 8V2.5'],
+  waiting: ['等待', 'M4.5 2.5h7M4.5 13.5h7M5 2.5c0 3 6 4.5 6 11M11 2.5c0 3-6 4.5-6 11'],
+  ready: ['就绪', 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM5.5 8.2l1.8 1.8 3.2-3.6'],
+  blocked: ['受阻', 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM5.5 8h5'],
+  failed: ['失败', 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM6 6l4 4M10 6l-4 4'],
+  dropped: ['无需处理', 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z" stroke-dasharray="2 2.2'],
+  // 它的动作
+  stop: ['等等', 'M5.5 8V4a1 1 0 0 1 2 0v3.5M7.5 7V3a1 1 0 0 1 2 0v4M9.5 7V4a1 1 0 0 1 2 0v5c0 2.5-1.5 4.5-4 4.5S4 12 3.5 10.5L2.8 8.6a1 1 0 0 1 1.8-.8L5.5 9'],
+  take: ['交给它', 'M2.5 9.5v4h11v-4M8 2.5v7M5 6.5l3 3 3-3'],
+  chase: ['替你催', 'M4 7a4 4 0 0 1 8 0v3l1.5 2h-11L4 10zM6.5 14h3'],
+  reply: ['替你回', 'M6.5 4L3 7.5 6.5 11M3 7.5h6.5a3.5 3.5 0 0 1 3.5 3.5v1'],
+  desk: ['放你桌上', 'M3 3h10v7l-3 3H3zM10 13v-3h3'],
+  queue: ['攒着', 'M3 5h10M3 8h10M3 11h6'],
+  dnd: ['勿扰', 'M12.5 9.5A5 5 0 0 1 6.5 3.5a5 5 0 1 0 6 6z'],
+  autonomy: ['主动程度', 'M3 4.5h10M3 11.5h10M6 3v3M10 10v3'],
+  why: ['依据', 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 7.5v3.5M8 5h.01'],
+  pr: ['PR', 'M5 3.5a1.3 1.3 0 1 0 0 .1M5 4.8v6.4M5 12.5a1.3 1.3 0 1 0 0 .1M11 12.5a1.3 1.3 0 1 0 0 .1M11 11.2V7a2 2 0 0 0-2-2H7.5M8.5 3.8L7.2 5l1.3 1.2'],
+  doc: ['文档', 'M4 2.5h5.5l2.5 2.5v8.5H4zM9.5 2.5V5H12M6 8h4M6 10.5h4'],
+  check: ['好了', 'M3 8.5l3 3 7-7'],
+}
+;(function injectSprite() {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('style', 'position:absolute;width:0;height:0'); svg.setAttribute('aria-hidden', 'true')
+  svg.innerHTML = Object.entries(ICONS).map(([id, [, d]]) => `<symbol id="i-${id}" viewBox="0 0 16 16"><path d="${d}"/></symbol>`).join('')
+  document.body.prepend(svg)
+})()
+
+const icon = (id, cls = '') => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`
+const mateSVG = (state = 'idle', size = 56) => `<svg class="mate-svg" data-s="${state}" width="${size}" height="${size}" viewBox="0 0 56 56" aria-hidden="true">
+  <rect class="m-body" width="56" height="56" rx="16"/>
+  <g class="m-eyes"><rect class="m-eye" x="19" y="20" width="6" height="12" rx="3"/><rect class="m-eye" x="31" y="20" width="6" height="12" rx="3"/></g>
+  <g class="m-happy"><path d="M18.5 29q3.5-6 7 0M30.5 29q3.5-6 7 0"/></g>
+  <g class="m-worry"><rect x="19" y="21" width="6" height="11" rx="3"/><rect x="31" y="25" width="6" height="6" rx="3"/></g>
+  <circle class="m-hand" cx="47" cy="9" r="5"/>
+  <path class="m-z" d="M42 5h6l-6 6h6"/>
+</svg>`
+
+/* 业务状态到标签的唯一映射:同一个意思在哪里都长一样 */
+const STAGES = {
+  undelivered: ['输入未送达', 'attn', 'failed'], answer: ['待回答', 'attn', 'why'], review: ['待验收', 'attn', 'ready'],
+  blocked: ['受阻', 'attn', 'blocked'], failed: ['执行失败', 'fail', 'failed'],
+  acceptance_failed: ['验收未通过', 'fail', 'failed'], queued: ['排队中', '', 'queue'],
+  idle: ['等待新触发', 'wait', 'waiting'], working: ['执行中', 'work', 'progress'],
+}
+const JUDGE = { act: ['可推进', 'line-attn'], wait: ['等变化', 'line-wait'], none: ['你在推进', 'line'] }
+const AUTO = { remind: ['只提醒', 1], ask: ['先问我', 2], sayDo: ['先说后做', 3], do: ['直接做', 4] }
+const LEVELS = { light: '轻', medium: '中', heavy: '要你' }
+const stageTag = k => { const [t, c, i] = STAGES[k]; return `<span class="tag" data-t="${c}">${icon(i)}${t}</span>` }
+const judgeTag = k => { const [t, c] = JUDGE[k]; return `<span class="tag" data-t="${c}">${t}</span>` }
+const meter = v => `<span class="meter" data-v="${AUTO[v][1]}"><i></i><i></i><i></i><i></i></span>`
+const autoTag = v => `<span class="tag" data-t="line">${meter(v)}${AUTO[v][0]}</span>`
+const lvTag = l => `<span class="lv" data-l="${l}">${LEVELS[l]}</span>`
+const srcChip = (s, place, who) => `<span class="src">${icon(s, 'sm')}<b>${ICONS[s][0]}</b>${place ? ` · ${place}` : ''}${who ? ` · ${who}` : ''}</span>`
+const scopeChip = (text, no) => `<span class="scope ${no ? 'no' : ''}">${no ? '<span>' + text + '</span>' : text}</span>`
+
+</script>
+<script>
+/* 对照报告的运行时:在页面里现场渲染目标原型(用 assets.js 的同一批函数),挂载捕获到的真实面板页面,并加编号标注。 */
+const $ = (s, r = document) => r.querySelector(s)
+const $$ = (s, r = document) => [...r.querySelectorAll(s)]
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+const DIFFS = JSON.parse($('#diffs-data').textContent)
+const META = JSON.parse($('#meta-data').textContent)
+const byId = Object.fromEntries(DIFFS.map((d, i) => [d.id, { ...d, n: i + 1 }]))
+const CAT = { missing: '缺失', differ: '偏差', match: '一致', design: '按设计不同' }
+const SURFACE = { panel: 'DSH 面板', mate: 'Mate 桌面伴侣', both: '两处共有' }
+const diff = id => { const d = byId[id]; if (!d) throw new Error(`unknown diff id: ${id}`); return d }
+
+/* ---------- 标注 ---------- */
+// pos: 'tr' 右上角(默认)、'tl' 左上角、'r' 元素右侧。小元素用 tl 或 r,避免圆点盖住文字。
+function pin(el, id, pos = 'tr') {
+  if (!el) throw new Error(`pin target missing for ${id}`)
+  const d = diff(id)
+  if (getComputedStyle(el).position === 'static') el.style.position = 'relative'
+  const mark = document.createElement('i')
+  mark.className = `r-pin ${pos}`; mark.dataset.cat = d.cat; mark.textContent = d.n; mark.title = `${d.n}. ${d.area}(${CAT[d.cat]})`
+  el.append(mark)
+}
+function marks(list, ids) {
+  list.innerHTML = [...new Set(ids)].map(id => { const d = diff(id)
+    return `<li><i class="r-pin" data-cat="${d.cat}" style="position:static">${d.n}</i><div><b>${esc(d.area)}</b><span class="r-chip" data-cat="${d.cat}">${CAT[d.cat]}</span>
+      <br><span>${esc(d.note)}</span> <a href="#d-${d.id}" class="r-link">查看总表 ↓</a></div></li>` }).join('')
+}
+function annotate(frame, list, pairs) {
+  const ids = []
+  for (const [selector, id, nth = 0, pos] of pairs) { pin($$(selector, frame)[nth], id, pos); ids.push(id) }
+  if (list) marks(list, ids)
+}
+
+/* ---------- 当前面板:挂载捕获到的真实页面 ---------- */
+$$('[data-page]').forEach(slot => { slot.append($(`#page-${slot.dataset.page}`).content.cloneNode(true)) })
+
+/* ---------- 目标:概览面板(按 design-prototypes/mate 的面板还原,并使用同样的工单) ---------- */
+const WORK = [['重建搜索索引', 'codex', 'search-index-rebuild', '2/4 重建 3/5 分片'], ['缓存 TTL 调优', 'hifox', 'cache-ttl-tuning', '3/4 跑测试']]
+const NEED = [['登录页回调是否保留原始 query', 'answer', ['dingtalk', '前端组', '王静']], ['订单导出按月拆分', 'review', ['codex', 'export-monthly-split']],
+  ['同步钉钉成员', 'blocked', ['hifox', '任务 #8812']], ['截图工具兼容性', 'failed', ['codex', 'screenshot-compat']],
+  ['发布说明 0.2', 'acceptance_failed', ['codex', 'release-notes-0.2']], ['数据看板导出', 'undelivered', ['hifox', '任务 #8830']]]
+function targetPanel() {
+  const li = (t, tag, chip, btn) => `<li><span class="ttl">${t}</span>${btn || tag}<span class="sub">${btn ? tag : ''}${chip}</span></li>`
+  const need = NEED.map(([t, k, c]) => li(t, stageTag(k), srcChip(...c), '<button class="btn">处理</button>')).join('')
+  const doing = WORK.map(([t, e, slug, step]) => `<li><span class="ttl">${t}</span>${stageTag('working')}<span class="sub">${srcChip(e, slug)}<span>${step}</span></span></li>`).join('')
+  return `<div class="tp"><div class="p-head">${mateSVG('wants', 32)}<div><b>超级助手</b><small>6 件要你拍板</small></div><button class="btn">${icon('dnd', 'sm')}勿扰</button></div>
+    <section data-s="need"><h4>${icon('why', 'sm')}要你 <span class="mono">6</span></h4><ul>${need}</ul></section>
+    <section data-s="doing"><h4>${icon('ticket', 'sm')}手上在做 <span class="mono">2</span></h4><ul>${doing}</ul></section>
+    <section data-s="watch"><h4>${icon('waiting', 'sm')}替你盯着 <span class="mono">1</span></h4><ul><li><span class="ttl">李想:0.2 验收</span>${stageTag('idle')}<span class="sub">${srcChip('feishu', '发布群')}<span>14:00 还没动静就去问</span></span></li></ul></section>
+    <section data-s="matter"><h4>${icon('matter', 'sm')}在留意的事 <span class="mono">3</span></h4><ul>
+      <li><span class="ttl">订单导出按月拆分</span>${judgeTag('act')}<span class="sub">${icon('codex', 'sm')}${icon('dingtalk', 'sm')}<span>只差测试和 PR</span></span></li>
+      <li><span class="ttl">周五发布 0.2</span>${judgeTag('wait')}<span class="sub">${icon('feishu', 'sm')}<span>等李想验收</span></span></li>
+      <li><span class="ttl">钉钉通讯录权限</span>${judgeTag('none')}<span class="sub">${icon('dingtalk', 'sm')}<span>你在找管理员</span></span></li></ul></section>
+    <section data-s="queue"><h4>${icon('queue', 'sm')}攒着等你空</h4><ul><li><span class="ttl" style="color:var(--n-500);font-size:12px">没有攒着的。</span></li></ul></section>
+    <section data-s="auto"><h4>${icon('autonomy', 'sm')}我可以主动到哪一步</h4><div class="auto"><span>补测试、开 PR</span><span>${autoTag('sayDo')}</span><span>替你催同事</span><span>${autoTag('do')}</span>
+      <span>合并、发布</span><span><span class="tag" data-t="line" style="opacity:.6">${icon('rule')}团队规则:只提醒</span></span></div></section>
+    <form class="talk" data-s="talk" onsubmit="return false"><input placeholder="跟它说一句,比如“导出那件先别动”"><button class="btn go">说</button></form></div>`
+}
+$('#tgt-overview').innerHTML = targetPanel()
+
+annotate($('#cur-overview'), $('#marks-overview'), [
+  ['.dt-tabs', 'matter-ui'],
+  ['.dt-cards .dt-ticket:nth-child(1) .dt-stage', 'stage-tag', 0, 'r'],
+  ['.dt-cards .dt-ticket:nth-child(1) .dt-chip', 'source-chip', 0, 'tl'],
+  ['.dt-cards .dt-ticket:nth-child(1) .dt-ticket-note', 'voice', 0, 'tl'],
+  ['.dt-cards .dt-ticket:nth-child(1) .dt-ticket-actions .dt-btn', 'radius', 0, 'tl'],
+  ['.dt-section-title', 'sections', 1],
+])
+{ const t = $('#tgt-overview')
+  pin($('[data-s=need] h4', t), 'sections'); pin($('[data-s=need] li .tag', t), 'stage-tag', 'r'); pin($('[data-s=need] li .src', t), 'source-chip')
+  pin($('[data-s=matter] h4', t), 'matter-ui'); pin($('[data-s=queue] h4', t), 'hold'); pin($('[data-s=auto] h4', t), 'autonomy'); pin($('[data-s=talk]', t), 'talk') }
+
+/* ---------- 阶段标记对照 ---------- */
+{
+  const exec = $('#page-execution').content
+  const cur = label => { const el = $$('.dt-ticket-stage .dt-stage', exec).find(e => e.textContent.trim() === label); return el ? el.outerHTML : '<span class="r-ink3">(未捕获)</span>' }
+  const rows = [
+    ['待回答', 'answer', 'match', '要你:当前警告橙、目标柿橙,语义一致'], ['待验收', 'review', 'match', '同上'], ['受阻', 'blocked', 'match', '同上'],
+    ['执行失败', 'failed', 'match', '失败:都是红色'], ['验收未通过', 'acceptance_failed', 'match', '同上(已合并进失败色)'], ['输入未送达', 'undelivered', 'match', '要你:警告橙。目标图标是"失败"圈,当前是收件箱'],
+    ['执行中', 'working', 'differ', '当前:宿主业务蓝 + 旋转;目标:苔绿 + 进展图标'], ['排队中', 'queued', 'match', '都是中性灰'],
+    ['等待新触发', 'idle', 'differ', '当前:灰色时钟;目标:雾蓝沙漏,表示"在等别人"'],
+  ]
+  $('#stageRows').innerHTML = rows.map(([label, key, cat, why]) => `<tr><td class="r-stagecell"><span class="cur">${cur(label)}</span></td><td>${stageTag(key)}</td>
+    <td><span class="r-chip" data-cat="${cat}">${CAT[cat]}</span></td><td style="color:var(--r-ink2)">${why}</td></tr>`).join('')
+}
+
+/* ---------- 工单详情 ---------- */
+{
+  const cur = $('#cur-ticket')
+  const bub = `<div class="bub">
+    <header><b>超级助手</b><span>09:02</span>${lvTag('heavy')}</header>
+    <p>6 秒后我开始补导出测试。不用回我,要拦就点“等等”。</p>
+    <div class="meta"><div class="srcs">${srcChip('codex', '导出重构', '停在等你确认')}${srcChip('dingtalk', '数据组', '王磊')}</div>
+      <div class="scopes">${scopeChip('只改 export 模块')}${scopeChip('开 PR')}${scopeChip('合并', true)}${scopeChip('动数据库', true)}</div></div>
+    <dl class="mandate"><dt>强度</dt><dd><span class="tag mono" data-t="line">推断</span> 从你的 Codex 会话和数据组消息长出来</dd><dt>团队规则</dt><dd>${icon('rule', 'sm')} R3 可复现的缺陷可以先说后做</dd>
+      <dt>你的设置</dt><dd>${autoTag('sayDo')}</dd><dt>策略版本</dt><dd class="mono">v17</dd></dl>
+    <div class="acts"><button class="btn stop">${icon('stop', 'sm')}等等</button><button class="btn">现在就做</button><button class="why">${icon('why', 'sm')} 为什么能做</button></div><i class="bar cd"></i></div>`
+  $('#tgt-ticket').innerHTML = `<div class="tgt-stack">${bub}</div>`
+  const kv = $$('.dt-kv', cur)[0]
+  annotate(cur, $('#marks-ticket'), [['.dt-status-line .dt-stage', 'color-panel', 0, 'tl'], ['.dt-section-title', 'why', 0, 'r'], ['.dt-kv', 'scope'], ['.dt-danger-zone .dt-btn', 'radius']])
+  pin($('.bub header .lv', $('#tgt-ticket')), 'levels', 'tl'); pin($('.bub .mandate', $('#tgt-ticket')), 'why'); pin($('.bub .scopes', $('#tgt-ticket')), 'scope'); pin($('.bub .acts .stop', $('#tgt-ticket')), 'countdown', 'tl')
+  marks($('#marks-ticket'), ['color-panel', 'why', 'scope', 'radius', 'levels', 'countdown'])
+  void kv
+}
+
+/* ---------- Mate:按 Views.swift 的尺寸和颜色还原 ---------- */
+const SW = { body: '#24272C', eyes: '#F2EFE8', attn: '#E2683C', work: '#4C9A6A' }
+function swiftFace(mood, s = 54) {
+  const ew = s * .12, eh = mood === 'quiet' ? s * .07 : s * .24, gap = s * .16
+  const dy = mood === 'working' ? s * .09 : mood === 'asking' ? -s * .08 : 0
+  const cy = s / 2 + dy, x1 = s / 2 - gap / 2 - ew, x2 = s / 2 + gap / 2
+  const hw = s * .13, hh = s * .27, hx = s - hw + s * .03, hy = -s * .09
+  const hand = mood === 'asking' ? `<rect x="${hx}" y="${hy}" width="${hw}" height="${hh}" rx="${hw / 2}" fill="${SW.attn}" transform="rotate(-18 ${hx + hw / 2} ${hy + hh / 2})"/>` : ''
+  return `<svg width="${s}" height="${s}" viewBox="0 0 ${s} ${s}" aria-hidden="true"><rect width="${s}" height="${s}" rx="${s * .29}" fill="${SW.body}"/>
+    <g opacity="${mood === 'disconnected' ? .5 : 1}" fill="${SW.eyes}"><rect x="${x1}" y="${cy - eh / 2}" width="${ew}" height="${eh}" rx="${ew / 2}"/><rect x="${x2}" y="${cy - eh / 2}" width="${ew}" height="${eh}" rx="${ew / 2}"/></g>${hand}</svg>`
+}
+{
+  const impl = [['idle', '在旁边', 'idle'], ['working', '在干活', 'working'], ['asking', '要你(含受阻)', 'asking'], ['quiet', '勿扰', 'quiet'], ['disconnected', '未连接 DSH', 'disconnected']]
+  $('#swFaces').innerHTML = impl.map(([m, name, code]) => `<div class="sw-face">${swiftFace(m)}<b>${name}</b><small>${code}</small></div>`).join('')
+  const target = [['idle', '在旁边', 0], ['working', '在干活', 0], ['wants', '要开口', 0], ['countdown', '先说后做', 1], ['listening', '在听', 1], ['done', '做完了', 1], ['blocked', '卡住了', 1], ['holding', '憋着', 0], ['sleeping', '下班', 1]]
+  $('#tgtFaces').innerHTML = target.map(([s, name, miss]) => `<div class="st ${miss ? 'miss' : ''}">${mateSVG(s, 54)}<b>${name}</b><small>${s}${miss ? ' · 当前缺' : ''}</small></div>`).join('')
+  pin($$('#tgtFaces .st')[3], 'states'); pin($$('.sw-face')[2], 'hand'); pin($$('#tgtFaces .st')[2], 'hand'); pin($$('.sw-face')[1], 'eyes'); pin($$('#tgtFaces .st')[6], 'states')
+  marks($('#marks-faces'), ['states', 'hand', 'eyes', 'blink'])
+}
+{
+  const ring = `<svg viewBox="0 0 76 76" style="position:absolute;inset:0;width:76px;height:76px;transform:rotate(-90deg)"><circle cx="38" cy="38" r="35" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="3"/><circle cx="38" cy="38" r="35" fill="none" stroke="#4C9A6A" stroke-width="3" stroke-linecap="round" stroke-dasharray="220" stroke-dashoffset="95"/></svg>`
+  $('#swCompanion').innerHTML = `<div class="sw sw-companion"><div class="ring"></div><div class="face">${swiftFace('working')}</div></div>
+    <div class="sw sw-companion"><div class="face">${swiftFace('asking')}</div><span class="sw-badge">2</span></div>`
+  $('#tgtCompanion').innerHTML = `<div style="position:relative;width:76px;height:76px;display:grid;place-items:center">${ring}${mateSVG('working', 56)}</div>
+    <div style="position:relative;width:76px;height:76px;display:grid;place-items:center">${mateSVG('holding', 56)}<span style="position:absolute;top:4px;right:4px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#fff;color:#1f2124;font:600 11px/18px 'SF Mono',Menlo,monospace;text-align:center">2</span></div>`
+  pin($('#swCompanion .sw-companion'), 'ring', 'tl'); pin($('#swCompanion .sw-badge'), 'hold', 'r'); pin($('#tgtCompanion > div'), 'ring', 'tl')
+  pin($$('#tgtCompanion > div')[1], 'hold', 'r')
+  marks($('#marks-companion'), ['ring', 'hold', 'blink'])
+}
+{
+  $('#swNotice').innerHTML = `<div class="sw sw-notice"><div><div class="top">${swiftFace('asking', 20)}<span>待回答</span><span class="x">✕</span></div>
+    <h5>登录页回调是否保留原始 query</h5><div class="row"><p>旧版 SSO 只回传 state,保留的话要多跳一次</p><span class="sw-btn">查看工单</span></div></div></div>`
+  $('#tgtNotice').innerHTML = `<div class="tgt-stack" style="padding:26px 22px 22px 26px"><div class="bub"><header><b>超级助手</b><span>09:35</span>${lvTag('heavy')}</header>
+    <p>你在看登录回调。王静上午问要不要保留 query,还没回她。按“只保留 state”回她?</p>
+    <div class="meta"><div class="srcs">${srcChip('dingtalk', '前端组', '王静 · 08:47')}${srcChip('codex', 'auth/callback.ts')}</div><div class="scopes">${scopeChip('我会发:只保留 state,其余参数去掉。')}</div></div>
+    <div class="acts"><button class="btn go">${icon('reply', 'sm')}这样回</button><button class="btn">我自己回</button><button class="why">${icon('why', 'sm')} 为什么</button></div></div></div>`
+  // 目标气泡和外框都有 overflow:hidden,右侧和外沿的圆点会被裁掉,所以标注放在内侧(tl 贴着元素左上、in 放在容器内)。
+  pin($('#swNotice .sw-notice > div'), 'bubble', 'tl'); pin($('#swNotice h5'), 'source-chip', 'r'); pin($('#swNotice .sw-btn'), 'voice', 'r'); pin($('#swNotice .top'), 'levels', 'r')
+  pin($('#tgtNotice .tgt-stack'), 'bubble', 'pad'); pin($('#tgtNotice .srcs'), 'source-chip', 'tl'); pin($('#tgtNotice .scopes'), 'scope', 'tl'); pin($('#tgtNotice .why'), 'why', 'tl')
+  marks($('#marks-notice'), ['bubble', 'source-chip', 'voice', 'levels', 'scope', 'why', 'motion'])
+}
+{
+  $('#swNote').innerHTML = `<div class="sw sw-note"><div class="top"><span>09/23 10:59</span><em style="background:#E2683C">待验收</em></div>
+    <h5><span>订单导出按月拆分</span><span>↗</span></h5><p>PR #1302 已就绪,测试全部通过</p><div class="foot"><span>打开 Codex</span><span class="go">✓ 完成验收</span></div></div>`
+  $('#tgtNote').innerHTML = `<div class="tgt-stack" style="padding:6px 10px"><button class="note"><span class="k">${icon('pr', 'sm')}放你桌上 · 10:59</span><b>PR #1302 · 等你看</b><small>导出按月拆分 · 3 个测试全过</small></button></div>`
+  pin($('#swNote .sw-note'), 'note', 'tl'); pin($('#swNote .foot .go'), 'note', 'r'); pin($('#tgtNote .note'), 'note', 'tl')
+  marks($('#marks-note'), ['note', 'motion'])
+}
+{
+  $('#swMenu').innerHTML = `<div class="sw sw-menu"><div class="dim">已连接 DSH</div><div>当前工单 <span>▸</span></div><div>最近成果 <span>▸</span></div><hr><div>勿扰</div><div>隐藏桌面角色</div><div>隐藏桌面便签</div><hr><div>退出 Mate</div></div>
+    <div class="sw sw-detail"><div><header>${swiftFace('idle', 26)}工单详情<span class="x">✕</span></header><div class="b"><h5>订单导出按月拆分</h5><div class="sub">待验收 · 飞书 · Codex</div><div class="t">09/23 10:59</div>
+    <p>PR #1302 已就绪,测试全部通过</p><a>打开 Codex 会话</a></div></div></div>`
+  pin($('#swMenu .sw-menu'), 'menu'); pin($('#swMenu .sw-detail'), 'menu', 'tl')
+  marks($('#marks-menu'), ['menu', 'talk', 'matter-ui', 'proxy'])
+}
+
+/* ---------- 其余页面(只有当前实现,目标未定义) ---------- */
+// 这些页面不需要标注,只确认它们沿用同一套宿主令牌。
+
+/* ---------- 总表 ---------- */
+const state = { cat: 'all', surface: 'all', impact: 'all' }
+function renderTable() {
+  $('#diffBody').innerHTML = DIFFS.map((d, i) => `<tr id="d-${d.id}" data-cat="${d.cat}" data-surface="${d.surface}" data-impact="${d.impact}">
+    <td class="n">${i + 1}</td><td class="area"><b>${esc(d.area)}</b><small>${SURFACE[d.surface]}</small></td>
+    <td class="what">${esc(d.cur)}</td><td class="what">${esc(d.tgt)}</td>
+    <td><span class="r-chip" data-cat="${d.cat}">${CAT[d.cat]}</span><br><span class="r-chip" data-impact="${d.impact}" style="margin-top:4px">影响 ${d.impact}</span></td>
+    <td class="remark">${esc(d.note)}<span class="src">${esc(d.source)}</span></td></tr>`).join('')
+  applyFilter()
+}
+function applyFilter() {
+  let shown = 0
+  $$('#diffBody tr').forEach(tr => {
+    const ok = (state.cat === 'all' || tr.dataset.cat === state.cat) && (state.surface === 'all' || tr.dataset.surface === state.surface || (state.surface !== 'both' && tr.dataset.surface === 'both'))
+      && (state.impact === 'all' || tr.dataset.impact === state.impact)
+    tr.hidden = !ok; if (ok) shown++
+  })
+  $('#shown').textContent = `${shown} / ${DIFFS.length}`
+  $$('.r-filters button').forEach(b => b.setAttribute('aria-pressed', String(state[b.dataset.k] === b.dataset.v)))
+}
+$('.r-filters').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; state[b.dataset.k] = b.dataset.v; applyFilter() })
+$$('.r-score button').forEach(b => b.addEventListener('click', () => { state.cat = b.dataset.cat; state.surface = 'all'; state.impact = 'all'; applyFilter(); $('#table').scrollIntoView() }))
+for (const c of Object.keys(CAT)) $(`.r-score [data-cat=${c}] .n`).textContent = DIFFS.filter(d => d.cat === c).length
+$('#diffCount').textContent = DIFFS.length
+renderTable()
+window.addEventListener('hashchange', flash); flash()
+function flash() {
+  const el = location.hash.startsWith('#d-') && $(location.hash); if (!el) return
+  state.cat = state.surface = state.impact = 'all'; applyFilter()
+  el.classList.remove('r-flash'); void el.offsetWidth; el.classList.add('r-flash')
+}
+$('#metaCommit').textContent = META.commit
+$('#metaDirty').textContent = META.dirty
+
+</script>
+</body>
+</html>

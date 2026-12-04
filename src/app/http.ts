@@ -35,11 +35,13 @@ import { DreamingBatchMissing, DreamingConflict, type Dreaming } from './dreamin
 import { listOpenVikingArchives } from './dreaming/openviking.ts'
 import { collectOpenVikingAudit, collectOpenVikingMemories } from './dreaming/audit.ts'
 import { MemoryWriteError, memoryPatch, memoryUri, openVikingMemory } from './dreaming/memory.ts'
+import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
 
 export interface HttpHost {
   readonly store: Store
   readonly dreaming: Dreaming
   readonly lifetime?: AbortSignal
+  dingTalkOriginLabels?(origin: DingTalkOrigin): Promise<DingTalkOriginLabels>
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
@@ -134,13 +136,21 @@ const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.con
   problem: runtime.setupProblem })
 export type StateView = ReturnType<typeof stateView>
 /** Builds a ticket's detail view; `environment` is empty while waiting for setup because it requires the resolved deployment. */
-function ticketPage(runtime: HttpHost, id: string) {
+async function ticketPage(runtime: HttpHost, id: string) {
   const detail = ticketDetail(views(runtime), id), ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
   const codex = codexTicket(runtime.store, ticket)
-  return { ...detail, ...(codex ? { codex } : {}), hifox: hiFoxTicket(runtime.store, ticket) ?? null, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
+  const originMessages: (typeof detail.originMessages[number] & DingTalkOriginLabels)[] = await Promise.all(detail.originMessages.map(async message => {
+    if (message.source !== 'dingtalk' || !('conversationId' in message) || !message.conversationId
+      || !('messageId' in message) || !message.messageId || !('senderId' in message) || !message.senderId) return message
+    const labels = await runtime.dingTalkOriginLabels?.({ conversationId: message.conversationId,
+      messageId: message.messageId, senderId: message.senderId }).catch(() => ({}))
+    return { ...message, ...labels }
+  }))
+  return { ...detail, originMessages, ...(codex ? { codex } : {}), hifox: hiFoxTicket(runtime.store, ticket) ?? null,
+    environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
 }
-export type TicketPageView = ReturnType<typeof ticketPage>
+export type TicketPageView = Awaited<ReturnType<typeof ticketPage>>
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
   const current = runtime.prompts.current()
   const shown = revision === undefined || revision === current.revision ? current : runtime.prompts.version(revision)

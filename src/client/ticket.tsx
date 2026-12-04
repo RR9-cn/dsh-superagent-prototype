@@ -80,11 +80,6 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   const facts = ticket.basis.facts.filter(item => !(item.name === 'sender' && item.value === actor))
   const direction = decision?.direction
   const rows: [string, ReactNode][] = decision ? [
-    [t('term.trigger'), <button type="button" className="dt-trigger-link" onClick={() => navigate({ page: 'trigger', id: decision.thread,
-      query: { trigger: decision.triggerIds[0] ?? '' } })}>
-      <span className="dt-trigger-text">{readableMarkers(t, decision.preview) || t('empty')}</span>
-      <span className="dt-row-meta"><span>{valueLabel(t, 'source', mandate.actor.source)} · {actor}</span><When at={decision.at} /></span>
-    </button>],
     [t('term.decision'), <div className="dt-kv-stack">
       <span>{decisionMark(t, decision.outcome).label}</span>
       <Hint>{reasonLabel(t, decision.reason)}</Hint>
@@ -162,6 +157,19 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.originMessages.length > 0 && <Section title={t('term.source')} count={data.originMessages.length} icon="message">
+      <ul className="dt-list">{data.originMessages.map(message => <li className="dt-row" key={message.id}>
+        <div className="dt-row-main">
+          <div className="dt-row-title">{readableMarkers(t, message.preview) || t('empty')}</div>
+          <div className="dt-row-meta"><span>{valueLabel(t, 'source', message.source)}</span>
+            {'conversationId' in message && message.conversationId && <span>{t('sourceConversation')}: {
+              message.conversationName || message.conversationId}</span>}
+            <span>{t('sourceSender')}: {message.senderName || (message.actor.name ? actorName(t, message.actor)
+              : 'senderId' in message ? message.senderId : actorName(t, message.actor))}</span>
+            <When at={message.at} /></div>
+        </div>
+      </li>)}</ul>
+    </Section>}
     {data.codex && <Section title="Codex">
       <KeyValues rows={[
         [t('codexWorkspace'), <span className="dt-mono">{data.codex.workspace}</span>],

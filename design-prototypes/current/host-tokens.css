@@ -1,0 +1,23 @@
+/*
+ * 宿主(DeepSeek Harness)的 --dsw-alias-* 令牌值不随本仓库提供。
+ * 这里是为了在宿主之外渲染面板而写的估计值(浅色主题),只影响"当前效果"页里面板的取色,
+ * 不代表宿主真实数值。brand 取 DeepSeek 品牌蓝,其余为中性灰和常见状态色。
+ */
+:root {
+  --dsw-alias-label-primary: #1b1c1f; --dsw-alias-label-secondary: #4b4e55; --dsw-alias-label-tertiary: #7a7d85;
+  --dsw-alias-label-caption: #9a9da5; --dsw-alias-label-dimmed: #b4b6bc; --dsw-alias-label-primary-foreground: #ffffff;
+  --dsw-alias-border-l2: rgba(0, 0, 0, .06); --dsw-alias-border-l3: rgba(0, 0, 0, .10); --dsw-alias-border-l4: rgba(0, 0, 0, .16);
+  --dsw-alias-brand-primary: #4d6bfe; --dsw-alias-link: #4d6bfe;
+  --dsw-alias-bg-base: #ffffff; --dsw-alias-bg-layer-1: #ffffff; --dsw-alias-bg-layer-2: #ffffff; --dsw-alias-bg-layer-3: #ffffff;
+  --dsw-alias-bg-module-platform: #f3f4f6; --dsw-alias-bg-mask-1: rgba(0, 0, 0, .4);
+  --dsw-alias-interactive-bg-hover: rgba(0, 0, 0, .05); --dsw-alias-interactive-bg-active: rgba(0, 0, 0, .08);
+  --dsw-alias-button-primary-fill: #1b1c1f; --dsw-alias-button-primary-hover: #3a3c42;
+  --dsw-alias-button-ghost-active-fill: #eef1ff; --dsw-alias-button-ghost-active-border: #4d6bfe;
+  --dsw-alias-state-error-primary: #e5484d; --dsw-alias-state-warn-primary: #e2891b; --dsw-alias-state-success-primary: #30a46c;
+  --dsw-alias-state-business-primary: #4d6bfe; --dsw-alias-state-idle-primary: #9a9da5;
+  --dsw-alias-tooltip-bg: #1b1c1f; --dsw-alias-toast-bg: #1b1c1f; --dsw-static-neutral-bluish-00: #ffffff;
+  --dsw-elevation-soft: 0 1px 2px rgba(0, 0, 0, .08); --dsw-elevation-prominent: 0 8px 24px rgba(0, 0, 0, .14);
+  --dsw-shadow-lv3: 0 8px 24px rgba(0, 0, 0, .18); --dsw-mask-blur: blur(2px);
+  --ds-font-family-code: "SF Mono", Menlo, monospace; --dsh-frame-top-clearance: 0px;
+}
+html, body { margin: 0; height: 100%; background: #fff; font-family: -apple-system, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif; font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }

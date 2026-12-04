@@ -13,7 +13,8 @@ import { auditEvidenceFingerprint, type AuditSignal, type IncrementalAudit } fro
 const RULE_VERSION = 'dsh-agent-1'
 const TIMEOUT_MS = 3 * 60_000
 const MEMORY_EXCERPT_LIMIT = 2400
-const EVENT_RUN_LIMIT = 20
+const EVENT_RUN_LIMIT = 100
+const EVENT_RECENT_LIMIT = 20
 const INCREMENTAL_EVIDENCE_LIMIT = 8
 export interface DreamingEvidencePack {
   id: string
@@ -193,7 +194,7 @@ export class Dreaming {
         discarded: eventDrafts.filter(draft => draft.decision.outcome === 'discard' && draft.migration?.status === 'complete').length,
         blocked: eventDrafts.filter(draft => draft.migration?.status === 'blocked').length,
         waitingForMigration: eventDrafts.filter(draft => draft.migration?.status === 'pending' || draft.migration?.status === 'removing').length,
-        recent: eventDrafts.slice(0, EVENT_RUN_LIMIT),
+        recent: eventDrafts.slice(0, EVENT_RECENT_LIMIT),
       } } : {}),
       ...(scan ? { duplicates: { ...scan, pairs: this.duplicatePairs().filter(pair =>
         scan.ids.includes(pair.id) || ['deleting', 'pending_verification', 'verified'].includes(pair.status)) } } : {}),

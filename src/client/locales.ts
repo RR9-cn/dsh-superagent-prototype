@@ -717,6 +717,8 @@ const TEXT = {
   glossaryEnglish: ['English', 'English'],
   glossaryMeaning: ['含义', 'Meaning'],
   'term.source': ['来源', 'Source'],
+  sourceConversation: ['会话', 'Conversation'],
+  sourceSender: ['发送人', 'Sender'],
   'term.trigger': ['触发', 'Trigger'],
   'term.thread': ['线程', 'Thread'],
   'term.correlation': ['关联', 'Correlation'],

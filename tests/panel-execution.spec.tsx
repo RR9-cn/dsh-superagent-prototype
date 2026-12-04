@@ -68,7 +68,9 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['来源', '授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === '来源')?.textContent)
+    .toContain('发送人: Alice')
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
   expect(document.querySelector('.dt-status-line .dt-stage .dt-spinner')).not.toBeNull()
   // A Thread this Ticket follows reads as subscribed on its page, though no other Ticket follows it.
@@ -84,8 +86,20 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(zh['term.environment'])
   expect(all('.dt-disclosure-body .dt-table tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR/w/t1',
     'DSH_SUPERAGENT_FEISHU_BOT—'])
-  await click(document.querySelector<HTMLElement>('.dt-trigger-link')!)
-  expect(tab(zh['tab.trigger']).getAttribute('aria-selected')).toBe('true')
+})
+
+it('shows the DingTalk conversation and sender directly on the ticket', async () => {
+  const original = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...original, originMessages: [{ id: 'e1', source: 'dingtalk',
+    actor: { source: 'dingtalk', id: 'sender' }, at: '2026-09-22T00:00:00Z', preview: '查一下 11 月用量',
+    thread: 'dingtalk:conversation', conversationId: 'conversation', messageId: 'message', senderId: 'sender',
+    conversationName: '数据组', senderName: '陈俊杰' }] }
+  await mount()
+  await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
+  expect(text()).toContain('会话: 数据组')
+  expect(text()).toContain('发送人: 陈俊杰')
+  expect(text()).toContain('查一下 11 月用量')
+  expect(all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === '来源')?.querySelector('button, a')).toBeNull()
 })
 
 it('reports a missing Ticket instead of rendering an empty page', async () => {

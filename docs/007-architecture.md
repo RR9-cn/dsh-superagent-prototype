@@ -376,6 +376,7 @@ The app still has a few channel-specific integrations:
 | `src/sources/dingtalk-listener.ts`, `src/sources/dingtalk-reply.ts` | Managed DWS subscription and opt-in terminal quoted replies with verified delivery |
 | `src/sources/dingtalk-clarification.ts` | DWS send, confirmation and targeted group read for clarification questions |
 | `src/sources/dingtalk-context.ts` | Bounded, authenticated same-conversation quote and preceding messages for DSH routing |
+| `src/app/dingtalk-origin.ts` | Cached, read-only DWS lookup of a ticket's conversation and verified original sender name |
 | `src/executor/hifox.ts`, `src/executor/hifox-port.ts` | HiFox task/Run orchestration, persisted bindings and evidence checks through an injected gateway |
 | `src/executor/hifox-cli.ts` | HiFox CLI task and Run verification and handoff of the scoped request to the selected Agent |
 | `src/sources/feishu.ts` | Legacy Feishu adapter primitives used by compatibility fixtures |
@@ -448,6 +449,7 @@ The bundle patch inserts the main plugin and its router and Dreaming presets. Di
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/dingtalk-socket.spec.ts` | Local DingTalk socket framing, permissions, stale recovery and shutdown |
 | `tests/dingtalk-context.spec.ts` | Authenticated same-conversation reads, ordering, scope and unavailable context |
+| `tests/dingtalk-origin.spec.ts` | Ticket origin label lookup, identity match and conversation cache |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |

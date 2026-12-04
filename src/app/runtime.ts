@@ -25,6 +25,7 @@ import { HiFoxExecutor } from '../executor/hifox.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
 import { localCodexActivity, type CodexActivity } from '../executor/codex-activity.ts'
 import { dingTalkRoutingContext } from '../sources/dingtalk-context.ts'
+import { dingTalkOriginLabels, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import { hiFoxScope, type HiFoxAgent, type HiFoxPilot, type HiFoxScope } from '../executor/hifox-port.ts'
 import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
@@ -107,6 +108,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly hiFoxScope?: HiFoxScope
   private readonly hiFoxAgents?: HiFoxPilot['gateway']['agents']
   private readonly readDingTalkContext?: HiFoxPilot['readDingTalkContext']
+  dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private ingressListening = false
   private dingTalkSocket?: ReturnType<typeof openDingTalkSocket>
   private dingTalkListener?: DingTalkListener
@@ -266,6 +268,7 @@ export class Runtime extends Service implements SourceHost {
           confirmMention: id => this.confirmDingTalkMention(id),
         }
         this.readDingTalkContext = dingTalkRoutingContext(pilotCommand, dws)
+        this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws)
         if (memory && machine.dingTalkMemoryPull !== false) {
           dingTalkMemoryPull({ store, effects, config: dws, command: pilotCommand, signal: this.lifetime,
             enabled: () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true,
@@ -706,6 +709,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+      dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters,
       dreaming: this.dreaming, lifetime: this.lifetime,
       get deployment() { return setup.deployment },

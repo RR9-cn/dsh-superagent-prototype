@@ -388,7 +388,7 @@ it('drafts bounded event cleanup plans once per source revision and keeps events
   const store = new Store(join(directory, 'db.sqlite'))
   const effects = new Effects(store, new HealthBoard())
   const quote = 'The test run confirmed the behavior.'
-  const packs = Array.from({ length: 21 }, (_, index) => ({ ...testEvidence, id: String(index), evidence: [],
+  const packs = Array.from({ length: 101 }, (_, index) => ({ ...testEvidence, id: String(index), evidence: [],
     target: { uri: `viking://~/peers/project/memories/events/2026/12/03/${index}.md`, digest: 'same-body', content: quote } }))
   const advance = vi.fn<DreamingAgentPort['advance']>(async ({ pack, sessionId }, submit) => {
     expect(sessionId).toMatch(/^event-/)
@@ -405,16 +405,17 @@ it('drafts bounded event cleanup plans once per source revision and keeps events
     const dreaming = new Dreaming(store, effects, { sessionId: id => id, cancel: () => true, advance }, new AbortController().signal)
     const start = () => dreaming.startAll({ packs, total: packs.length, archiveTotal: 0, skipped: [], unavailable: [] })
     effects.start()
-    expect(start()).toMatchObject({ queued: 20, deferredEvents: 1 })
+    expect(start()).toMatchObject({ queued: 100, deferredEvents: 1 })
     await effects.idle('dreaming')
     expect(dreaming.view().duplicates?.pairs).toEqual([])
-    expect(dreaming.view().events).toMatchObject({ experiences: 1, discard: 18, unresolved: 1, deferred: 1, pending: 0 })
-    expect(dreaming.view().events?.recent.find(draft => draft.uri === packs[0]!.target.uri)?.decision)
-      .toMatchObject({ outcome: 'experience', quote })
-    expect(start()).toMatchObject({ queued: 1, existing: 20 })
+    expect(dreaming.view().events).toMatchObject({ experiences: 1, discard: 98, unresolved: 1, deferred: 1, pending: 0 })
+    expect(dreaming.view().events?.recent).toHaveLength(20)
+    expect(dreaming.view().batches.find(batch => batch.pack.target?.uri === packs[0]!.target.uri))
+      .toMatchObject({ decision: { outcome: 'experience', quote } })
+    expect(start()).toMatchObject({ queued: 1, existing: 100 })
     await effects.idle('dreaming')
-    expect(start()).toMatchObject({ queued: 0, existing: 21 })
-    expect(advance).toHaveBeenCalledTimes(21)
+    expect(start()).toMatchObject({ queued: 0, existing: 101 })
+    expect(advance).toHaveBeenCalledTimes(101)
   } finally {
     await effects.drain()
     store.close()

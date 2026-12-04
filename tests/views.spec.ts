@@ -257,6 +257,18 @@ it('shows a follow-up that reached a ticket as delivered, the tickets that hande
   expect(triggerView(snapshot(host), store.triggers.get('f2')!).disposition.handbacks[0]?.title).toBe('Fix')
 })
 
+it('shows the original DingTalk message as a ticket source without an external URL', () => {
+  const host = views()
+  const origin = { ...message('ding-origin', { source: 'dingtalk', id: 'sender' }),
+    threads: [{ source: 'dingtalk', id: 'conversation' }] }
+  store.triggers.save(origin)
+  store.tickets.save({ id: 'ticket', title: 'Check usage', decisionId: 'decision', channels: [], undelivered: [],
+    createdAt: at, updatedAt: at, mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' },
+      actor: origin.actor, scope: '' }, origin: { triggerId: origin.id, triggerIds: [origin.id] }, assignments: [], inputs: [] })
+  expect(ticketDetail(host, 'ticket')?.originMessages).toMatchObject([{ id: 'ding-origin', source: 'dingtalk',
+    at, preview: 'message ding-origin', thread: 'dingtalk:conversation' }])
+})
+
 it('names a bot\'s Mandate as a bot once the Policy no longer lists it', () => {
   const host = views()
   const mandate = { strength: 'inferred' as const, policyVersion: 'v', basis: { via: 'bot' as const,

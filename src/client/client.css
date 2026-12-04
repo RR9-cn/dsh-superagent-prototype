@@ -348,10 +348,6 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-icon-link { display: inline-flex; align-items: center; gap: 4px; }
 a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-section-icon { display: inline-flex; align-self: center; color: var(--dsw-alias-label-tertiary); }
-.dt-trigger-link { display: flex; flex-direction: column; gap: 2px; width: 100%; margin: -4px 0 -4px -8px; padding: 4px 8px; border: 0; border-radius: 8px; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
-.dt-trigger-link:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.dt-trigger-link:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.dt-trigger-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .dt-kv-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dt-banner-actions { margin-top: 6px; }
 @container (max-width: 640px) {
