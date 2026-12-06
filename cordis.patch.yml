@@ -77,11 +77,11 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-    - id: dsh-superagent-dreaming-preset
+    - id: dsh-superagent-review-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: dsh-superagent-dreaming
-        name: dsh-superagent Dreaming
-        description: Dreaming 整理会话专用。
+        id: dsh-superagent-review
+        name: dsh-superagent 复核
+        description: 事项复核和工单验收专用。
         order: 92
         plugins: []

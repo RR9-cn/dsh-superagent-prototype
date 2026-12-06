@@ -19,6 +19,7 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let summary: String
 
     var awaitsReview: Bool { stage == .person && action == "review" }
+    var canConfirmCompletion: Bool { stage == .person && (action == "review" || action == "acceptance_failed") }
 
     var codexURL: URL? {
         guard let codexThreadId, UUID(uuidString: codexThreadId) != nil else { return nil }
@@ -152,10 +153,11 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         try await send("tickets/\(ticketPathSegment(id))")
     }
 
-    func acceptReview(_ ticket: Ticket) async throws {
+    func acceptReview(_ ticket: Ticket, reason: String? = nil) async throws {
         struct Acceptance: Decodable { let completed: Bool }
         let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
-        let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
+        struct Request: Encodable { let updatedAtMs: Int64; let reason: String? }
+        let body = try JSONEncoder().encode(Request(updatedAtMs: updatedAtMs, reason: reason))
         let result: Acceptance = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/accept-review", body: body)
         guard result.completed else { throw URLError(.cannotParseResponse) }
     }

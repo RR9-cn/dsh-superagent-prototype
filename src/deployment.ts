@@ -19,8 +19,8 @@ export const Config = s.object({
   dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
   codexBridgeNode: absolute('Node executable for the local Codex Bridge.'),
   codexBridgeLauncher: absolute('Local Codex Bridge MCP launcher. Enables direct Codex ticket execution with registered project paths.'),
-  dreamingOpenVikingCli: absolute('OpenViking CLI for Dreaming archives.'),
-  dreamingAutoMaintenance: s.boolean().default(false).description('Authorize daily automatic Dreaming corrections and confirmed duplicate cleanup.'),
+  dreamingOpenVikingCli: absolute('Legacy Dreaming configuration. Move this value to dsh-dreaming.'),
+  dreamingAutoMaintenance: s.boolean().default(false).description('Legacy Dreaming configuration. Move this value to dsh-dreaming.'),
   // Accept the retired single-project configuration when loading existing profiles.
   dreamingProject: s.string(),
   dreamingOpenVikingPeers: s.array(s.string()),
@@ -60,7 +60,6 @@ export interface Machine {
   dingTalkMemoryPull?: boolean
   codexProjectPaths?: string[]
   codexExecutor?: { node: string; launcher: string; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
-  dreamingOpenViking?: { cli: string; automatic?: boolean }
   hiFoxSettings?: HiFoxSettings
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
@@ -76,7 +75,7 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, codexBridgeNode, codexBridgeLauncher, dreamingOpenVikingCli, dreamingAutoMaintenance, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+  const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
     hiFoxEnabled, hiFoxCli, hiFoxSpace, codexProjectPaths, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled } = config
   const hiFoxSettings = { hiFoxEnabled, hiFoxCli, hiFoxSpace, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled,
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}) }
@@ -88,7 +87,6 @@ export function machineOf(config: DeploymentConfig): Machine {
     ...(memoryVaultPath ? { memoryVaultPath } : {}),
     ...(codexBridgeLauncher && codexBridgeNode && codexProjectPaths?.length && dingTalkProfile
       ? { codexExecutor: { node: codexBridgeNode, launcher: codexBridgeLauncher, workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile } } : {}),
-    ...(dreamingOpenVikingCli ? { dreamingOpenViking: { cli: dreamingOpenVikingCli, automatic: dreamingAutoMaintenance } } : {}),
     promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 

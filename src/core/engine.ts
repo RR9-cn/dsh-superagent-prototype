@@ -163,16 +163,20 @@ export class Engine {
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
 
-  /** A local operator accepts the result they saw. Source-requester confirmation remains a separate action. */
-  acceptReview(ticketId: string, updatedAtMs: number): void {
+  /** A local operator accepts the displayed result, with an explicit reason when overriding failed automatic acceptance. */
+  acceptReview(ticketId: string, updatedAtMs: number, reason?: string): void {
     this.repo.atomic(() => {
       const ticket = this.repo.tickets.get(ticketId)
       if (!ticket) throw new UserError('unknownTicket')
       if (ticket.ended?.outcome === 'completed') return
       const stage = ticketStage(ticket)
-      if (stage.stage !== 'person' || stage.action !== 'review' || ticket.undelivered.length
+      if (stage.stage !== 'person' || !['review', 'acceptance_failed'].includes(stage.action) || ticket.undelivered.length
         || Date.parse(ticket.updatedAt) !== updatedAtMs) throw new UserError('reviewChanged')
-      this.tickets.end(ticketId, 'human', 'completed', undefined, 'Accepted in desktop Mate')
+      const override = stage.action === 'acceptance_failed'
+      const explanation = reason?.trim()
+      if (override && (!explanation || explanation.length > 350)) throw new UserError('reviewReasonRequired')
+      this.tickets.end(ticketId, 'human', 'completed', undefined,
+        override ? `Manually accepted in desktop Mate after automatic acceptance failed: ${explanation}` : 'Accepted in desktop Mate')
     })
   }
 

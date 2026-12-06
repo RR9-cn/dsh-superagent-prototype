@@ -192,9 +192,9 @@ private struct DesktopNoteView: View {
                     Link("打开 Codex", destination: codexURL)
                         .font(.system(size: 11, weight: .medium))
                 }
-                if ticket.awaitsReview {
+                if ticket.canConfirmCompletion {
                     Button(action: accept) {
-                        Label(accepting ? "正在验收…" : "完成验收", systemImage: "checkmark")
+                        Label(accepting ? "正在验收…" : ticket.awaitsReview ? "完成验收" : "人工确认完成", systemImage: "checkmark")
                             .font(.system(size: 11, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)

@@ -37,10 +37,7 @@ import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects, PollAgain } from './effects.ts'
 import { pilotCommand } from '../infra/pilot-cli.ts'
-import { Dreaming } from './dreaming/dreaming.ts'
-import { DreamingAgent } from './dreaming/agent.ts'
-import { collectOpenVikingAudit } from './dreaming/audit.ts'
-import { openVikingMemory } from './dreaming/memory.ts'
+import { ReviewAgent } from './review-agent.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { publishMateEndpoint } from './mate.ts'
@@ -78,8 +75,7 @@ export class Runtime extends Service implements SourceHost {
   readonly setup: Setup
   readonly prompts: Prompts
   readonly effects: Effects
-  readonly dreaming: Dreaming
-  private readonly dreamingAgent: DreamingAgent
+  private readonly reviewAgent: ReviewAgent
   readonly sources: SourceRegistry
   readonly commands: Commands
   readonly sessions: Sessions
@@ -178,13 +174,12 @@ export class Runtime extends Service implements SourceHost {
         return { scanned: activities.length, queued: observeCodexMatters(activities, true) }
       }
       const codexMemoryRoots = machine.codexProjectPaths
-      this.dreamingAgent = new DreamingAgent(ctx, machine.stateDir, this.lifetime)
-      this.dreaming = new Dreaming(store, effects, this.dreamingAgent, this.lifetime)
-      effects.handle('dreaming-session-archive', async () => {
-        const more = await this.dreamingAgent.archiveFinished(this.dreaming.activeSessionIds())
+      this.reviewAgent = new ReviewAgent(ctx, machine.stateDir, this.lifetime)
+      effects.handle('review-session-archive', async () => {
+        const more = await this.reviewAgent.archiveFinished(new Set())
         throw new PollAgain('Next background session archive check', more ? 250 : 15_000)
       }, { limit: () => this.closing() ? 0 : 1 })
-      if (!effects.pending('dreaming-session-archive', 'background')) effects.enqueue('dreaming-session-archive', 'background', {})
+      if (!effects.pending('review-session-archive', 'background')) effects.enqueue('review-session-archive', 'background', {})
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
@@ -254,7 +249,7 @@ export class Runtime extends Service implements SourceHost {
         input => {
           const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
           const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
-          return this.dreamingAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
+          return this.reviewAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
         }) : undefined
       if (direct) {
         const scope = {}
@@ -503,7 +498,7 @@ export class Runtime extends Service implements SourceHost {
           const trigger = source.triggerId && (store.triggers.get(source.triggerId) ?? store.read.dingTalkPulledMessage(source.triggerId))
           return trigger ? trigger.text.slice(0, 800) : source.content
         }
-        const review = await this.dreamingAgent.reviewMatters(store.settings().eval.model ?? inherited ?? null, {
+        const review = await this.reviewAgent.reviewMatters(store.settings().eval.model ?? inherited ?? null, {
           ...batch, cleanup: cleanup.map(matter => {
             const ticket = linkedTicket(matter)
             const report = ticket && latestAssignment(ticket)?.report
@@ -659,7 +654,7 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     this.sessions.install()
-    this.dreamingAgent.install()
+    this.reviewAgent.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
@@ -672,13 +667,6 @@ export class Runtime extends Service implements SourceHost {
     this.quiet++
     try { retireSources(this.store, this.engine, this.effects) } finally { this.quiet-- }
     this.executor.resume()
-    const dreaming = this.machine.dreamingOpenViking
-    if (dreaming?.automatic) {
-      this.dreaming.enableMaintenance(openVikingMemory(dreaming.cli, this.lifetime), () => {
-        const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(15 * 60_000)])
-        return collectOpenVikingAudit(dreaming.cli, openVikingMemory(dreaming.cli, signal).snapshot, signal, undefined, this.store, 'incremental')
-      }, () => this.paused() || this.closing())
-    }
     this.passes.start()
     this.effects.start()
     this.startListener()
@@ -711,7 +699,6 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters,
-      dreaming: this.dreaming, lifetime: this.lifetime,
       get deployment() { return setup.deployment },
       hiFoxStatus: () => runtime.hiFoxStatus(),
       hiFoxAgentRoster: async () => ({ agents: runtime.hiFoxScope ? (await runtime.liveHiFoxRoster()).agents : [] }),
@@ -734,7 +721,7 @@ export class Runtime extends Service implements SourceHost {
       const agent: Agent | undefined = this.ctx.agents.get(this.masterId as SessionId)
       agent?.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), agent?.whenIdle()])
-      await this.dreamingAgent.shutdown()
+      await this.reviewAgent.shutdown()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

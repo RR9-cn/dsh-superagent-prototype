@@ -272,11 +272,32 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
     }
 
     private func acceptReview(_ ticket: Ticket) {
+        let reason: String?
+        if ticket.action == "acceptance_failed" {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "人工确认这张工单已完成？"
+            alert.informativeText = "自动验收未通过。请核对实际结果并写明确认依据；原失败记录会保留。"
+            alert.addButton(withTitle: "确认完成")
+            alert.addButton(withTitle: "取消")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+            field.placeholderString = "确认依据（必填，最多 350 字）"
+            alert.accessoryView = field
+            var entered = ""
+            while entered.isEmpty || entered.count > 350 {
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                entered = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if entered.isEmpty || entered.count > 350 { NSSound.beep() }
+            }
+            reason = entered
+        } else {
+            reason = nil
+        }
         guard model.acceptingReviews.insert(ticket.id).inserted else { return }
         model.failedReviews.removeValue(forKey: ticket.id)
         Task {
             do {
-                try await client.acceptReview(ticket)
+                try await client.acceptReview(ticket, reason: reason)
             } catch {
                 model.acceptingReviews.remove(ticket.id)
                 model.failedReviews[ticket.id] = ticket.updatedAt

@@ -137,6 +137,33 @@ it('accepts only the displayed revision of a pending result and records a human 
   expect(h.repo.tickets.get(id)).toEqual(completed)
 })
 
+it('requires an explicit reason to manually accept a failed automatic review, without erasing that report', () => {
+  const h = harness()
+  const id = accepted(h).ticketId!
+  h.read(id)
+  h.tick(1)
+  h.engine.report(id, { state: 'failed', origin: 'acceptance', summary: 'Observed result differs from the request' })
+  const current = Date.parse(h.repo.tickets.get(id)!.updatedAt)
+  expect(ticketStage(h.repo.tickets.get(id)!)).toEqual({ stage: 'person', action: 'acceptance_failed' })
+  expect(() => h.engine.acceptReview(id, current)).toThrow(new UserError('reviewReasonRequired'))
+  expect(() => h.engine.acceptReview(id, current, '   ')).toThrow(new UserError('reviewReasonRequired'))
+  h.engine.acceptReview(id, current, 'Confirmed the delivered lookup is sufficient')
+  const completed = h.repo.tickets.get(id)!
+  expect(completed.ended).toMatchObject({ by: 'human', outcome: 'completed',
+    reason: expect.stringContaining('Confirmed the delivered lookup is sufficient') })
+  expect(completed.assignments.at(-1)?.report).toMatchObject({ state: 'failed', origin: 'acceptance' })
+})
+
+it('does not mistake an execution failure for a result that can be manually accepted', () => {
+  const h = harness()
+  const id = accepted(h).ticketId!
+  h.read(id)
+  h.tick(1)
+  h.engine.report(id, { state: 'failed', summary: 'Execution failed' })
+  expect(() => h.engine.acceptReview(id, Date.parse(h.repo.tickets.get(id)!.updatedAt), 'Approved'))
+    .toThrow(new UserError('reviewChanged'))
+})
+
 describe('intake', () => {
   it('stores a trigger once and records source filtering', () => {
     const h = harness()

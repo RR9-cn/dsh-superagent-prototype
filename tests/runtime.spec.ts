@@ -1,5 +1,5 @@
 import * as codexHistory from '../src/executor/codex-history.ts'
-import { DreamingAgent } from '../src/app/dreaming/agent.ts'
+import { ReviewAgent } from '../src/app/review-agent.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
@@ -689,16 +689,16 @@ const lastPilotReport = (ticketId: string) => runtime.store.tickets.get(ticketId
 const hasPythonBridgeRuntime = typeof process.getuid === 'function'
   && spawnSync('python3', ['-B', '-c', 'import sys; raise SystemExit(sys.version_info < (3, 9))']).status === 0
 
-it('archives only settled internal Dreaming and matter sessions while preserving user histories', async () => {
+it('archives only settled internal SuperAgent review sessions while preserving user histories', async () => {
   const ctx = new Context()
-  const background = new DreamingAgent(ctx, directory, new AbortController().signal)
+  const background = new ReviewAgent(ctx, directory, new AbortController().signal)
   const done = background.sessionId('matters-done', 1)
   const queued = background.sessionId('audit-queued', 1)
   const user = 'my-working-session'
-  const cwd = (id: string) => join(directory, 'dreaming-workspaces', id)
+  const cwd = (id: string) => join(directory, 'review-workspaces', id)
   const rows = [
-    { id: done, cwd: cwd(done), agentPreset: 'dsh-superagent-dreaming' },
-    { id: queued, cwd: cwd(queued), agentPreset: 'dsh-superagent-dreaming' },
+    { id: done, cwd: cwd(done), agentPreset: 'dsh-superagent-review' },
+    { id: queued, cwd: cwd(queued), agentPreset: 'dsh-superagent-review' },
     { id: user, cwd: cwd(user), agentPreset: 'standard' },
   ]
   const archived: string[] = []
@@ -713,28 +713,6 @@ it('archives only settled internal Dreaming and matter sessions while preserving
   expect(collect.mock.calls).toEqual([[done]])
   expect(drop.mock.calls).toEqual([[done]])
   expect(archived).not.toContain(user)
-})
-
-it('lets an audit correct a rejected result and stops the next model step once its decision is saved', async () => {
-  runtime.dreaming.startAll({ packs: [{
-    id: 'review-memory', project: 'test-project',
-    target: { uri: 'viking://~/memories/experiences/compiler.md', digest: 'test', content: 'Use the compiler from the project root.' },
-    evidence: [{ id: 'run', kind: 'tool-result', source: 'archive', text: 'Compilation succeeded from the root.' }],
-  }], total: 1, skipped: [], unavailable: [] })
-  await runtime.effects.idle('dreaming')
-  const batch = runtime.dreaming.view().batches[0]!
-  const agent = agents.get(batch.sessionId)!
-  const signal = new AbortController().signal
-  const step = (index: number, messages: UserMessage[] = []) => agent.ctx.waterfall(agent as never, 'agent/pre-step',
-    { agent: agent as never, messages, turn: 1, step: index, signal }, async () => ({ kind: 'enter' as const, messages }))
-  expect(await step(1, agent.inbox.nextTurn)).toMatchObject({ kind: 'enter' })
-  await expect(runTool(agent.id, 'submit_dreaming_result', { result: { outcome: 'keep', reason: '' } })).rejects.toThrow()
-  expect(runtime.dreaming.view().batches[0]?.status).toBe('running')
-  expect(await step(2)).toEqual({ kind: 'enter', messages: [] })
-  await expect(runTool(agent.id, 'submit_dreaming_result',
-    { result: { outcome: 'keep', reason: 'Compilation verified the memory.', support: ['run'] } })).resolves.toEqual({ accepted: true })
-  expect(runtime.dreaming.view().batches[0]).toMatchObject({ status: 'no_change', finding: 'keep', observation: 'Compilation verified the memory.' })
-  expect(await step(3)).toEqual({ kind: 'reject' })
 })
 
 it('reads Codex activity on demand and keeps manually imported matters in SQLite', async () => {
@@ -1017,7 +995,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(runtime.store.tickets.get(automatedId)).toMatchObject({ ended: { by: 'executor', outcome: 'completed' },
     assignments: [{ report: { state: 'ready', summary: expect.stringContaining('自动验收通过') } }] })
 
-  const review = vi.spyOn(DreamingAgent.prototype, 'reviewAcceptance').mockImplementationOnce(async (_model, input) => ({
+  const review = vi.spyOn(ReviewAgent.prototype, 'reviewAcceptance').mockImplementationOnce(async (_model, input) => ({
     outcome: 'pass', reason: '原任务数量已由只读查询复核。',
     checks: [{ requestId: input.requests[0]!.id, requirement: '检查任务共有 20 条', evidenceId: 'native-query',
       quote: 'Task 42 contains 20 entries' }],
@@ -1052,7 +1030,7 @@ it('calibrates existing SQLite notes once at 02:00 Beijing time and leaves dayti
     background: '', progress: receipt.content, next: '', action: 'none', reason: '' })
   memory.observe('cleanup-close', { ...receipt, reference: 'confirmed' })
   memory.close(finished, 'cleanup-close')
-  const review = vi.spyOn(DreamingAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
+  const review = vi.spyOn(ReviewAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
     const input = pack as { evidence: unknown[]; cleanup: { id: string }[] }
     expect(input.evidence).toEqual([])
     expect(input.cleanup.map(item => item.id)).toEqual([finished])

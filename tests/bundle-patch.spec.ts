@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { ROUTER_PRESET } from '../src/app/sessions.ts'
-import { DREAMING_PRESET } from '../src/app/dreaming/agent.ts'
+import { REVIEW_PRESET } from '../src/app/review-agent.ts'
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
@@ -27,10 +27,10 @@ const flat = (rows: readonly Row[]): Row[] => rows.flatMap(row => [row, ...Array
 const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.config as { id?: string; order?: number; plugins: Row[] })
   .find(config => config?.id === id)!
 
-it('loads only the runtime, its main Session preset and the Dreaming preset', async () => {
+it('loads only the runtime, its main Session preset and the review preset', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-router-preset', 'dsh-superagent-dreaming-preset'])
-  expect(presetOf(rows, DREAMING_PRESET).plugins).toEqual([])
+  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-router-preset', 'dsh-superagent-review-preset'])
+  expect(presetOf(rows, REVIEW_PRESET).plugins).toEqual([])
 })
 
 it('defines the router preset the main Session runs under: 5-second shell and job waits, and only the tools it uses', async () => {
