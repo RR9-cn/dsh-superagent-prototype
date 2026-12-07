@@ -4,6 +4,9 @@ import type { Store } from './store.ts'
 
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
+/** True for a historical ticket that ran in a DSH worker Session; external executors keep their own records. */
+export const workerSession = (ticket: Ticket): boolean =>
+  !ticket.executionTarget && !!ticket.execution && ticket.assignments.some(item => item.startedAt)
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
   host.store.triggers.get(ticket.origin.triggerId)

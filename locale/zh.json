@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Superagent",
-    "description": "把获授权的飞书和钉钉请求转为工单，由 DSH 或 HiFox 执行。"
+    "description": "把获授权的钉钉请求转为工单，交给本机 Codex 执行。"
   }
 }

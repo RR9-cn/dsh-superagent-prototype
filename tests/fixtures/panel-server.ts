@@ -79,7 +79,7 @@ export const problemOf = (code: SetupCode, values: Record<string, string> = {}) 
 // The kinds' configurations differ, and the fake reads them only as the records the views carry.
 const KINDS = [feishuKind] as unknown as SourceKind[]
 export const MACHINE: SetupView['machine'] = { stateDir: '/srv/dsh-superagent', repositoryPath: '/srv/src/widgets', promptMaxChars: 100000,
-  admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000, hiFoxSettings: undefined }
+  admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
@@ -97,7 +97,7 @@ export interface PanelServer {
   queued: Set<string>
   searching?: (query: string) => Promise<void>
   setup: Omit<SetupView, 'accounts'> & { feishuProblem: SetupView['problem']; accounts: (NonNullable<SetupView['accounts']> & { feishu: { appId: string; brand: 'feishu' | 'lark'; botId: string; name: string } | null }) | null }
-  hifox: StateView['hifox']
+  dingTalk: StateView['dingTalk']
   listenerStartProblem?: string
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
@@ -157,7 +157,7 @@ function sourceStatuses(): SourceStatusRow[] {
   })
 }
 const stateView = (): StateView => ({
-  setup: server.setup, hifox: server.hifox, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
+  setup: server.setup, dingTalk: server.dingTalk, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   // The panel does not read health; the service script does.
   health: {},
@@ -205,7 +205,7 @@ export const acceptDecision = (): NonNullable<TicketPageView['decision']> => ({ 
   reason: [{ code: 'explicitRouted' }], at: '2026-09-22T00:00:00Z', strength: 'explicit', ticketId: undefined,
   triggerIds: ['e1'], thread: 'feishu:oc_1:om_root', rules: [], preview: '@bot 修一下', ticketTitle: undefined })
 const ticketDetail = (): TicketPageView => ({
-  ...ticketSummary(), hifox: null, paused: false, decision: acceptDecision(), threads: [threadSummary()],
+  ...ticketSummary(), paused: false, decision: acceptDecision(), threads: [threadSummary()],
   originMessages: [{ id: 'e1', source: 'feishu', actor: actor('feishu', MEMBER), at: '2026-09-22T00:00:00Z',
     preview: '@bot 修一下', thread: 'feishu:oc_1:om_root' }],
   mandate: { strength: 'explicit', policyVersion: 'abcdef1234567890', basis: { via: 'addressed', sender: 'Alice', addressed: 'mention' },
@@ -248,7 +248,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
-    hifox: { state: 'unconfigured', listener: { state: 'unavailable' } },
+    dingTalk: { listener: { state: 'unavailable' } },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repositoryPath: '/srv/src/widgets', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -293,7 +293,7 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 function changeListener(state: 'stopped' | 'listening') {
   const listener = { state }
-  server.hifox = { ...server.hifox, listener }
+  server.dingTalk = { listener }
   return listener
 }
 const ROUTES: { [K in keyof Api]: Route<K> } = {
@@ -301,11 +301,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'GET mate/snapshot': { answer: () => ({ tickets: [], results: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
-  'GET hifox/listener': { answer: () => server.hifox.listener ?? { state: 'unavailable' } },
-  'GET hifox/agents': { answer: () => ({ agents: [] }) },
-  'POST hifox/listener/start': { answer: () => server.listenerStartProblem
+  'GET dingtalk/listener': { answer: () => server.dingTalk.listener },
+  'POST dingtalk/listener/start': { answer: () => server.listenerStartProblem
     ? { state: 'error', detail: server.listenerStartProblem } : changeListener('listening') },
-  'POST hifox/listener/stop': { answer: () => changeListener('stopped') },
+  'POST dingtalk/listener/stop': { answer: () => changeListener('stopped') },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''

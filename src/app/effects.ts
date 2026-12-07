@@ -1,6 +1,6 @@
 /**
  * Signals that an effect cannot run right now, such as when processing is paused or all worker slots are full.
- * Effects reschedules the row after the initial retry delay without incrementing its failure count, including when HiFox work is waiting for its Run slot.
+ * Effects reschedules the row after the initial retry delay without incrementing its failure count.
  */
 export class Later extends Error {
   constructor(message: string, readonly delayMs?: number) { super(message) }
@@ -30,10 +30,6 @@ export interface EffectPayloads {
   /** Send and verify the current assignment in the bound Codex Desktop chat. */
   'codex-executor': { ticketId: string }
   'codex-acceptance': { ticketId: string; turnId: string }
-  /** Advance a HiFox ticket or reconcile its outstanding external write, keyed by ticket ID. */
-  hifox: { ticketId: string }
-  /** Send open HiFox clarification questions and collect verified replies in the configured group. */
-  'dingtalk-clarifications': Record<string, never>
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
@@ -63,7 +59,7 @@ type Task = { kind: EffectKind; key: string; done: Promise<void> }
 
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
- * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, HiFoxExecutor, Sessions, and Outbox.
+ * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, CodexExecutor, Sessions, and Outbox.
  */
 export class Effects {
   private readonly handlers = new Map<EffectKind, Handler<never>>()

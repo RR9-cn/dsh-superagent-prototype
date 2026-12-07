@@ -21,15 +21,12 @@ import { executable, type Deployment, type Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
-import { HiFoxExecutor } from '../executor/hifox.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
 import { localCodexActivity, type CodexActivity } from '../executor/codex-activity.ts'
 import { dingTalkRoutingContext } from '../sources/dingtalk-context.ts'
 import { dingTalkOriginLabels, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
-import { hiFoxScope, type HiFoxAgent, type HiFoxPilot, type HiFoxScope } from '../executor/hifox-port.ts'
 import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
-import { openDingTalkSocket } from '../sources/dingtalk-socket.ts'
 import { MasterAssessor } from './assessment.ts'
 import { family, KV } from '../kv.ts'
 import { Store } from './store.ts'
@@ -53,7 +50,6 @@ import { routineAcknowledgement, waitingDingTalkResult } from './dingtalk-memory
 import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
-import { dingTalkClarifications } from './dingtalk-clarifications.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -68,7 +64,7 @@ declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceH
 const now = (): string => new Date().toISOString()
 
 /**
- * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `HiFoxExecutor`, and `MasterAssessor`.
+ * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `CodexExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
@@ -82,8 +78,7 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
-  readonly executor: Executor & Pick<HiFoxExecutor, 'activeCount' | 'resume'>
-  readonly hiFox?: HiFoxExecutor
+  readonly executor: Executor & Pick<CodexExecutor, 'activeCount' | 'resume'>
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   readonly engine: Engine
@@ -102,17 +97,12 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost
   private readonly backfillCodexMatters?: (day: string) => Promise<{ scanned: number; queued: number }>
   private readonly dingTalk?: DingTalkIntake
-  private readonly listenDingTalk?: boolean
-  private readonly hiFoxScope?: HiFoxScope
-  private readonly hiFoxAgents?: HiFoxPilot['gateway']['agents']
-  private readonly readDingTalkContext?: HiFoxPilot['readDingTalkContext']
+  private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
-  private ingressListening = false
-  private dingTalkSocket?: ReturnType<typeof openDingTalkSocket>
   private dingTalkListener?: DingTalkListener
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void, hiFoxPilot?: HiFoxPilot, private readonly hiFoxDetail?: string) {
+  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -209,42 +199,6 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
-      if (hiFoxPilot) {
-        const { gateway, reconcileMs } = hiFoxPilot
-        this.listenDingTalk = hiFoxPilot.dingTalkSocket === true
-        if (reconcileMs !== undefined && (!Number.isFinite(reconcileMs) || reconcileMs <= 0)) {
-          throw new Error('HiFox reconciliation window must be a positive number of milliseconds')
-        }
-        const pilot = { scope: hiFoxScope.parse(hiFoxPilot.scope), gateway,
-          ...(reconcileMs === undefined ? {} : { reconcileMs }),
-          ...(hiFoxPilot.codexDesktop ? { codexDesktop: hiFoxPilot.codexDesktop } : {}),
-          ...(hiFoxPilot.codexHistory ? { codexHistory: hiFoxPilot.codexHistory } : {}),
-          ...(hiFoxPilot.clarifications ? { clarifications: hiFoxPilot.clarifications } : {}),
-          sendDingTalk: hiFoxPilot.sendDingTalk.bind(hiFoxPilot) }
-        this.hiFoxScope = pilot.scope
-        this.hiFoxAgents = gateway.agents.bind(gateway)
-        this.readDingTalkContext = hiFoxPilot.readDingTalkContext
-        this.disposers.push(sources.register(dingTalkKind(pilot.scope, async message => {
-          if (hiFoxPilot.requireTerminalOrigin) {
-            const ticket = message.ticketId && store.tickets.get(message.ticketId)
-            const trigger = ticket && store.triggers.get(ticket.origin.triggerId)
-            const meta = trigger && pilotTrigger(trigger, pilot.scope)
-            const address = message.channel.address
-            if (!ticket || ticket.executionTarget !== 'hifox' || !meta || !message.hiFoxTerminal
-              || meta.messageId !== address.messageId || meta.conversationId !== address.conversationId) return 'gone'
-          }
-          return pilot.sendDingTalk(message)
-        })))
-        this.hiFox = new HiFoxExecutor({ store, effects, get engine() { return runtime.engine }, pilot, policy,
-          paused: () => this.paused(), lifetime: this.lifetime })
-        this.dingTalk = {
-          scope: pilot.scope, getTrigger: id => store.triggers.get(id),
-          getReference: id => store.triggers.disposition(id)?.filtered ? undefined : store.triggers.get(id),
-          receive: trigger => this.passes.receive(trigger),
-          confirmMention: id => this.confirmDingTalkMention(id),
-        }
-        this.dingTalkListener = hiFoxPilot.createDingTalkListener?.(message => this.receiveDingTalk(message))
-      }
       const direct = machine.codexExecutor
       const deliverGmail = gmailDelivery({ stateDir: machine.stateDir, store, effects, lifetime: this.lifetime,
         authorized: ticket => policy().revalidate(ticket.mandate), paused: () => this.paused() || this.closing() })
@@ -277,19 +231,9 @@ export class Runtime extends Service implements SourceHost {
         }
         this.dingTalkListener = new DingTalkListener(dws, scope, pilotCommand, async () => {},
           message => this.receiveDingTalk(message))
-        effects.cancel('dingtalk-clarifications', 'dingtalk-clarifications')
-        // A reply to a finished legacy card must not reopen it on the retired executor.
-        store.atomic(() => {
-          const legacy = new Set(store.tickets.list().filter(ticket => ticket.executionTarget === 'hifox' && ticket.ended).map(ticket => ticket.id))
-          for (const thread of store.threads.list()) {
-            if (!thread.subscriptions.some(id => legacy.has(id)) && !thread.context?.some(id => legacy.has(id))) continue
-            store.threads.save({ ...thread, subscriptions: thread.subscriptions.filter(id => !legacy.has(id)),
-              ...(thread.context ? { context: thread.context.filter(id => !legacy.has(id)) } : {}) })
-          }
-        })
       }
-      this.executor = codex ?? this.hiFox ?? {
-        start() { throw new Error('HiFox is not configured.') },
+      this.executor = codex ?? {
+        start() { throw new Error('Direct Codex execution is not configured.') },
         deliver() {},
         stop() {},
         activeCount: () => 0,
@@ -308,21 +252,11 @@ export class Runtime extends Service implements SourceHost {
           || (store.settings().eval.mode !== 'off' && !!waitingDingTalkResult(store, trigger)),
         requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
         prepareTicket: (ticket, outcome) => {
-          if (codex) {
-            if (sourceTrigger({ store }, ticket)?.source !== DINGTALK || !outcome.codexTarget || !codex.accepts(outcome.codexTarget.workspace)) {
-              throw new Error('Choose a verified Codex workspace for the admitted DingTalk request.')
-            }
-            return { ...ticket, executionTarget: 'codex', codexTarget: outcome.codexTarget }
+          if (!codex) throw new Error('Direct Codex execution is not configured.')
+          if (sourceTrigger({ store }, ticket)?.source !== DINGTALK || !outcome.codexTarget || !codex.accepts(outcome.codexTarget.workspace)) {
+            throw new Error('Choose a verified Codex workspace for the admitted DingTalk request.')
           }
-          if (sourceTrigger({ store }, ticket)?.source !== DINGTALK || !this.hiFox) {
-            throw new Error('Only DingTalk requests can be assigned to the configured HiFox executor.')
-          }
-          if (!outcome.hiFoxAgent || outcome.hiFoxAgent.space !== this.hiFoxScope?.space) {
-            throw new Error('Choose an eligible HiFox Agent before accepting the DingTalk request.')
-          }
-          return { ...ticket, executionTarget: 'hifox', hiFoxAgent: outcome.hiFoxAgent,
-            ...(outcome.hiFoxQuote ? { hiFoxQuote: outcome.hiFoxQuote } : {}),
-            ...(outcome.note ? { hiFoxRoutingNote: outcome.note } : {}) }
+          return { ...ticket, executionTarget: 'codex', codexTarget: outcome.codexTarget }
         }, emit: event => {
           if (event.type === 'ticket.created' || event.type === 'ticket.resumed') {
             const ticket = store.tickets.get(event.data.ticketId)
@@ -359,10 +293,6 @@ export class Runtime extends Service implements SourceHost {
           if (!message || !ticket) return
           store.atomic(() => { memory.rememberPulledProgress(ticket.id, message) })
         }, { limit: () => allowMemoryReview() ? 1 : 0 })
-      }
-      if (hiFoxPilot?.clarifications) {
-        dingTalkClarifications(store, effects, engine, hiFoxPilot.clarifications,
-          () => this.closing() || this.paused() || !sources.instance(DINGTALK)?.enabled)
       }
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
@@ -564,10 +494,6 @@ export class Runtime extends Service implements SourceHost {
           codexProjects: async (triggerId: string) => { this.dingTalkOrigin(triggerId); return codex.projects() },
           codexThread: (workspace: string, threadId: string) => codex.verifyThread(workspace, threadId),
         } : {}),
-        hiFoxAgents: (triggerId, signal) => {
-          this.dingTalkOrigin(triggerId)
-          return this.liveHiFoxRoster(signal)
-        },
         dingTalkContext: async (triggerId, signal) => {
           const origin = this.dingTalkOrigin(triggerId)
           const room = origin.meta
@@ -628,11 +554,11 @@ export class Runtime extends Service implements SourceHost {
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult {
     if (trigger.source === 'feishu') throw new Error('The Feishu source has been removed')
-    if (trigger.source === DINGTALK) throw new Error('Use receiveDingTalk for authenticated pilot events')
+    if (trigger.source === DINGTALK) throw new Error('Use receiveDingTalk for authenticated DingTalk events')
     return this.passes.receive(trigger)
   }
   receiveDingTalk(message: unknown): DingTalkIntakeResult {
-    if (!this.dingTalk) throw new Error('The DingTalk pilot is unavailable')
+    if (!this.dingTalk) throw new Error('The DingTalk source is unavailable')
     return receiveDingTalk(this.dingTalk, message)
   }
   private confirmDingTalkMention(id: string): boolean {
@@ -648,10 +574,6 @@ export class Runtime extends Service implements SourceHost {
       throw new Error('DingTalk routing requires an active, admitted candidate in the configured conversation.')
     }
     return { trigger, meta }
-  }
-  private async liveHiFoxRoster(signal = this.lifetime): Promise<{ space: string; agents: HiFoxAgent[] }> {
-    if (!this.hiFoxAgents || !this.hiFoxScope) throw new Error('HiFox is not configured.')
-    return { space: this.hiFoxScope.space, agents: await this.hiFoxAgents(AbortSignal.any([this.lifetime, signal])) }
   }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
@@ -674,11 +596,6 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    if (this.listenDingTalk) {
-      this.dingTalkSocket = openDingTalkSocket(this.machine.stateDir, this.lifetime, event => this.receiveDingTalk(event))
-      this.ingressListening = !!await this.dingTalkSocket
-      if (this.closing()) return
-    }
     this.quiet++
     try { retireSources(this.store, this.engine, this.effects) } finally { this.quiet-- }
     this.executor.resume()
@@ -687,17 +604,8 @@ export class Runtime extends Service implements SourceHost {
     this.startListener()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
-  private hiFoxStatus() {
-    const scope = this.hiFoxScope
-    if (!scope) return { state: 'unconfigured' as const, listener: this.listenerStatus() }
-    return {
-      state: this.paused() || this.closing() || !this.sources.instance(DINGTALK)?.enabled ? 'paused' as const : 'configured' as const,
-      ingress: this.ingressListening && !this.closing() ? 'socket' as const : this.listenDingTalk ? 'offline' as const : 'direct' as const,
-      space: scope.space, listener: this.listenerStatus(),
-    }
-  }
   private listenerStatus(): DingTalkListenerStatus {
-    return this.dingTalkListener?.status() ?? { state: 'unavailable', ...(this.hiFoxDetail ? { detail: this.hiFoxDetail } : {}) }
+    return this.dingTalkListener?.status() ?? { state: 'unavailable' }
   }
   private startListener(): DingTalkListenerStatus {
     if (!this.dingTalkListener) return this.listenerStatus()
@@ -715,8 +623,6 @@ export class Runtime extends Service implements SourceHost {
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters,
       get deployment() { return setup.deployment },
-      hiFoxStatus: () => runtime.hiFoxStatus(),
-      hiFoxAgentRoster: async () => ({ agents: runtime.hiFoxScope ? (await runtime.liveHiFoxRoster()).agents : [] }),
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),
       get setupProblem() { return setup.problem },
@@ -729,9 +635,6 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       await this.dingTalkListener?.dispose()
-      // Abort closes active clients. Wait for binding and teardown before releasing the state-directory lock.
-      const closeSocket = await this.dingTalkSocket?.catch(() => undefined)
-      await closeSocket?.()
       this.assessor.stop()
       const agent: Agent | undefined = this.ctx.agents.get(this.masterId as SessionId)
       agent?.cancel({ kind: 'user' }, { keepInbox: true })

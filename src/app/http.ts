@@ -1,4 +1,3 @@
-import { hiFoxTicket } from '../executor/hifox.ts'
 import { codexTicket } from '../executor/codex-executor.ts'
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
@@ -14,7 +13,6 @@ import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
-import type { HiFoxExecutor } from '../executor/hifox.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
@@ -23,7 +21,6 @@ import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
-import type { HiFoxAgent } from '../executor/hifox-port.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { mateSnapshot } from './mate.ts'
@@ -44,7 +41,7 @@ export interface HttpHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
-  readonly executor: Pick<HiFoxExecutor, 'activeCount'>
+  readonly executor: { activeCount(): number }
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -53,10 +50,6 @@ export interface HttpHost {
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
-  hiFoxStatus?(): ({ state: 'unconfigured' } | {
-    state: 'configured' | 'paused'; ingress: 'socket' | 'direct' | 'offline'; space: string
-  }) & { listener: DingTalkListenerStatus }
-  hiFoxAgentRoster?(): Promise<{ agents: HiFoxAgent[] }>
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
@@ -104,9 +97,9 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
 
-function machineView({ stateDir, repositoryPath, hiFoxSettings, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }: Machine) {
+function machineView({ stateDir, repositoryPath, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }: Machine) {
   return { stateDir, repositoryPath: repositoryPath ?? '', promptMaxChars: promptMaxChars.get(), admissionContextMaxPages: admissionContextMaxPages.get(),
-    admissionContextTimeoutMs: admissionContextTimeoutMs.get(), hiFoxSettings }
+    admissionContextTimeoutMs: admissionContextTimeoutMs.get() }
 }
 function setupView(runtime: HttpHost) {
   const resolved = runtime.configured() ? runtime.deployment : undefined
@@ -120,7 +113,7 @@ export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: 1 },
-    hifox: runtime.hiFoxStatus?.() ?? { state: 'unconfigured' as const, listener: { state: 'unavailable' as const } },
+    dingTalk: { listener: runtime.listenerStatus?.() ?? { state: 'unavailable' as const } },
     ...(runtime.machine.codexExecutor ? { codexExecution: true as const } : {}),
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
 }
@@ -140,7 +133,7 @@ async function ticketPage(runtime: HttpHost, id: string) {
       messageId: message.messageId, senderId: message.senderId }).catch(() => ({}))
     return { ...message, ...labels }
   }))
-  return { ...detail, originMessages, ...(codex ? { codex } : {}), hifox: hiFoxTicket(runtime.store, ticket) ?? null,
+  return { ...detail, originMessages, ...(codex ? { codex } : {}),
     environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
 }
 export type TicketPageView = Awaited<ReturnType<typeof ticketPage>>
@@ -247,10 +240,9 @@ function routes(runtime: HttpHost): Routes {
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
-    'GET hifox/listener': () => runtime.listenerStatus?.() ?? { state: 'unavailable' },
-    'GET hifox/agents': () => runtime.hiFoxAgentRoster?.() ?? { agents: [] },
-    'POST hifox/listener/start': () => runtime.listenerStart?.() ?? { state: 'unavailable' },
-    'POST hifox/listener/stop': () => runtime.listenerStop?.() ?? { state: 'unavailable' },
+    'GET dingtalk/listener': () => runtime.listenerStatus?.() ?? { state: 'unavailable' },
+    'POST dingtalk/listener/start': () => runtime.listenerStart?.() ?? { state: 'unavailable' },
+    'POST dingtalk/listener/stop': () => runtime.listenerStop?.() ?? { state: 'unavailable' },
     'GET models': () => runtime.models(),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {

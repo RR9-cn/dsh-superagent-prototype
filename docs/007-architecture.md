@@ -15,7 +15,7 @@ flowchart TB
   engine -->|Policy| policy[Policy]
   engine -->|SourceScope| registry[SourceRegistry]
   engine -->|Assessor| assessor[MasterAssessor]
-  engine -->|Executor| executor[HiFoxExecutor]
+  engine -->|Executor| executor[CodexExecutor]
   assessor -->|decide| engine
   engine -->|Outbox| outbox[Outbox]
   executor -->|assignmentStarted, inputsDelivered, report| engine
@@ -30,7 +30,7 @@ flowchart TB
 
 `Runtime` is the composition root; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock.
 
-Startup registers management routes and runs Setup. After setup resolves, it installs the main Session hooks, ensures the main Session exists, starts Policy syncs, restores pending HiFox work, and starts passes and effects. `ready` marks completion of startup.
+Startup registers management routes and runs Setup. After setup resolves, it installs the main Session hooks, ensures the main Session exists, starts Policy syncs, restores pending Codex work, and starts passes and effects. `ready` marks completion of startup.
 
 Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
 
@@ -172,7 +172,8 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `hifox` | HiFoxExecutor | Advances the original HiFox task and Run, reconciles writes and reports verified outcomes | 1, none while paused | Polls active Runs and retries transient failures with backoff |
+| `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the Codex Bridge and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
+| `codex-acceptance` | CodexExecutor | Checks a finished turn against its own native evidence and records the acceptance result | 1, none while paused | Retries transient failures with backoff |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
@@ -193,11 +194,10 @@ Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself 
 
 That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
 
-### HiFoxExecutor
+### CodexExecutor
+`CodexExecutor` (`src/executor/codex-executor.ts`) is the only ticket executor. The Engine calls the Executor interface directly: `start` and `deliver` enqueue one durable `codex-executor` effect per Ticket, and `stop` cancels it. The executor binds each Ticket to one Codex thread in a verified workspace, saves the dispatch intent before calling the Codex Bridge, and reconciles a lost receipt against the thread's own turns instead of sending again.
 
-The Engine calls the existing Executor interface directly. `start`, `deliver` and `stop` enqueue one durable `hifox` effect per Ticket. HiFox keeps the original Task and Run identities, while SQLite records the write intent, Assignment and input revision that authorized each remote operation.
-
-On restart the executor restores the queued effect without resetting its backoff. It polls a confirmed Run by receipt. When a write receipt is missing, it reconciles the saved intent before advancing work. Schema 12 moves legacy HiFox launch and delivery effects into the single queue and retires Feishu records.
+When the dispatched turn ends, a `codex-acceptance` effect reads that turn's native evidence and decides whether the Ticket is completed, failed or waits for a person's review. A Ticket accepted under a retired executor keeps its history but has no execution target; startup removes the retired HiFox executor's state.
 
 ### MasterAssessor
 
@@ -270,7 +270,7 @@ The app still has a few channel-specific integrations:
 
 - MasterAssessor can read committed files from an optional local Git checkout during an assessment.
 - Schema 12 removes historical Feishu triggers, tickets, threads, decisions and queued replies from the local orchestrator database.
-- The standard plugin mounts the DingTalk source and HiFox executor when their configuration is enabled. The main Session selects a HiFox Agent using verified DingTalk context and the configured Space's available Agent roster. The Ticket records that selection for dispatch, follow-ups and Run verification. HiFox owns Agent execution tools and resources. Historical records remain readable.
+- The standard plugin mounts the DingTalk source and the Codex executor when direct Codex execution is configured. The main Session chooses a verified Codex workspace for each new DingTalk Ticket. Retired HiFox tickets remain readable as ordinary history.
 
 ## Modules
 
@@ -302,7 +302,6 @@ The app still has a few channel-specific integrations:
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/app/retired-sources.ts` | Settles work from removed sources during startup while preserving its records |
-| `src/app/hifox-desktop.ts` | Builds the standard desktop's HiFox adapter and managed DingTalk listener from host configuration |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and an open-ticket evidence review queue |
@@ -312,12 +311,12 @@ The app still has a few channel-specific integrations:
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
 | `src/app/gmail-delivery.ts` | Sends ticket creation and completion through Gmail with a persistent send receipt |
-| `src/app/dingtalk-clarifications.ts` | Sends open HiFox clarification questions and records verified DingTalk replies as ticket notes |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
-| `src/app/retire-feishu.ts` | Schema 12 effect conversion and removal of Feishu records from SQLite |
+| `src/app/retire-feishu.ts` | Schema 12 removal of Feishu records and legacy launch and delivery effects from SQLite |
+| `src/app/retire-hifox.ts` | Removes the retired HiFox executor's state on every open and keeps its tickets as ended history |
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
@@ -352,13 +351,10 @@ The app still has a few channel-specific integrations:
 | `src/app/ticket-context.ts` | Trigger and input formatting, plus references for historical ticket sessions |
 | `src/executor/codex-bridge.ts` | Local stdio MCP client and exact Codex continuation turn matching |
 | `src/executor/codex-executor.ts` | Direct Codex ticket dispatch, durable execution binding and turn verification |
-| `src/executor/codex-desktop.ts` | Reads local Codex Desktop projects and sessions and opens a session in a verified project through the Desktop tasks relay |
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
 | `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
-| `src/executor/hifox.ts` | The only ticket executor, with durable HiFox write intents, Run reconciliation and linked Codex execution |
-| `src/executor/hifox-port.ts` | HiFox pilot scope, transport and independent evidence contracts |
 | `src/infra/repository.ts` | Bounded assessment reads from the committed HEAD of the configured local Git worktree |
-| `src/infra/pilot-cli.ts` | Bounded HiFox and DingTalk CLI subprocess calls |
+| `src/infra/pilot-cli.ts` | Bounded DingTalk DWS CLI subprocess calls |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`, `lark` as the bot, and local `git`. `CliError` carries the code a command's output reports and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
@@ -368,15 +364,11 @@ The app still has a few channel-specific integrations:
 | `src/sources/registry.ts` | `SourceRegistry` |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/poll.ts` | Polling helpers: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
-| `src/sources/dingtalk-listener.ts`, `src/sources/dingtalk-reply.ts` | Managed DWS subscription and opt-in terminal quoted replies with verified delivery |
-| `src/sources/dingtalk-clarification.ts` | DWS send, confirmation and targeted group read for clarification questions |
+| `src/sources/dingtalk-listener.ts` | Managed DWS subscription that delivers verified DingTalk messages to the Runtime |
 | `src/sources/dingtalk-context.ts` | Bounded, authenticated same-conversation quote and preceding messages for DSH routing |
 | `src/app/dingtalk-origin.ts` | Cached, read-only DWS lookup of a ticket's conversation and verified original sender name |
-| `src/executor/hifox.ts`, `src/executor/hifox-port.ts` | HiFox task/Run orchestration, persisted bindings and evidence checks through an injected gateway |
-| `src/executor/hifox-cli.ts` | HiFox CLI task and Run verification and handoff of the scoped request to the selected Agent |
 | `src/sources/feishu.ts` | Legacy Feishu adapter primitives used by compatibility fixtures |
-| `src/sources/dingtalk.ts` | Trusted DingTalk pilot intake, request threading and original-channel replies |
-| `src/sources/dingtalk-socket.ts` | The opt-in same-account Unix socket used by the DingTalk listener |
+| `src/sources/dingtalk.ts` | Trusted DingTalk intake and request threading; automatic DingTalk replies are off |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
@@ -389,7 +381,7 @@ The app still has a few channel-specific integrations:
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
-| `src/client/hifox.tsx` | HiFox host settings and DingTalk listener status and controls |
+| `src/client/dingtalk.tsx` | DingTalk listener status and start action, shown only when the listener is not listening |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -408,7 +400,7 @@ The app still has a few channel-specific integrations:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-The bundle patch inserts the main plugin and its router and review presets. DingTalk and HiFox are assembled by the main plugin. Dreaming memory maintenance runs in the separate `dsh-dreaming` plugin. Migrate existing batches through that project before enabling it.
+The bundle patch inserts the main plugin and its router and review presets. DingTalk and the Codex executor are assembled by the main plugin. Dreaming memory maintenance runs in the separate `dsh-dreaming` plugin. Migrate existing batches through that project before enabling it.
 
 ## Tests
 
@@ -424,7 +416,6 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/sources.spec.ts` | Sources on a `SourceContext`: translation, polls, read positions and health |
 | `tests/feishu-read.spec.ts` | Bounded reads of Feishu conversations |
 | `tests/repository.spec.ts` | Reads committed files and directories from a local Git checkout |
-| `tests/desktop-hifox.spec.ts` | Standard desktop pilot prerequisites and CLI adapter, listener and reply behavior |
 | `tests/commands.spec.ts` | CLI transport and command error handling |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
@@ -440,7 +431,6 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
-| `tests/dingtalk-socket.spec.ts` | Local DingTalk socket framing, permissions, stale recovery and shutdown |
 | `tests/dingtalk-context.spec.ts` | Authenticated same-conversation reads, ordering, scope and unavailable context |
 | `tests/dingtalk-origin.spec.ts` | Ticket origin label lookup, identity match and conversation cache |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |

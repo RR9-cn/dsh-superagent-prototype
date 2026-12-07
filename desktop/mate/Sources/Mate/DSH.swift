@@ -44,7 +44,6 @@ struct Ticket: Decodable, Identifiable, Equatable {
     var executor: String? {
         switch executionTarget {
         case "codex": "Codex"
-        case "hifox": "HiFox"
         default: nil
         }
     }

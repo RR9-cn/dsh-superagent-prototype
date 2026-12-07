@@ -264,7 +264,7 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
-    // HiFox records notes on the original Task even while the executor is waiting for an answer.
+    // An external executor receives notes even while it waits for a person's answer.
     const executorNote = !!ticket.executionTarget && input.kind === 'note'
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket) && !executorNote
     if (!held) ticket.undelivered.push(input.id)

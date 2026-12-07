@@ -24,11 +24,13 @@ export const Config = s.object({
   // Accept the retired single-project configuration when loading existing profiles.
   dreamingProject: s.string(),
   dreamingOpenVikingPeers: s.array(s.string()),
-  hiFoxEnabled: s.boolean().default(false).description('Mount the scoped HiFox pilot.'),
-  hiFoxCli: s.string().default('hifox'),
-  hiFoxSpace: s.string(),
   codexProjectPaths: s.array(absolute('Local root containing Codex projects eligible for dispatch and session evidence.')),
-  // Retired pilot fields are accepted so existing DSH profiles can still load.
+  dingTalkCli: s.string().default('dws'),
+  dingTalkProfile: s.string(),
+  // Retired HiFox pilot fields are accepted so existing DSH profiles can still load. Nothing reads them.
+  hiFoxEnabled: s.boolean(),
+  hiFoxCli: s.string(),
+  hiFoxSpace: s.string(),
   hiFoxAgent: s.string(),
   hiFoxComputer: s.string(),
   hiFoxProject: s.string(),
@@ -36,13 +38,10 @@ export const Config = s.object({
   hiFoxAliyunCli: s.string(),
   hiFoxSlsProfile: s.string(),
   hiFoxRequireVpn: s.boolean(),
-  dingTalkCli: s.string().default('dws'),
-  dingTalkProfile: s.string(),
-  // A legacy reply opt-in stays bounded to its original conversation. Intake never uses this key.
   dingTalkConversationId: s.string(),
-  dingTalkRepliesEnabled: s.boolean().default(false).description('Authorize final quoted replies to the originating DingTalk message.'),
-  dingTalkClarificationGroup: s.string().pattern(/^cid[\w.+/=-]+$/).description('DingTalk group openConversationId for HiFox clarification questions and replies. Leave empty to disable.'),
-  dingTalkClarificationResponder: s.string().pattern(/^[\w:@.+=/-]{1,160}$/).description('Open DingTalk ID of the signed-in operator whose replies can answer HiFox clarifications.'),
+  dingTalkRepliesEnabled: s.boolean(),
+  dingTalkClarificationGroup: s.string(),
+  dingTalkClarificationResponder: s.string(),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -51,8 +50,6 @@ export const Config = s.object({
     .default(15000).description('Time limit of one context read during an assessment, in milliseconds.').volatile(),
 })
 export type DeploymentConfig = ReturnType<typeof Config>
-type HiFoxSettings = Pick<DeploymentConfig, 'hiFoxEnabled' | 'hiFoxCli' | 'hiFoxSpace'
-  | 'dingTalkCli' | 'dingTalkProfile' | 'dingTalkRepliesEnabled'> & Partial<Pick<DeploymentConfig, 'codexProjectPaths'>>
 export interface Machine {
   stateDir: string
   repositoryPath?: string
@@ -60,7 +57,6 @@ export interface Machine {
   dingTalkMemoryPull?: boolean
   codexProjectPaths?: string[]
   codexExecutor?: { node: string; launcher: string; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
-  hiFoxSettings?: HiFoxSettings
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -76,13 +72,11 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
-    hiFoxEnabled, hiFoxCli, hiFoxSpace, codexProjectPaths, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled } = config
-  const hiFoxSettings = { hiFoxEnabled, hiFoxCli, hiFoxSpace, dingTalkCli, dingTalkProfile, dingTalkRepliesEnabled,
-    ...(codexProjectPaths?.length ? { codexProjectPaths } : {}) }
+    codexProjectPaths, dingTalkCli, dingTalkProfile } = config
   if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
     throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
   }
-  return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}), hiFoxSettings,
+  return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
     ...(memoryVaultPath ? { memoryVaultPath } : {}),
     ...(codexBridgeLauncher && codexBridgeNode && codexProjectPaths?.length && dingTalkProfile

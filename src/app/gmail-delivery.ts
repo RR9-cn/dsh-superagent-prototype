@@ -184,8 +184,7 @@ function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: str
   const description = excerpt(origin?.text.trim() || ticket.execution?.assignment, 4000)
   const scope = excerpt(ticket.mandate.scope, 1200)
   const project = ticket.codexTarget?.workspace && basename(ticket.codexTarget.workspace)
-  const target = project ? `Codex · ${project}`
-    : ticket.executionTarget === 'hifox' ? ['HiFox', ticket.hiFoxAgent?.agentName].filter(Boolean).join(' · ') : ticket.execution?.name
+  const target = project ? `Codex · ${project}` : ticket.execution?.name
   const details = [`DSH 工单 ${ticket.id}`, origin?.source && `来源  ${origin.source === 'dingtalk' ? '钉钉' : origin.source}`,
     target && `执行目标  ${excerpt(target, 160)}`].filter(Boolean).join('\n')
   const summaryHeading = failedReview ? '验收未通过的原因' : reviewing ? '待验收摘要' : '成果'

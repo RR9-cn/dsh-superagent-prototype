@@ -3,13 +3,10 @@ import { ReviewAgent } from '../src/app/review-agent.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../src/app/runtime.ts'
@@ -30,11 +27,7 @@ import { policyHistory } from '../src/app/settings-history.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
-import { matchCodexWork } from '../src/executor/codex-desktop.ts'
-import { localCodexHistory } from '../src/executor/codex-history.ts'
 import * as codexActivity from '../src/executor/codex-activity.ts'
-import { terminalTask, type CommentReceipt, type HiFoxGateway, type HiFoxPilot, type HiFoxTaskStatus, type HiFoxWorkOrder,
-  type RunObservation, type TaskReceipt } from '../src/executor/hifox-port.ts'
 
 let runtime: Runtime
 let directory: string
@@ -96,12 +89,12 @@ function seed(store: Store, accounts: Accounts = {}): void {
   store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, ...feishu ? { feishu: { enabled: true, config: feishu } } : { feishu: { enabled: false, config: {} } } } }))
 }
 let restarts: ReturnType<typeof vi.fn<() => void>>
-async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}, pilot?: HiFoxPilot): Promise<Runtime> {
+async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
   await runtime.stop()
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts, pilot)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -221,7 +214,7 @@ it('retires persisted GitHub registrations and work without running it or losing
   expect(next.store.receipts.get('old-reply')).toMatchObject({ status: 'dropped', dropped: { reason: 'channelGone' } })
   expect(next.effects.pending('reply', 'old-reply')).toBe(false)
   expect(next.effects.pending('launch', ticket.assignments[0]!.id)).toBe(false)
-  expect(await api('GET', 'state')).toMatchObject({ status: 200, body: { hifox: { state: 'unconfigured' } } })
+  expect(await api('GET', 'state')).toMatchObject({ status: 200, body: { dingTalk: { listener: { state: 'unavailable' } } } })
 })
 
 it('shows a message that carries JSON, with or without a label, as its label and values on lines', () => {
@@ -601,7 +594,6 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
 })
 
 const from = '2026-11-21T01:00:00.000Z'
-const to = '2026-11-21T01:15:00.000Z'
 function dingTalkMessage(messageId: string, overrides: Partial<DingTalkMessage> = {}): DingTalkMessage {
   return {
     conversationId: 'pilot-chat', senderId: 'pilot-alice', human: true, at: from, addressed: 'mention', messageId,
@@ -609,86 +601,60 @@ function dingTalkMessage(messageId: string, overrides: Partial<DingTalkMessage> 
     ...overrides,
   }
 }
-function fakeHiFox() {
-  const tasks: TaskReceipt[] = []
-  const statuses = new Map<string, HiFoxTaskStatus>()
-  const comments: (CommentReceipt & { text: string })[] = []
-  const orders: HiFoxWorkOrder[] = []
-  const runs: RunObservation[] = []
-  const gateway = {
-    agents: vi.fn<HiFoxGateway['agents']>(async () => [{ id: 'configured-agent', name: '日志 Agent', status: 'idle' }]),
-    createTask: vi.fn<HiFoxGateway['createTask']>(async input => {
-      const task = { ...input, taskUuid: `task-${tasks.length + 1}` }
-      tasks.push(task)
-      statuses.set(task.taskUuid, { name: '待开始', category: 'unstarted' })
-      return task
-    }),
-    findTasks: vi.fn<HiFoxGateway['findTasks']>(async (space, marker) => tasks.filter(item => item.space === space && item.marker === marker)),
-    taskStatus: vi.fn<HiFoxGateway['taskStatus']>(async taskUuid => statuses.get(taskUuid)!),
-    setTaskStatus: vi.fn<HiFoxGateway['setTaskStatus']>(async (taskUuid, category) => {
-      const current = statuses.get(taskUuid)!
-      if (terminalTask(current)) return current
-      const status = { category, name: { started: '进行中', completed: '已完成', canceled: '已取消' }[category] }
-      statuses.set(taskUuid, status)
-      return status
-    }),
-    comment: vi.fn<HiFoxGateway['comment']>(async input => {
-      const comment = { ...input, commentId: `comment-${comments.length + 1}` }
-      comments.push(comment)
-      return comment
-    }),
-    findComments: vi.fn<HiFoxGateway['findComments']>(async (taskUuid, marker) => comments.filter(item => item.taskUuid === taskUuid && item.marker === marker)),
-    summon: vi.fn<HiFoxGateway['summon']>(async ({ agent, work }) => {
-      orders.push(work)
-      const run: RunObservation = {
-        taskUuid: work.taskUuid, conversationId: `conversation-${runs.length + 1}`, runId: `run-${runs.length + 1}`,
-        launchKey: work.launchKey, launchRevision: work.inputRevision, status: 'running', agentId: agent, computerId: 'computer-1',
+const DIRECT_THREAD = '0b6a8f6e-3c1d-4f7a-9e2b-5d4c3b2a1f00'
+/** Start with direct Codex execution against a stand-in Bridge whose dispatched turn keeps running. */
+async function startDirect(machine: Partial<Machine> = {}): Promise<string> {
+  const root = join(realpathSync(directory), 'coding')
+  const workspace = join(root, 'fixture')
+  mkdirSync(workspace, { recursive: true })
+  const launcher = join(directory, 'codex-direct.mjs')
+  const calls = join(directory, 'codex-direct-calls.jsonl')
+  writeFileSync(launcher, `
+    import { appendFileSync, readFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const calls = ${JSON.stringify(calls)}
+    const workspace = ${JSON.stringify(workspace)}
+    const threadId = ${JSON.stringify(DIRECT_THREAD)}
+    const result = (id, value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: value }) + '\\n')
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line)
+      if (method === 'initialize') {
+        result(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } })
+        continue
       }
-      runs.push(run)
-      return run
-    }),
-    runs: vi.fn<HiFoxGateway['runs']>(async taskUuid => runs.filter(item => item.taskUuid === taskUuid)),
-    run: vi.fn<HiFoxGateway['run']>(async receipt => runs.find(item => item.runId === receipt.runId)),
-    taskRun: vi.fn<NonNullable<HiFoxGateway['taskRun']>>(async () => undefined),
-  }
-  const sendDingTalk = vi.fn<HiFoxPilot['sendDingTalk']>(async () => 'sent')
-  const pilot: HiFoxPilot = {
-    scope: { conversationId: 'pilot-chat', space: 'space-test' },
-    gateway, sendDingTalk,
-  }
-  const finish = (index: number, overrides = {}) => {
-    const order = orders[index]!
-    Object.assign(runs[index]!, {
-      status: 'completed',
-      report: { taskUuid: order.taskUuid, launchKey: order.launchKey, inputRevision: order.inputRevision,
-        outcome: 'completed', summary: '已定位具体缺项，见工单记录 evidence-01', ...overrides },
-    })
-  }
-  return { pilot, gateway, tasks, statuses, comments, runs, orders, finish, sendDingTalk }
-}
-async function startPilot(pilot: HiFoxPilot): Promise<void> {
-  await restart({}, {}, pilot)
+      if (method !== 'tools/call') continue
+      const { name, arguments: args } = params
+      let value
+      if (name === 'list_codex_projects') value = { projects: [{ path: workspace, label: 'Fixture' }] }
+      if (name === 'start_codex_thread' || name === 'send_to_codex_thread') {
+        appendFileSync(calls, JSON.stringify({ prompt: args.prompt }) + '\\n')
+        value = { threadId, deliveryId: threadId, deliveryStatus: 'accepted' }
+      }
+      if (name === 'read_codex_thread') {
+        let requests = []
+        try { requests = readFileSync(calls, 'utf8').trim().split('\\n').map(JSON.parse) } catch {}
+        value = { thread: { id: threadId, hostId: 'local', cwd: workspace, status: { type: 'active' } },
+          turns: requests.map(({ prompt }, i) => ({ id: 'turn-' + i, status: 'inProgress',
+            items: [{ type: 'userMessage', content: [{ text: prompt }] }] })) }
+      }
+      result(id, { content: [], structuredContent: value })
+    }
+  `)
+  await restart({ ...machine, codexExecutor: { node: process.execPath, launcher, workspaces: [root],
+    dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
-  runtime.sources.register(feishuKind)
+  return workspace
 }
-async function acceptPilot(message = dingTalkMessage('original'), title = '测试环境排障'): Promise<string> {
+async function acceptDirect(workspace: string, message = dingTalkMessage('original'), title = '测试环境排障'): Promise<string> {
   expect(runtime.receiveDingTalk(message)).toBe('stored')
   await runtime.idle()
   const triggerId = key('dingtalk', message.conversationId, message.messageId)
-  const result = await route({ kind: 'accept', trigger_id: triggerId, hifox_agent_id: 'configured-agent', hifox_agent_reason: '日志排查', title, acknowledgement: '收到，核对该请求的测试日志。' })
+  const result = await route({ kind: 'accept', trigger_id: triggerId, codex_workspace: workspace, title,
+    acknowledgement: '收到，核对该请求的测试日志。' })
   const ticketId = (result.ticket as { ticket_id: string }).ticket_id
-  expect(runtime.store.tickets.get(ticketId)?.executionTarget).toBe('hifox')
+  expect(runtime.store.tickets.get(ticketId)?.executionTarget).toBe('codex')
   return ticketId
 }
-async function advancePilot(): Promise<void> {
-  runtime.store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'hifox'").run()
-  await runtime.pump()
-  await runtime.idle()
-}
-const lastPilotReport = (ticketId: string) => runtime.store.tickets.get(ticketId)?.assignments.at(-1)?.report
-const hasPythonBridgeRuntime = typeof process.getuid === 'function'
-  && spawnSync('python3', ['-B', '-c', 'import sys; raise SystemExit(sys.version_info < (3, 9))']).status === 0
-
 it('archives only settled internal SuperAgent review sessions while preserving user histories', async () => {
   const ctx = new Context()
   const background = new ReviewAgent(ctx, directory, new AbortController().signal)
@@ -860,7 +826,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(runtime.store.tickets.get(ticketId)).toMatchObject({ executionTarget: 'codex',
     assignments: [{ report: { state: 'review', summary: expect.stringContaining('验收检查已运行，等待确认目标环境结果。') } }] })
   expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
-  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({ hifox: null, codex: { workspace, threadId, turnId: 'turn-0', state: 'review' } })
+  expect((await api('GET', `tickets/${ticketId}`)).body).toMatchObject({ codex: { workspace, threadId, turnId: 'turn-0', state: 'review' } })
   const legacy = runtime.store.tickets.get(ticketId)!
   legacy.assignments[0]!.report!.state = 'blocked'
   runtime.store.tickets.save(legacy)
@@ -1147,10 +1113,8 @@ it('moves a legacy daytime review to the next 02:00 slot on first startup', asyn
 })
 
 it('shows the SQLite ticket note on the overview without an Obsidian vault', async () => {
-  const remote = fakeHiFox()
-  await restart({}, {}, remote.pilot)
-  await runtime.ready
-  const ticketId = await acceptPilot()
+  const workspace = await startDirect()
+  const ticketId = await acceptDirect(workspace)
   expect((await api('GET', 'overview')).body).toMatchObject({
     ticketNotes: [{ id: ticketId, title: '测试环境排障', sources: [{ source: 'DingTalk', reference: 'original' }] }],
   })
@@ -1158,26 +1122,22 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
   expect(legacy.list().filter(item => item.ticketId === ticketId)).toHaveLength(1)
 })
 
-describe('DingTalk HiFox pilot', () => {
+describe('DingTalk with direct Codex execution', () => {
   it('uses a dedicated Obsidian vault for verified long-term recall', async () => {
     const vault = join(directory, 'memory-vault')
     for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
     writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
-    const remote = fakeHiFox()
-    await restart({ memoryVaultPath: vault }, {}, remote.pilot)
-    await runtime.ready
-    const ticketId = await acceptPilot()
+    const workspace = await startDirect({ memoryVaultPath: vault })
+    const ticketId = await acceptDirect(workspace)
     const lesson = { stages: ['verification'], trigger: '恢复与修复', conditions: ['同时要求两个结果'],
       action: '分别收集恢复与修复的证据', verify: '两份证据均匹配当前输入' }
     const remember = () => runTool(runtime.masterId, 'orchestrator_memory_remember', { ticket_id: ticketId, lesson })
     await expect(remember()).rejects.toThrow('completed ticket')
 
-    await restart({ memoryVaultPath: vault }, {}, remote.pilot)
-    await runtime.ready
-    remote.finish(0)
-    await advancePilot()
+    runtime.engine.report(ticketId, { state: 'ready', summary: '已定位具体缺项，见工单记录 evidence-01' })
+    runtime.engine.acceptReview(ticketId, Date.parse(runtime.store.tickets.get(ticketId)!.updatedAt))
+    await runtime.idle()
     expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(readdirSync(join(vault, 'short-term'))).toEqual([])
 
     expect(await remember()).toMatchObject({ created: true })
     expect(await remember()).toMatchObject({ created: false })
@@ -1204,7 +1164,6 @@ describe('DingTalk HiFox pilot', () => {
     })
     expect(await search('delegation', '商户进件 H5')).toMatchObject({ projects: [{ id: 'storemate-merchant-entry-h5' }] })
     expect(await search('verification', '商户进件 H5')).toEqual({ entries: [] })
-
   })
 
   it.each([
@@ -1212,748 +1171,53 @@ describe('DingTalk HiFox pilot', () => {
     { paused: true, enabled: true, starts: false },
     { paused: false, enabled: false, starts: false },
   ])('starts the managed listener on startup with paused=$paused and source enabled=$enabled', async ({ paused, enabled, starts }) => {
-    const { pilot } = fakeHiFox()
-    const listener = new DingTalkListener({ cli: process.execPath, profile: 'corp:user' }, pilot.scope,
-      vi.fn(), vi.fn(), vi.fn())
-    const start = vi.spyOn(listener, 'start').mockReturnValue({ state: 'starting' })
-    pilot.createDingTalkListener = () => listener
+    const start = vi.spyOn(DingTalkListener.prototype, 'start').mockReturnValue({ state: 'starting' })
     const settings = runtime.store.settings()
     runtime.store.saveSettings({ ...settings, paused, sources: { ...settings.sources, dingtalk: { enabled, config: {} } } })
-
-    await startPilot(pilot)
-
+    await startDirect()
     expect(start).toHaveBeenCalledTimes(starts ? 1 : 0)
   })
 
-  it('finishes two original cards independently from one local Codex session and preserves the result across restart', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const backend = await acceptPilot(dingTalkMessage('backend'), '后端计算')
-    remote.finish(0, { outcome: 'blocked', summary: '等待项目' })
-    await advancePilot()
-    const client = await acceptPilot(dingTalkMessage('client'), '客户端展示')
-    remote.finish(1, { outcome: 'blocked', summary: '等待项目' })
-    await advancePilot()
-    const delivery = vi.fn(async ({ title }: { title: string }) => ({ threadId: 'same-session', evidenceLines: title === '后端计算' ? [1, 2] : [2, 3],
-      summary: title === '后端计算' ? '接口返回已核验' : 'App 展示和提交已核验' }))
-    const pilot = { ...remote.pilot, codexHistory: { delivery } }
-    for (let pass = 0; pass < 2; pass++) {
-      await restart({}, {}, pilot)
-      await runtime.ready
-      await advancePilot()
-    }
-    expect(remote.statuses.get('task-1')?.category).toBe('completed')
-    expect(remote.statuses.get('task-2')?.category).toBe('completed')
-    expect(remote.comments.filter(row => row.text.includes('已核验')).map(row => [row.taskUuid, row.text.split('\n').at(-1)])).toEqual([
-      ['task-1', '接口返回已核验'], ['task-2', 'App 展示和提交已核验'],
-    ])
-    expect(runtime.store.tickets.get(backend)?.ended?.outcome).toBe('completed')
-    expect(runtime.store.tickets.get(client)?.ended?.outcome).toBe('completed')
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(2)
-    expect(delivery).toHaveBeenCalledTimes(2)
-  })
-
-  it('requires overlap with specific card content when evaluating a Codex session', () => {
-    const project = { id: 'crm-project', name: 'crm-admin', cwd: '/work/crm-admin' }
-    const summary = '检查 CRM 中间件超时。注意下载文件，核对命令与资料。'
-    expect(matchCodexWork('注意下载文件，核对命令和 CRM 资料。', [project],
-      [{ id: 'unrelated', projectId: project.id, title: '排查超时', status: 'active', summary }],
-      'CRM 后台佣金申请列表的 sourceType 必须支持旺宝来源')).toBeUndefined()
-    expect(matchCodexWork('https://app.hifox.com/fshows/task/FSH-9，分支 feature/merchant-scene-voiceover，识别重复画面。', [project],
-      [{ id: 'tax-session', projectId: project.id, title: '测试开票税点', status: 'idle',
-        summary: '新增税点配置。删除重复数据。https://example.test/fshows，feature/merchant-payment。' }],
-      '口播/剪辑优化：视频按关键帧切割、客户端识别空镜调研、新增 featureId 与口播删除')).toBeUndefined()
-  })
-
-  it('links a local session by its original request even when the ticket has no predefined delivery rule', async () => {
-    const home = join(directory, 'local-codex')
-    const project = join(realpathSync(directory), 'crm')
-    const threadId = '4baf40ea-2fb3-4e42-8de6-d22fd3e23d0b'
-    const rollout = join(home, 'sessions', `rollout-${threadId}.jsonl`)
-    mkdirSync(join(home, 'sessions'), { recursive: true })
-    mkdirSync(project)
-    writeFileSync(rollout, JSON.stringify({ type: 'response_item', timestamp: '2026-11-27T04:00:00Z',
-      payload: { type: 'message', role: 'user', content: [{ text: 'CRM 后台佣金申请列表支持按 sourceType 查询旺宝来源' }] } }))
-    const index = new DatabaseSync(join(home, 'state_5.sqlite'))
-    index.exec('CREATE TABLE threads (id, cwd, rollout_path, title, first_user_message, preview, updated_at)')
-    index.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)').run(threadId, project, rollout, '本周迭代', '', '',
-      Date.parse('2026-11-27T04:00:00Z') / 1000)
-    index.close()
-
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const id = await acceptPilot(dingTalkMessage('crm'), 'CRM 后台佣金申请列表 sourceType 写死为付呗，需支持旺宝来源')
-    remote.finish(0, { outcome: 'blocked', summary: '等待项目' })
-    await advancePilot()
-    await startPilot({ ...remote.pilot, codexHistory: localCodexHistory([project], home) })
-    await advancePilot()
-
-    expect((await api('GET', `tickets/${id}`)).body).toMatchObject({
-      hifox: { codexProject: 'crm', codexThreadId: threadId, taskStatus: { category: 'started' } },
-    })
-    expect(lastPilotReport(id)?.state).toBe('blocked')
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-  })
-
-  it('rechecks blocked HiFox cards against Codex work summaries after restart without starting duplicate work', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const id = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '请提供项目。' })
-    await advancePilot()
-    expect(lastPilotReport(id)?.state).toBe('blocked')
-
-    const project = { id: 'tax-project', name: 'tax-app', cwd: '/work/tax-app' }
-    const taskContent = vi.fn(async () => '移动端计算税额，覆盖优惠券、舍入和分摊的组合。')
-    const desktop = {
-      projects: vi.fn(async () => [project]),
-      threads: vi.fn(async () => [{ id: 'already-running', projectId: project.id, title: '迭代开发', status: 'active',
-        summary: '在做本轮迭代。' }]),
-      content: vi.fn(async () => '检查优惠券导致的税额偏差，并为分摊及舍入补齐回归。'),
-      status: vi.fn(async () => 'active'), create: vi.fn(async () => 'duplicate'),
-    }
-    await restart({}, {}, { ...remote.pilot, gateway: { ...remote.gateway, taskContent }, codexDesktop: desktop })
-    await runtime.ready
-    await advancePilot()
-    expect(taskContent).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
-    expect(runtime.hiFox?.status(id)?.codex).toMatchObject({ threadId: 'already-running', project })
-    expect(lastPilotReport(id)?.state).toBe('progress')
-    expect(remote.comments.map(row => row.text).join('\n')).toContain('事项内容吻合')
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(desktop.create).not.toHaveBeenCalled()
-    expect(remote.tasks).toHaveLength(1)
-  })
-
-  it('uses the busy Codex session to find its project, then tracks a new session on the same HiFox card', async () => {
-    const remote = fakeHiFox()
-    const project = { id: 'tax-project', name: 'tax-app', cwd: '/work/tax-app' }
-    const busy = { id: 'busy-thread', title: 'FSH-42 实现税点计算', projectId: project.id, status: 'active' }
-    const desktop = {
-      projects: vi.fn(async () => [project]), threads: vi.fn(async () => [busy]),
-      create: vi.fn(async () => 'new-thread'), status: vi.fn(async () => 'active'),
-    }
-    const pilot = { ...remote.pilot, codexDesktop: desktop }
-    await startPilot(pilot)
-    const ticketId = await acceptPilot(dingTalkMessage('original', { text: 'FSH-42 补上空值校验。' }))
-    await advancePilot()
-    expect(desktop.create).toHaveBeenCalledExactlyOnceWith(project, expect.stringContaining('[DSH '), expect.stringContaining('补上空值校验'), expect.any(AbortSignal))
-    expect(desktop.status).toHaveBeenCalledWith('new-thread', expect.any(AbortSignal))
-    expect(remote.comments.map(row => row.text).join('\n')).toContain('codex://threads/new-thread')
-    expect(remote.gateway.summon).not.toHaveBeenCalled()
-    expect(remote.statuses.get('task-1')?.name).toBe('进行中')
-    await restart({}, {}, pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(desktop.create).toHaveBeenCalledTimes(1)
-    expect(runtime.hiFox?.status(ticketId)?.codex?.threadId).toBe('new-thread')
-    expect(remote.tasks).toHaveLength(1)
-  })
-
-  it('reconciles a lost Codex creation receipt by exact project and name without dispatching again', async () => {
-    const remote = fakeHiFox()
-    const project = { id: 'tax-project', name: 'tax-app', cwd: '/work/tax-app' }
-    const threads: { id: string; projectId: string; title: string; status: string }[] = []
-    const desktop = {
-      projects: vi.fn(async () => [project]), threads: vi.fn(async () => threads),
-      create: vi.fn(async (_project: typeof project, title: string) => {
-        threads.push({ id: 'recovered-thread', projectId: project.id, title, status: 'active' })
-        throw new Error('lost receipt')
-      }),
-      status: vi.fn(async () => 'active'),
-    }
-    const pilot = { ...remote.pilot, codexDesktop: desktop }
-    await startPilot(pilot)
-    const ticketId = await acceptPilot(dingTalkMessage('original', { text: 'tax-app 补上空值校验。' }))
-    expect(runtime.hiFox?.status(ticketId)?.codex?.pending).toBeDefined()
-    await restart({}, {}, pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(runtime.hiFox?.status(ticketId)?.codex?.threadId).toBe('recovered-thread')
-    expect(desktop.create).toHaveBeenCalledTimes(1)
-    expect(remote.gateway.summon).not.toHaveBeenCalled()
-  })
-
-  it('links an idle exact Codex task and leaves conflicting project matches for confirmation', async () => {
-    const remote = fakeHiFox()
-    const project = { id: 'tax-project', name: 'tax-app', cwd: '/work/tax-app' }
-    const other = { id: 'other-project', name: 'other-app', cwd: '/work/other-app' }
-    const desktop = {
-      projects: vi.fn(async () => [project, other]),
-      threads: vi.fn(async () => [{ id: 'original-thread', title: 'FSH-42 实现税点计算', projectId: project.id, status: 'idle' }]),
-      create: vi.fn(async () => 'new-thread'), status: vi.fn(async () => 'idle'),
-    }
-    await startPilot({ ...remote.pilot, codexDesktop: desktop })
-    const linked = await acceptPilot(dingTalkMessage('original', { text: '继续跟进 FSH-42。' }))
-    expect(runtime.hiFox?.status(linked)?.codex?.threadId).toBe('original-thread')
-    const ambiguous = await acceptPilot(dingTalkMessage('another', { text: 'tax-app 和 other-app 的修复，请继续。' }))
-    expect(lastPilotReport(ambiguous)?.summary).toContain('多个可能的 Codex 项目')
-    expect(desktop.create).not.toHaveBeenCalled()
-    expect(remote.gateway.summon).not.toHaveBeenCalled()
-  })
-
-  it('accepts addressed requests across conversations and isolates equal message and quote IDs', async () => {
-    const remote = fakeHiFox()
-    await startPilot({ ...remote.pilot, scope: { space: 'space-test' }, requireTerminalOrigin: true })
+  it('accepts addressed requests across conversations and keeps equal message and quote IDs apart', async () => {
+    const workspace = await startDirect()
     const group = dingTalkMessage('group-root', { senderId: 'new-group-sender' })
-    const ticketId = await acceptPilot(group)
+    const ticketId = await acceptDirect(workspace, group)
     const otherChat = dingTalkMessage('group-root', { conversationId: 'other-room', addressed: 'direct', senderId: 'new-direct-sender' })
     const foreignQuote = dingTalkMessage('other-followup', { conversationId: 'parallel-group', replyToMessageId: group.messageId })
     expect(runtime.receiveDingTalk(otherChat)).toBe('stored')
     expect(runtime.receiveDingTalk(foreignQuote)).toBe('stored')
     await runtime.idle()
     expect(runtime.store.tickets.get(ticketId)?.inputs).toEqual([])
-    expect(remote.orders[0]?.initialClues).toMatchObject([{ conversationId: group.conversationId, messageId: group.messageId }])
     expect(runtime.store.triggers.get(key('dingtalk', 'other-room', group.messageId))?.addressed).toBe('direct')
     expect(runtime.engine.candidate(key('dingtalk', 'other-room', group.messageId))?.strength).toBe('explicit')
-    remote.finish(0)
-    await advancePilot()
-    expect(remote.sendDingTalk).toHaveBeenCalledTimes(1)
-    expect(remote.sendDingTalk.mock.calls[0]?.[0].channel.address)
-      .toEqual({ conversationId: group.conversationId, messageId: group.messageId })
   })
 
-  it('selects a matching Agent using verified DingTalk context and keeps that selection after restart', async () => {
-    const remote = fakeHiFox()
-    const agents = [{ id: 'configured-agent', name: '日志 Agent', status: 'idle' },
-      { id: 'docs-agent', name: '文档 Agent', status: 'idle', skills: ['权限排查'] }]
-    remote.gateway.agents.mockResolvedValue(agents)
-    const readContext = vi.fn<NonNullable<HiFoxPilot['readDingTalkContext']>>(async () => ({
-      quoted_message: { message_id: 'quoted-docs', text: '在线文档访问权限报错，请查原因。' },
-      preceding_messages: [{ message_id: 'nearby-docs', text: '工单涉及知识库的入门文档。' },
-        { message_id: 'unrelated', text: '周末团建' }],
-    }))
-    remote.pilot.readDingTalkContext = readContext
-    await startPilot(remote.pilot)
-    expect(await api('GET', 'hifox/agents')).toEqual({ status: 200, body: { agents } })
-    const message = dingTalkMessage('route-for-docs', { text: '帮忙看下', replyToMessageId: 'quoted-docs' })
-    expect(runtime.receiveDingTalk(message)).toBe('stored')
-    await runtime.idle()
-    const id = key('dingtalk', 'pilot-chat', message.messageId)
-    expect(await runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: id })).toMatchObject({
-      original: { text: '帮忙看下' }, quoted_message: { message_id: 'quoted-docs' },
-    })
-    expect(readContext).toHaveBeenCalledWith({ conversationId: 'pilot-chat', messageId: 'route-for-docs',
-      quotedMessageId: 'quoted-docs', at: from }, expect.any(AbortSignal))
-    expect(await runTool(runtime.masterId, 'orchestrator_hifox_agents', { trigger_id: id }))
-      .toEqual({ space: 'space-test', agents })
-    const item = { kind: 'accept', trigger_id: id, title: '文档权限排查', acknowledgement: '核对在线文档权限错误。',
-      hifox_agent_reason: '直接引用的请求要查文档权限，候选 Agent 有权限排查技能。', note: '涉及知识库的入门文档。' }
-    await expect(route({ ...item, hifox_agent_id: 'unknown-agent' })).rejects.toThrow('unavailable in this Space')
-    expect(remote.tasks).toHaveLength(0)
-    const { ticket } = await route({ ...item, hifox_agent_id: 'docs-agent' })
-    const ticketId = (ticket as { ticket_id: string }).ticket_id
-    expect(remote.gateway.summon).toHaveBeenCalledWith(expect.objectContaining({ agent: 'docs-agent',
-      work: expect.objectContaining({ routingNote: item.note, quotedClue: { conversationId: 'pilot-chat', messageId: 'quoted-docs',
-        text: '在线文档访问权限报错，请查原因。' } }) }), expect.any(AbortSignal))
-    expect(JSON.stringify(remote.orders)).not.toContain('周末团建')
-    await expect(runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: id }))
-      .rejects.toThrow('active, admitted candidate')
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    expect(runtime.store.tickets.get(ticketId)?.hiFoxAgent).toEqual({ space: 'space-test', agentId: 'docs-agent', agentName: '文档 Agent' })
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-  })
-
-  it('records a manual decision when there is no suitable Agent and does not create a ticket', async () => {
-    const remote = fakeHiFox()
-    remote.gateway.agents.mockResolvedValue([])
-    await startPilot(remote.pilot)
-    expect(runtime.receiveDingTalk(dingTalkMessage('manual'))).toBe('stored')
-    await runtime.idle()
-    const id = key('dingtalk', 'pilot-chat', 'manual')
-    expect(await route({ kind: 'manual', trigger_id: id, reason: '没有适合排查权限的 Agent' })).toMatchObject({
-      decision: 'unavailable', reason: '没有适合排查权限的 Agent',
-    })
-    expect(runtime.store.tickets.list()).toHaveLength(0)
-    expect(remote.gateway.createTask).not.toHaveBeenCalled()
-  })
-
-  it('blocks before creating a Task when the selected Agent disappears after acceptance', async () => {
-    const remote = fakeHiFox()
-    remote.gateway.agents.mockResolvedValue([{ id: 'another-agent', name: '另一位 Agent', status: 'idle' }])
-      .mockResolvedValueOnce([{ id: 'configured-agent', name: '原选 Agent', status: 'idle' }])
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    expect(runtime.store.tickets.get(ticketId)?.hiFoxAgent?.agentId).toBe('configured-agent')
-    expect(lastPilotReport(ticketId)?.summary).toContain('原选定的 HiFox Agent')
-    expect(remote.gateway.createTask).not.toHaveBeenCalled()
-    expect(remote.gateway.summon).not.toHaveBeenCalled()
-  })
-
-  it.skipIf(!hasPythonBridgeRuntime)('accepts DWS events from the Python bridge and deduplicates a lost local receipt after the bridge restarts', async () => {
-    const remote = fakeHiFox()
-    const endpoint = join(directory, 'ding.sock')
-    expect(existsSync(endpoint)).toBe(false)
-    await startPilot({ ...remote.pilot, dingTalkSocket: true })
-    expect(existsSync(endpoint)).toBe(true)
-    const listener = fileURLToPath(new URL('../scripts/dingtalk-listener.py', import.meta.url))
-    const events = [
-      {
-        type: 'user_im_message_receive_at', conversation_id: 'pilot-chat', message_id: 'socket-root',
-        sender: 'Display name cannot grant access', sender_open_dingtalk_id: 'pilot-alice',
-        create_time: String(Date.parse(from)),
-        content: '请查资料不完整的原因。',
-      },
-      {
-        type: 'user_im_message_receive_at', conversation_id: 'pilot-chat', message_id: 'socket-followup',
-        sender_open_dingtalk_id: 'pilot-bob', content: '追加线索',
-        create_time: Date.parse(to) / 1000, quoted_message: { conversation_id: 'pilot-chat', message_id: 'socket-root' },
-      },
-    ]
-    const bridge = `import json, pathlib, runpy, sys
-script, state, endpoint, events, stage = sys.argv[1:]
-bridge = runpy.run_path(script)
-db = bridge["connect_db"](pathlib.Path(state))
-pilot = bridge["Pilot"]("pilot-chat", pathlib.Path(endpoint))
-for event in json.loads(events):
-    bridge["enqueue"](db, json.dumps(event), pilot)
-if stage == "lost":
-    def lose_ack(address, payload):
-        bridge["socket_delivery"](address, payload)
-        raise bridge["Retry"]("test_lost_ack")
-    bridge["dispatch_pilot"](db, lose_ack, clock=lambda: 10)
-else:
-    bridge["dispatch_pilot"](db, clock=lambda: 100)
-    bridge["dispatch_pilot"](db, clock=lambda: 100)
-db.close()
-`
-    const python = (stage: string) => promisify(execFile)('python3', [
-      '-B', '-c', bridge, listener, directory, endpoint, JSON.stringify(events), stage,
-    ], { timeout: 5000 })
-    const id = key('dingtalk', 'pilot-chat', 'socket-root')
-    await python('lost')
-    await runtime.idle()
-    expect(runtime.store.triggers.get(id)).toMatchObject({ actor: { id: 'pilot-alice' }, at: from })
-    const accepted = await route({ kind: 'accept', trigger_id: id, hifox_agent_id: 'configured-agent', hifox_agent_reason: '日志排查', title: '测试请求', acknowledgement: '收到，核对测试日志。' })
-    const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
-    expect(remote.orders).toHaveLength(1)
-
-    await python('restarted')
-    await runtime.idle()
-    const followup = key('dingtalk', 'pilot-chat', 'socket-followup')
-    expect(runtime.store.triggers.disposition(followup)).toMatchObject({ fanout: [ticketId] })
-    expect(runtime.store.tickets.list()).toHaveLength(1)
-    expect(remote.orders).toHaveLength(1)
-    const inbox = new DatabaseSync(join(directory, 'messages.sqlite3'), { readOnly: true })
-    try {
-      expect(inbox.prepare('SELECT state, route, payload FROM intake ORDER BY rowid').all()).toEqual([
-        { state: 'pilot_delivered', route: 'pilot', payload: null }, { state: 'pilot_delivered', route: 'pilot', payload: null },
-      ])
-    } finally { inbox.close() }
-    await runtime.stop()
-    expect(existsSync(endpoint)).toBe(false)
-  })
-
-  it('preserves a filtered decision when the bridge repeats a message after receiving no reply', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
+  it('preserves a filtered decision when the listener repeats a message', async () => {
+    await startDirect()
     const settings = runtime.store.settings()
     runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, dingtalk: { enabled: false, config: {} } } })
     const event = dingTalkMessage('filtered')
     expect(runtime.receiveDingTalk(event)).toBe('filtered')
     runtime.store.saveSettings(settings)
     expect(runtime.receiveDingTalk(event)).toBe('filtered')
-    expect(remote.orders).toHaveLength(0)
+    expect(runtime.store.tickets.list()).toEqual([])
   })
 
-  it('deduplicates, keeps verified same-thread replies on the original card, and rejects a stale Run result', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    expect(runtime.receiveDingTalk(dingTalkMessage('original'))).toBe('duplicate')
-    expect(runtime.receiveDingTalk(dingTalkMessage('foreign', { conversationId: 'other-room' }))).toEqual({ manual: 'outside_pilot' })
-    expect(runtime.receiveDingTalk(dingTalkMessage('unrelated', { replyToMessageId: 'untracked' }))).toBe('stored')
-    const unrelatedId = key('dingtalk', 'pilot-chat', 'unrelated')
-    const original = runtime.store.triggers.get(key('dingtalk', 'pilot-chat', 'original'))!
-    const unrelated = runtime.store.triggers.get(unrelatedId)!
-    expect(unrelated.threads).not.toEqual(original.threads)
-    expect(unrelated.meta).toMatchObject({ quotedMessageId: 'untracked', threadRootId: 'unrelated' })
-    expect(unrelated.meta).not.toHaveProperty('replyToMessageId')
-    await expect(route({ kind: 'attach', trigger_id: unrelatedId, ticket_id: ticketId })).rejects.toThrow('verified message thread')
-    expect(runtime.receiveDingTalk(dingTalkMessage('clue', {
-      senderId: 'pilot-bob', replyToMessageId: 'original', addressed: undefined, text: '补充线索',
-    }))).toBe('stored')
-    await runtime.idle()
-    expect(runtime.store.tickets.list()).toHaveLength(1)
-    expect(remote.tasks).toHaveLength(1)
-    expect(remote.orders).toHaveLength(1)
-    expect(remote.comments).toEqual([expect.objectContaining({ taskUuid: remote.tasks[0]!.taskUuid, text: expect.stringContaining('补充线索') })])
-    expect(runtime.store.triggers.disposition(key('dingtalk', 'pilot-chat', 'clue'))?.evalId).toBeUndefined()
-    expect(agents.has(`worker-${ticketId}`)).toBe(false)
-
-    remote.finish(0)
-    await advancePilot()
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'blocked', summary: expect.stringContaining('输入版本') })
-
-    runtime.engine.retryTicket(ticketId)
-    await runtime.idle()
-    expect(remote.tasks).toHaveLength(1)
-    expect(remote.orders).toHaveLength(2)
-    expect(remote.orders[1]!.inputRevision).not.toBe(remote.orders[0]!.inputRevision)
-    expect(remote.orders[1]!.taskUuid).toBe(remote.orders[0]!.taskUuid)
-    remote.finish(1)
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'ready', summary: expect.stringContaining('已定位具体缺项') })
-    const resultReplies = () => remote.sendDingTalk.mock.calls.filter(([reply]) => reply.kind === 'reply' && reply.text.includes('evidence-01'))
-    expect(resultReplies()).toHaveLength(1)
-    const duplicate = { purpose: 'result', text: '再次发送结果 evidence-01' }
-    await expect(runTool(runtime.masterId, 'orchestrator_reply', { ...duplicate, ticket_id: ticketId })).rejects.toThrow('HiFox executor')
-    await expect(runTool(runtime.masterId, 'orchestrator_reply', { ...duplicate, trigger_id: key('dingtalk', 'pilot-chat', 'original') }))
-      .rejects.toThrow('HiFox executor')
-    expect(resultReplies()).toHaveLength(1)
-    expect(remote.comments.some(comment => comment.text.includes('已定位具体缺项'))).toBe(true)
-    expect(remote.orders[1]?.initialClues.map(clue => clue.text)).toEqual(['请查资料不完整的原因。', '补充线索'])
-
-    expect(() => runtime.receive(feishu('11', '@bot 修一下回归'))).toThrow('Feishu source has been removed')
-    expect(controller.create.mock.calls.map(([request]) => request.sessionId)).toEqual([runtime.masterId])
-
-  })
-
-  it('reopens the persisted HiFox card and polls the same in-flight Run without dispatching again', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    const original = remote.runs[0]!
-    const assignment = runtime.store.tickets.get(ticketId)?.assignments[0]
-    expect(assignment?.state).toBe('running')
-    expect(runtime.executor.activeCount()).toBe(1)
-    remote.gateway.run.mockClear()
-
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.assignments[0]).toMatchObject({ id: assignment!.id, state: 'running' })
-    expect(runtime.hiFox?.status(ticketId)?.taskUuid).toBe(original.taskUuid)
-    expect(remote.gateway.run).toHaveBeenCalledWith(expect.objectContaining({
-      taskUuid: original.taskUuid, conversationId: original.conversationId, runId: original.runId,
-    }), expect.any(AbortSignal))
-
-    remote.finish(0)
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(remote.gateway.createTask).toHaveBeenCalledTimes(1)
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(runtime.executor.activeCount()).toBe(0)
-  })
-
-  it('reconciles lost card, summon, and writeback receipts without resending across restart', async () => {
-    const remote = fakeHiFox()
-    const create = remote.gateway.createTask.getMockImplementation()!
-    const summon = remote.gateway.summon.getMockImplementation()!
-    const comment = remote.gateway.comment.getMockImplementation()!
-    remote.gateway.createTask.mockImplementationOnce(async (...args) => { await create(...args); throw new Error('lost create reply') })
-    remote.gateway.summon.mockImplementationOnce(async (...args) => { await summon(...args); throw new Error('lost summon reply') })
-    remote.gateway.comment.mockImplementationOnce(async (...args) => { await comment(...args); throw new Error('lost comment reply') })
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    expect(remote.tasks).toHaveLength(1)
-    expect(remote.orders).toHaveLength(0)
-    await advancePilot()
-    expect(remote.orders).toHaveLength(1)
-    const assignmentId = runtime.store.tickets.get(ticketId)?.assignments[0]!.id
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.assignments[0]).toMatchObject({ id: assignmentId, state: 'running' })
-    remote.finish(0)
-    await advancePilot()
-    expect(remote.comments).toHaveLength(1)
-    expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(remote.gateway.createTask).toHaveBeenCalledTimes(1)
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(remote.gateway.comment).toHaveBeenCalledTimes(1)
-  })
-
-  it('keeps a lost summon reserved when queries return no match, including after manual ticket retry', async () => {
-    const remote = fakeHiFox()
-    remote.pilot.reconcileMs = 1
-    remote.gateway.summon.mockRejectedValueOnce(new Error('transport lost after write'))
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    await new Promise(resolve => setTimeout(resolve, 5))
-    await advancePilot()
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'blocked', summary: expect.stringContaining('人工核对') })
-    const retry = runtime.engine.retryTicket(ticketId)
-    await runtime.idle()
-    expect(retry.assignments).toHaveLength(2)
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-  })
-
-  it('keeps an out-of-run or malformed report local without emitting a terminal reply', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0, { launchKey: 'foreign' })
-    await advancePilot()
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'blocked', summary: expect.stringContaining('派工记录不一致') })
-    expect(remote.sendDingTalk.mock.calls.some(([reply]) => reply.hiFoxTerminal)).toBe(false)
-  })
-
-  it('delivers a verified agent blocker once and quotes the exact DingTalk origin', async () => {
-    const remote = fakeHiFox()
-    await startPilot({ ...remote.pilot, requireTerminalOrigin: true })
-    const ticketId = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '缺少附件截图。' })
-    await advancePilot()
-    await runtime.sendReplies()
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'blocked', summary: '缺少附件截图。' })
-    expect(remote.sendDingTalk).toHaveBeenCalledTimes(1)
-    expect(remote.sendDingTalk).toHaveBeenCalledWith(expect.objectContaining({
-      hiFoxTerminal: true, id: key('hifox-terminal', ticketId),
-      channel: expect.objectContaining({ address: { conversationId: 'pilot-chat', messageId: 'original' } }),
-    }))
-  })
-
-  it('clears a HiFox Task polling alert on a healthy check and keeps watching the blocked ticket', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '等待补充。' })
-    await advancePilot()
-
-    remote.gateway.taskRun.mockRejectedValue(new DOMException('The operation was aborted', 'AbortError'))
-    for (let attempt = 0; attempt < 3; attempt++) await advancePilot()
-    expect(runtime.health.hifox).toMatchObject({ state: 'error', detail: expect.stringContaining('AbortError') })
-
-    remote.gateway.taskRun.mockResolvedValue(undefined)
-    await advancePilot()
-    expect(runtime.health.hifox).toMatchObject({ state: 'ready', detail: expect.stringContaining('1 waiting') })
-    expect(runtime.effects.pending('hifox', ticketId)).toBe(true)
-    expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-
-    remote.gateway.taskRun.mockRejectedValue(new DOMException('The operation was aborted', 'AbortError'))
-    await advancePilot()
-    expect(runtime.health.hifox).toMatchObject({ state: 'ready' })
-    await advancePilot()
-    await advancePilot()
-    expect(runtime.health.hifox).toMatchObject({ state: 'error' })
-  })
-
-  it('follows the same HiFox Task after a blocked Run and accepts a verified continuation after restart', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '需要在原会话补充信息。' })
-    await advancePilot()
-    expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-    expect(remote.statuses.get('task-1')?.name).toBe('进行中')
-    expect(runtime.effects.pending('hifox', ticketId)).toBe(true)
-
-    const original = remote.runs[0]!
-    const next = { ...original, runId: 'continued-in-hifox', status: 'completed' as const,
-      report: { ...(original.report as object), outcome: 'completed', summary: '已使用补充信息完成。' } }
-    remote.gateway.taskRun.mockResolvedValue({ ...next, conversationId: 'different-conversation' })
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-
-    remote.gateway.taskRun.mockResolvedValue(next)
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'ready', summary: '已使用补充信息完成。' })
-    expect(remote.statuses.get('task-1')?.name).toBe('已完成')
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(remote.comments.filter(row => row.text.includes('已使用补充信息完成。'))).toHaveLength(1)
-    expect(runtime.effects.pending('hifox', ticketId)).toBe(false)
-  })
-
-  it('writes a new note on the original HiFox card and continues once after its blocked Run', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '缺少目标仓库。' })
-    await advancePilot()
-
-    const note = '目标仓库为 gateway，仓库修改授权待确认。'
-    const original = remote.runs[0]!
-    remote.runs.push({ ...original, runId: 'active-followup', status: 'running' })
-    runtime.engine.note(ticketId, note)
-    await advancePilot()
-    expect(remote.comments.filter(row => row.text.includes(note)).map(row => row.taskUuid)).toEqual(['task-1'])
-    expect(runtime.store.tickets.get(ticketId)?.undelivered).toEqual([])
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-
-    remote.runs.pop()
-    await startPilot(remote.pilot)
-    await advancePilot()
-    expect(remote.orders).toHaveLength(2)
-    expect(remote.orders[1]).toMatchObject({ taskUuid: 'task-1', supplementalNotes: [note] })
-    expect(remote.orders[1]?.inputRevision).not.toBe(remote.orders[0]?.inputRevision)
-    expect(runtime.store.tickets.get(ticketId)?.attention).toBeUndefined()
-
-    remote.finish(1, { outcome: 'blocked', summary: '仍缺修改授权。' })
-    await advancePilot()
-    await startPilot(remote.pilot)
-    await advancePilot()
-    expect(remote.tasks).toHaveLength(1)
-    expect(remote.comments.filter(row => row.text.includes(note))).toHaveLength(1)
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(2)
-    expect(lastPilotReport(ticketId)).toMatchObject({ state: 'blocked', summary: '仍缺修改授权。' })
-  })
-
-  it.each([false, true])('sends one DSH clarification and resumes the same card after the operator replies (lost receipt: %s)', async lost => {
-    const remote = fakeHiFox()
-    const group = 'clarification-group'
-    const sent = { messageId: 'dsh-question', senderId: 'operator', conversationId: group, text: '' }
-    const answer = { messageId: 'answer', senderId: 'operator', conversationId: group, text: '仓库是 gateway。',
-      quotedMessage: { messageId: sent.messageId, conversationId: group } }
-    const other = { ...answer, senderId: 'someone-else', messageId: 'other' }
-    const send = vi.fn(async (_id: string, text: string) => {
-      sent.text = text
-      if (lost) throw new Error('Receipt lost after sending')
-      return 'send-task'
-    })
-    const replies = vi.fn(async () => lost && sent.text ? [sent, other] : [other])
-    const pilot = { ...remote.pilot, clarifications: { group, responder: sent.senderId, send, confirm: vi.fn(async () => sent), replies } }
-    const poll = async () => {
-      runtime.store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'dingtalk-clarifications'").run()
-      await runtime.pump()
-      await runtime.idle()
-    }
-    await startPilot(pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0, { outcome: 'blocked', summary: '请确认目标仓库。' })
-    await advancePilot()
-    await poll()
-    await poll()
-    expect(send).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('请确认目标仓库。'))
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(runtime.store.tickets.get(ticketId)?.inputs.filter(input => input.kind === 'note')).toHaveLength(0)
-    expect(remote.sendDingTalk.mock.calls.some(([reply]) => reply.text.includes('请确认目标仓库。'))).toBe(false)
-
-    replies.mockResolvedValue([other, answer, answer])
-    await startPilot(pilot)
-    await poll()
-    await advancePilot()
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(remote.orders).toHaveLength(2)
-    expect(remote.orders[1]).toMatchObject({ taskUuid: 'task-1', supplementalNotes: ['工单联系人在钉钉澄清群回复：仓库是 gateway。'] })
-    expect(remote.comments.filter(row => row.text.includes(answer.text)).map(row => row.taskUuid)).toEqual(['task-1'])
-  })
-
-  it.each([['已完成', 'completed'], ['已取消', 'cancelled'], ['存在重复', 'duplicate']])(
-    'stops Task follow-up on %s and preserves the last verified Run report across restart', async (name, category) => {
-      const remote = fakeHiFox()
-      await startPilot(remote.pilot)
-      const ticketId = await acceptPilot()
-      remote.finish(0, { outcome: 'blocked', summary: '等待补充信息。' })
-      await advancePilot()
-      const status = { name, category }
-      remote.statuses.set('task-1', status)
-      remote.gateway.taskRun.mockClear()
-      await advancePilot()
-      expect(runtime.hiFox?.status(ticketId)?.taskStatus).toEqual(status)
-      expect(runtime.store.tickets.get(ticketId)?.ended?.reason).toContain(name)
-      expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-      expect(runtime.effects.pending('hifox', ticketId)).toBe(false)
-      await restart({}, {}, remote.pilot)
-      await runtime.ready
-      await advancePilot()
-      expect(remote.gateway.taskRun).not.toHaveBeenCalled()
-      expect(remote.gateway.setTaskStatus.mock.calls.map(([, target]) => target)).toEqual(['started'])
-    },
-  )
-
-  it('retries confirmed completion after a lost status write receipt without repeating the result', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.gateway.setTaskStatus.mockImplementationOnce(async () => {
-      remote.statuses.set('task-1', { name: '已完成', category: 'completed' })
-      throw new Error('lost status receipt')
-    })
-    remote.finish(0)
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
-    expect(runtime.effects.pending('hifox', ticketId)).toBe(true)
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(runtime.hiFox?.status(ticketId)?.taskStatus?.name).toBe('已完成')
-    expect(runtime.effects.pending('hifox', ticketId)).toBe(false)
-    expect(remote.comments).toHaveLength(1)
-  })
-
-  it('preserves an earlier pilot ticket and observes its Run without retrying the old work order', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    const origin = runtime.store.triggers.get(key('dingtalk', 'pilot-chat', 'original'))!
-    const { threadRootId: _removed, ...historical } = origin.meta
-    runtime.store.triggers.save({ ...origin, meta: { ...historical, request: { requestId: 'old-001' } } })
-    const { hiFoxAgent: _oldAgent, ...oldTicket } = runtime.store.tickets.get(ticketId)!
-    runtime.store.tickets.save(oldTicket)
-    const binding = runtime.hiFox?.status(ticketId)
-    runtime.store.db.prepare("UPDATE kv SET value = ? WHERE key = ?")
-      .run(JSON.stringify({ ...binding, scope: 'previous-contract' }), 'hifox-binding:' + ticketId)
-    await restart({}, {}, remote.pilot)
-    await runtime.ready
-    await advancePilot()
-    expect(lastPilotReport(ticketId)?.summary).toContain('还未核实终止')
-    remote.finish(0)
-    await advancePilot()
-    expect(lastPilotReport(ticketId)?.summary).toContain('保留原记录')
-    expect(runtime.hiFox?.status(ticketId)?.taskUuid).toBe(binding?.taskUuid)
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(remote.gateway.comment).not.toHaveBeenCalled()
-  })
-
-  it('does not report ready for an earlier input version when its result comment was already in flight', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const ticketId = await acceptPilot()
-    remote.finish(0)
-    const comment = remote.gateway.comment.getMockImplementation()!
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    remote.gateway.comment.mockImplementationOnce(async (...args) => {
-      const receipt = await comment(...args)
-      entered.resolve()
-      await release.promise
-      return receipt
-    })
-    const verifying = advancePilot()
-    await entered.promise
-    expect(runtime.receiveDingTalk(dingTalkMessage('clue', { replyToMessageId: 'original' }))).toBe('stored')
-    release.resolve()
-    await verifying
-    await advancePilot()
-    expect(runtime.store.tickets.get(ticketId)?.ended).toBeUndefined()
-    expect(lastPilotReport(ticketId)?.state).toBe('blocked')
-    expect(remote.comments[0]!.text).toContain(remote.orders[0]!.inputRevision)
-    expect(remote.sendDingTalk.mock.calls.some(([reply]) => reply.text.includes('已定位具体缺项'))).toBe(false)
-  })
-
-  it('reconciles an in-flight summon after stop without writing back or launching more work', async () => {
-    const remote = fakeHiFox()
-    await startPilot(remote.pilot)
-    const summon = remote.gateway.summon.getMockImplementation()!
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    remote.gateway.summon.mockImplementationOnce(async (...args) => {
-      const receipt = await summon(...args)
-      entered.resolve()
-      await release.promise
-      return receipt
-    })
-    const accepted = acceptPilot()
-    await entered.promise
-    const { id } = runtime.store.tickets.list()[0]!
-    runtime.engine.stopTicket(id)
-    release.resolve()
-    expect(await accepted).toBe(id)
-    expect(runtime.hiFox?.status(id)?.issue).toContain('确认停止 Run')
-    expect(remote.statuses.get('task-1')?.name).toBe('已取消')
-    remote.finish(0)
-    await advancePilot()
-    expect(runtime.store.tickets.get(id)?.ended?.by).toBe('human')
-    expect(remote.gateway.summon).toHaveBeenCalledTimes(1)
-    expect(remote.comments).toHaveLength(0)
-    expect(remote.gateway.taskRun).not.toHaveBeenCalled()
+  it('ends a retired HiFox ticket on startup and keeps a reply to it from reopening it', async () => {
+    const at = '2026-11-28T00:00:00.000Z'
+    const actor = { source: 'dingtalk', id: 'pilot-alice' }
+    const channel = { source: 'dingtalk', thread: 'dingtalk:legacy-thread', address: { conversationId: 'pilot-chat', messageId: 'legacy' } }
+    runtime.store.threads.save({ key: channel.thread, ref: { source: 'dingtalk', id: 'legacy-thread' }, createdAt: at,
+      subscriptions: ['legacy'], pending: [], correlated: [], meta: {} })
+    runtime.store.tickets.save(({ id: 'legacy', title: '旧卡', decisionId: 'legacy', createdAt: at, updatedAt: at, channels: [channel],
+      origin: { triggerId: 'legacy', triggerIds: ['legacy'] },
+      mandate: { actor, basis: { via: 'listed' }, strength: 'explicit', scope: '旧卡', policyVersion: 'v' },
+      inputs: [], undelivered: [], assignments: [{ id: 'legacy-a', createdAt: at, state: 'running', startedAt: at }],
+      executionTarget: 'hifox', hiFoxAgent: { space: 'space', agentId: 'agent' } }) as never)
+    await startDirect()
+    expect(runtime.store.tickets.get('legacy')).toMatchObject({ ended: { outcome: 'stopped' }, assignments: [{ state: 'ended' }] })
+    expect(runtime.store.tickets.get('legacy')).not.toHaveProperty('executionTarget')
+    expect(runtime.store.threads.get(channel.thread)?.subscriptions).toEqual([])
+    expect((await api('GET', 'tickets/legacy')).body).not.toHaveProperty('hifox')
   })
 })

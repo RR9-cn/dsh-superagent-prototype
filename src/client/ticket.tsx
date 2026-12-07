@@ -176,22 +176,8 @@ export function TicketPage({ id }: { id: string }) {
         ...(data.codex.threadId ? [[t('codexThread'), <ExternalLink href={`codex://threads/${data.codex.threadId}`}>
           <span className="dt-mono">{data.codex.threadId}</span></ExternalLink>] as [string, ReactNode]] : []),
         ...(data.codex.turnId ? [[t('codexTurn'), <span className="dt-mono">{data.codex.turnId}</span>] as [string, ReactNode]] : []),
-        [t('hifoxState'), t(`codexState.${data.codex.state}`)],
+        [t('executionState'), t(`codexState.${data.codex.state}`)],
       ]} />
-    </Section>}
-    {data.hifox && <Section title="HiFox">
-      <KeyValues rows={[
-        ...(data.hifox.agentId ? [[t('hifoxAssignedAgent'), <span title={data.hifox.agentId}>
-          {data.hifox.agentName ?? data.hifox.agentId}</span>] as [string, ReactNode]] : []),
-        ...(data.hifox.taskUuid ? [[t('hifoxTask'), data.hifox.taskUrl
-          ? <ExternalLink href={data.hifox.taskUrl}><span className="dt-mono">{data.hifox.taskUuid}</span></ExternalLink>
-          : <span className="dt-mono">{data.hifox.taskUuid}</span>] as [string, ReactNode]] : []),
-        ...(data.hifox.taskStatus ? [[t('hifoxTaskStatus'), data.hifox.taskStatus.name] as [string, ReactNode]] : []),
-        ...(data.hifox.runId ? [[t('hifoxRun'), <span className="dt-mono">{data.hifox.runId}</span>] as [string, ReactNode]] : []),
-        ...(data.hifox.codexProject ? [['Codex', <span title={data.hifox.codexThreadId ?? undefined}>
-          {data.hifox.codexProject}{data.hifox.codexThreadId && <> · <span className="dt-mono">{data.hifox.codexThreadId}</span></>}</span>] as [string, ReactNode]] : []),
-      ]} />
-      {!data.hifox.taskUuid && <Hint>{t('hifoxNoTask')}</Hint>}
     </Section>}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>

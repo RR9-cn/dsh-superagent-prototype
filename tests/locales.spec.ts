@@ -27,8 +27,8 @@ it('words a reason by its code with its values, each of a batch, and words a per
 it('names every health entry of dsh-superagent itself, which the overview shows when it fails', () => {
   // Each entry by its writer: dsh-superagent, the model budget retries, every kind of the effect queue, Channel messages, the
   // Executor and the unavailable Evals of the last hour.
-  const entries = { runtime: 0, models: 0, reply: 0, worker: 0, assessment: 0, launch: 0, delivery: 0, hifox: 0, relay: 0,
-    notice: 0, evals: 0, 'obsidian-memory': 0, 'dingtalk-memory-pull': 0, 'dingtalk-memory-review': 0, 'codex-memory-pull': 0, 'matter-memory-project': 0, 'matter-memory-review': 0, 'codex-executor': 0, 'codex-acceptance': 0, 'review-session-archive': 0, 'dingtalk-clarifications': 0, 'gmail-delivery': 0, 'gmail-replies': 0 } satisfies Record<EffectKind | 'runtime' | 'models' | 'reply' | 'worker' | 'evals' | 'obsidian-memory', 0>
+  const entries = { runtime: 0, models: 0, reply: 0, worker: 0, assessment: 0, launch: 0, delivery: 0, relay: 0,
+    notice: 0, evals: 0, 'obsidian-memory': 0, 'dingtalk-memory-pull': 0, 'dingtalk-memory-review': 0, 'codex-memory-pull': 0, 'matter-memory-project': 0, 'matter-memory-review': 0, 'codex-executor': 0, 'codex-acceptance': 0, 'review-session-archive': 0, 'gmail-delivery': 0, 'gmail-replies': 0 } satisfies Record<EffectKind | 'runtime' | 'models' | 'reply' | 'worker' | 'evals' | 'obsidian-memory', 0>
   expect(Object.keys(entries).filter(name => !(`health.${name}` in zh))).toEqual([])
 })
 

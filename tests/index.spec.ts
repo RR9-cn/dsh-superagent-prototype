@@ -1,17 +1,12 @@
 import { expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
-import type { HiFoxPilot } from '../src/executor/hifox-port.ts'
-
-vi.mock('../src/infra/pilot-cli.ts', { spy: true })
-import { pilotCommand } from '../src/infra/pilot-cli.ts'
 
 // Stub Runtime to capture the resolved Machine settings and restart callback.
-const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void; pilot?: HiFoxPilot; detail?: string }[])
+const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   ready = Promise.resolve()
-  constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void,
-    readonly pilot?: HiFoxPilot, readonly detail?: string) { runtimes.push(this) }
+  constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
   configured() { return true }
   async stop() {}
 } }))
@@ -66,17 +61,11 @@ it('refuses keys of the previous configuration before registering anything', asy
   expect(ctx.inject).not.toHaveBeenCalled()
 })
 
-it('mounts the standard HiFox gateway and stopped listener from explicit plugin settings', async () => {
+it('still loads a profile that keeps retired HiFox settings, and mounts nothing for them', async () => {
   const { ctx } = context()
-  await apply(ctx as never, Config({ stateDir: '/srv/state', hiFoxEnabled: true }))
-  expect(runtimes.at(-1)).toMatchObject({ pilot: undefined, detail: expect.stringContaining('Configure the canonical DWS') })
-  await apply(ctx as never, Config({ stateDir: '/srv/state', hiFoxEnabled: true,
-    hiFoxCli: process.execPath, dingTalkCli: process.execPath,
-    hiFoxSpace: 'space-test', hiFoxAgent: 'agent-test',
-    dingTalkConversationId: 'chat-test', dingTalkProfile: 'corp:user',
-  }))
-  const pilot = runtimes.at(-1)?.pilot
-  expect(pilot?.scope).toEqual({ space: 'space-test' })
-  expect(pilotCommand).not.toHaveBeenCalled()
-  expect(pilot?.createDingTalkListener?.(() => 'stored').status()).toEqual({ state: 'stopped' })
+  await apply(ctx as never, Config({ stateDir: '/srv/state', hiFoxEnabled: true, hiFoxCli: 'hifox', hiFoxSpace: 'space-test',
+    hiFoxAgent: 'agent-test', dingTalkConversationId: 'chat-test', dingTalkRepliesEnabled: false }))
+  const { machine } = runtimes.at(-1)!
+  expect(machine).not.toHaveProperty('codexExecutor')
+  expect(Object.keys(machine).some(key => key.toLowerCase().includes('hifox'))).toBe(false)
 })

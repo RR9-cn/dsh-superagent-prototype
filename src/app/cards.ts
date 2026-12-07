@@ -27,7 +27,6 @@ export function ticketCard(ticket: Ticket) {
   const { attention } = ticket
   return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
     ...(ticket.executionTarget ? { execution_target: ticket.executionTarget } : {}),
-    ...(ticket.hiFoxAgent ? { hifox_agent_id: ticket.hiFoxAgent.agentId } : {}),
     ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Superagent",
-    "description": "Turn authorized Feishu and DingTalk requests into tickets, then dispatch work to DSH or HiFox."
+    "description": "Turn authorized DingTalk requests into tickets, then dispatch work to local Codex."
   }
 }

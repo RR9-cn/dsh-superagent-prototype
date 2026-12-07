@@ -28,7 +28,6 @@ The transport rejects longer IM messages, including when technical detail is req
 Chinese uses word segmentation; Markdown link labels and destinations count.
 Do not evade this limit with long compound sentences, semicolon chains, bullet lists or multiple consecutive messages.
 Workers report internally; the orchestrator owns human-facing ticket updates.
-For a ticket with execution_target=hifox, DSH delivers the verified HiFox result or blocker automatically. Use those reports for internal context and do not send a second reply.
 The orchestrator extracts delivery facts and writes a new notification; it must not forward the report or compress it point by point.
-Use the source routing metadata and worker report when replying; for missing technical facts, wait for the verified HiFox report.
+Use the source routing metadata and worker report when replying; for missing technical facts, wait for the verified worker report.
 Use the originating conversation, and keep private material within its authorized audience.

@@ -524,7 +524,7 @@ it('delivers the candidate of an Eval in progress at the upgrade again, so its d
   store.close()
 })
 
-it('upgrades schema 11 by purging Feishu work and retaining the original HiFox dispatch and backoff', () => {
+it('upgrades schema 11 by purging Feishu work and retiring HiFox state while keeping its tickets as history', () => {
   const path = join(directory, 'db.sqlite')
   const old = new Store(path)
   const at = '2026-11-28T00:00:00.000Z'
@@ -534,12 +534,12 @@ it('upgrades schema 11 by purging Feishu work and retaining the original HiFox d
     const channel = { source, thread: `${source}:chat`, address: { messageId: 'msg' } }
     old.triggers.save({ id: source, source, threads: [ref], channel, actor, human: true, at, text: 'Fix it', meta: {} })
     old.threads.save({ key: channel.thread, ref, createdAt: at, subscriptions: [source], pending: [], correlated: [], meta: {} })
-    old.tickets.save({ id: source, title: 'Fix it', decisionId: source, createdAt: at, updatedAt: at,
+    old.tickets.save(({ id: source, title: 'Fix it', decisionId: source, createdAt: at, updatedAt: at,
       channels: [channel], origin: { triggerId: source, triggerIds: [source] },
       mandate: { actor, basis: { via: 'listed' }, strength: 'explicit', scope: 'Fix it', policyVersion: 'v' },
       inputs: [], undelivered: [], assignments: [{ id: `assignment-${source}`, createdAt: at, state: 'running' }],
       ...(source === 'dingtalk' ? { executionTarget: 'hifox', hiFoxAgent: { space: 'space', agentId: 'agent' } } : {}),
-    })
+    }) as never)
     old.db.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?)')
       .run('launch', `assignment-${source}`, JSON.stringify({ ticketId: source }), source === 'feishu' ? 1 : 2, 0, at)
   }
@@ -560,10 +560,44 @@ it('upgrades schema 11 by purging Feishu work and retaining the original HiFox d
   expect(upgraded.threads.get('feishu:chat')).toBeUndefined()
   expect(upgraded.tickets.get('feishu')).toBeUndefined()
   expect(upgraded.settingsHistory()[0]!.settings.sources).toEqual({ dingtalk: { enabled: true, config: {} } })
-  expect(upgraded.tickets.get('dingtalk')?.assignments[0]).toMatchObject({ id: 'assignment-dingtalk', state: 'running' })
-  expect(upgraded.get('hifox-binding:dingtalk')).toEqual(binding)
-  expect(upgraded.get('hifox-active-run')).toMatchObject({ ticketId: 'dingtalk' })
-  expect(upgraded.db.prepare('SELECT kind, key, attempts, due FROM effect').all())
-    .toEqual([{ kind: 'hifox', key: 'dingtalk', attempts: 2, due: 42 }])
+  const retired = upgraded.tickets.get('dingtalk')!
+  expect(retired).not.toHaveProperty('executionTarget')
+  expect(retired).not.toHaveProperty('hiFoxAgent')
+  expect(retired.ended).toMatchObject({ by: 'executor', outcome: 'stopped', reason: 'The HiFox executor was removed.' })
+  expect(retired.assignments[0]).toMatchObject({ id: 'assignment-dingtalk', state: 'ended' })
+  expect(upgraded.threads.get('dingtalk:chat')?.subscriptions).toEqual([])
+  expect(upgraded.get('hifox-binding:dingtalk')).toBeUndefined()
+  expect(upgraded.get('hifox-active-run')).toBeUndefined()
+  expect(upgraded.db.prepare('SELECT kind, key, attempts, due FROM effect').all()).toEqual([])
   upgraded.close()
+})
+
+it('retires HiFox state on a current schema and leaves an already retired store unchanged', () => {
+  const path = join(directory, 'db.sqlite')
+  const old = new Store(path)
+  const at = '2026-11-28T00:00:00.000Z'
+  const actor = { source: 'dingtalk', id: 'alice' }
+  const channel = { source: 'dingtalk', thread: 'dingtalk:chat', address: { messageId: 'msg' } }
+  old.tickets.save(({ id: 'card', title: 'Done', decisionId: 'card', createdAt: at, updatedAt: at, channels: [channel],
+    origin: { triggerId: 'card', triggerIds: ['card'] },
+    mandate: { actor, basis: { via: 'listed' }, strength: 'explicit', scope: 'Done', policyVersion: 'v' },
+    inputs: [], undelivered: [], assignments: [{ id: 'a', createdAt: at, state: 'ended', endedAt: at }],
+    ended: { at, by: 'human', outcome: 'completed' }, executionTarget: 'hifox', hiFoxQuote: { messageId: 'q', text: 'quote' } }) as never)
+  old.set('ding-clarification:card', { sent: true })
+  old.db.prepare('INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('dingtalk-clarifications', 'dingtalk-clarifications', '{}', 1, 0, at)
+  old.close()
+
+  const reopened = new Store(path)
+  const ticket = reopened.tickets.get('card')!
+  expect(ticket).not.toHaveProperty('executionTarget')
+  expect(ticket).not.toHaveProperty('hiFoxQuote')
+  expect(ticket.ended).toEqual({ at, by: 'human', outcome: 'completed' })
+  expect(reopened.get('ding-clarification:card')).toBeUndefined()
+  expect(reopened.db.prepare('SELECT kind FROM effect').all()).toEqual([])
+  const saved = reopened.db.prepare('SELECT value FROM ticket WHERE id = ?').get('card')!.value
+  reopened.close()
+  const again = new Store(path)
+  expect(again.db.prepare('SELECT value FROM ticket WHERE id = ?').get('card')!.value).toBe(saved)
+  again.close()
 })

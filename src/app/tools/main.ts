@@ -17,13 +17,11 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { DINGTALK, dingTalkMeta } from '../../sources/dingtalk.ts'
-import type { HiFoxAgent } from '../../executor/hifox-port.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
-const QuotedMessageSchema = z.object({ message_id: z.string(), text: z.string().trim().min(1).max(4100) })
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
@@ -41,7 +39,6 @@ export interface MainToolsHost {
   decideMemory?(ticketId: string, evidenceId: string, action: 'continue' | 'close'): string
   codexProjects?(triggerId: string): Promise<{ path: string; label: string }[]>
   codexThread?(workspace: string, threadId: string): Promise<boolean>
-  hiFoxAgents?(triggerId: string, signal: AbortSignal): Promise<{ space: string; agents: HiFoxAgent[] }>
   dingTalkContext?(triggerId: string, signal: AbortSignal): Promise<Record<string, unknown>>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
@@ -66,7 +63,7 @@ const RouteItemSchema = z.object({
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
-  worktree_name: z.string().nullish().describe('Deprecated. HiFox selects its execution environment.'),
+  worktree_name: z.string().nullish().describe('Deprecated and ignored.'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   memory_progress: z.string().nullish().describe('Optional accept/attach: evidence-backed current conclusion for the ticket note, at most 350 characters.'),
@@ -75,8 +72,6 @@ const RouteItemSchema = z.object({
   reviewed_ticket_ids: z.array(z.string()).max(16).nullish().describe('Codex accept: IDs of all tickets shown in open_dingtalk_work and completed_dingtalk_work after comparing them with the request.'),
   codex_workspace: z.string().nullish().describe('Direct Codex accept: exact authorized local path from orchestrator_codex_projects.'),
   codex_thread_id: z.string().nullish().describe('Optional: exact Codex thread ID explicitly linked and assigned for continuation in the original request.'),
-  hifox_agent_id: z.string().nullish().describe('DingTalk accept: selected stable Agent ID from orchestrator_hifox_agents for this trigger.'),
-  hifox_agent_reason: z.string().nullish().describe('DingTalk accept: briefly explain how the Agent’s specialization matches the request.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
@@ -93,8 +88,6 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   reason: { check: z.string().max(500), reads: ['accept', 'ignore', 'stop', 'manual'], needs: ['ignore', 'manual'] },
   codex_workspace: { check: z.string().min(1).max(500), reads: ['accept'], needs: [] },
   codex_thread_id: { check: z.string().uuid(), reads: ['accept'], needs: [] },
-  hifox_agent_id: { check: z.string().min(1).max(160), reads: ['accept'], needs: [] },
-  hifox_agent_reason: { check: z.string().max(500), reads: ['accept'], needs: [] },
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
@@ -115,8 +108,7 @@ type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | und
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
-async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>,
-  signal: AbortSignal): Promise<Routed | { refused: string; open_dingtalk_work?: ReturnType<typeof openDingTalkWork>
+async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>): Promise<Routed | { refused: string; open_dingtalk_work?: ReturnType<typeof openDingTalkWork>
     completed_dingtalk_work?: ReturnType<typeof completedDingTalkWork> }> {
   const trigger = host.store.triggers.get(item.trigger_id)
   const memorySummary = { progress: item.memory_progress?.trim(), next: item.memory_next?.trim() }
@@ -124,19 +116,18 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
   let subscribe = true
   if (item.kind === 'attach' || item.kind === 'stop') {
     const ticket = host.store.tickets.get(item.ticket_id!)
-    if (trigger && ticket && (dingTalk || ticket.executionTarget === 'hifox' || ticket.executionTarget === 'codex')) {
-      const target = host.codexProjects ? 'codex' : 'hifox'
+    if (trigger && ticket && (dingTalk || ticket.executionTarget === 'codex')) {
       const original = host.store.triggers.get(ticket.origin.triggerId)
       const sameThread = dingTalk && original?.source === DINGTALK && trigger.threads.some(thread => thread.source === DINGTALK
         && original.threads.some(owned => owned.source === DINGTALK && owned.id === thread.id))
       const conversation = dingTalkMeta(trigger.meta)?.conversationId
-      const directFollowup = item.kind === 'attach' && target === 'codex' && !!item.note?.trim()
+      const directFollowup = item.kind === 'attach' && !!host.codexProjects && !!item.note?.trim()
         && trigger.human && trigger.addressed === 'direct' && original?.source === DINGTALK
         && original.actor.id === trigger.actor.id && ticket.mandate.actor.id === trigger.actor.id
         && !!conversation && dingTalkMeta(original.meta)?.conversationId === conversation
         && host.engine.candidate(trigger.id)?.strength === 'explicit'
         && (!ticket.ended || completedDingTalkWork(host.store, trigger, ticket.id).length > 0)
-      if (!dingTalk || ticket.executionTarget !== target || (!sameThread && !directFollowup)) {
+      if (!dingTalk || ticket.executionTarget !== 'codex' || (!sameThread && !directFollowup)) {
         return { refused: 'Use the verified message thread. A different thread requires an explicit direct message from the original requester in the same conversation, with a routing note. An ended ticket must have been completed by the executor and retain its Codex binding.' }
       }
       subscribe = !!sameThread
@@ -149,7 +140,8 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
   if (earlier && (item.kind === 'ignore' || item.kind === 'manual')) return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
   switch (item.kind) {
     case 'accept': {
-      if (!dingTalk) return { refused: host.codexProjects ? 'New tickets require an admitted DingTalk request.' : 'New tickets require an admitted DingTalk request and a HiFox Agent.' }
+      if (!dingTalk) return { refused: 'New tickets require an admitted DingTalk request.' }
+      if (!host.codexProjects) return { refused: 'New tickets require direct Codex execution.' }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const recorded = before ? host.store.decisions.get(before) : undefined
       if (recorded?.kind === 'accept' && recorded.ticketId) return {
@@ -157,41 +149,26 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       }
       const evalId = host.engine.candidate(item.trigger_id)?.evalId
       if (!evalId) return { refused: 'DingTalk routing requires an active candidate.' }
-      let selection
-      if (host.codexProjects) {
-        if (!item.codex_workspace) return { refused: 'accept needs codex_workspace' }
-        const project = (await host.codexProjects(item.trigger_id)).find(project => project.path === item.codex_workspace)
-        if (!project) return { refused: 'Choose an available Codex workspace from orchestrator_codex_projects.' }
-        const existingThread = item.codex_thread_id
-        if (existingThread && (!trigger.text.includes(`codex://threads/${existingThread}`)
-          || !await host.codexThread?.(project.path, existingThread))) {
-          return { refused: 'Continuing an existing Codex thread requires its explicit link in the original request and the same workspace.' }
-        }
-        const openWork = openDingTalkWork(host.store, trigger)
-        const completedWork = completedDingTalkWork(host.store, trigger)
-        const priorWork = [...openWork, ...completedWork]
-        const reviewed = new Set(item.reviewed_ticket_ids ?? [])
-        if (priorWork.length && (!item.reason?.trim() || reviewed.size !== priorWork.length
-          || priorWork.some(ticket => !reviewed.has(ticket.ticket_id)))) {
-          return { refused: 'Review the current open DingTalk work and the completed work shown before opening a ticket. Attach a verified continuation or explain why this needs a separate ticket.',
-            open_dingtalk_work: openWork, completed_dingtalk_work: completedWork }
-        }
-        selection = { codexTarget: { workspace: project.path, ...(existingThread ? { threadId: existingThread } : {}) },
-          audit: { codexWorkspace: project.path, ...(priorWork.length
-            ? { reviewedTicketIds: priorWork.map(ticket => ticket.ticket_id), newWorkReason: item.reason!.trim() } : {}) } }
-      } else {
-        if (!item.hifox_agent_id?.trim()) return { refused: 'accept needs hifox_agent_id' }
-        if (!item.hifox_agent_reason?.trim()) return { refused: 'accept needs hifox_agent_reason' }
-        const roster = await host.hiFoxAgents?.(item.trigger_id, signal)
-        const agent = roster?.agents.find(entry => entry.id === item.hifox_agent_id)
-        if (!roster || !agent) return { refused: 'The selected HiFox Agent is unavailable in this Space. Refresh the roster or record a manual routing decision.' }
-        const quotedId = dingTalkMeta(trigger?.meta)?.quotedMessageId
-        const context = quotedId ? await host.dingTalkContext?.(item.trigger_id, signal) : undefined
-        const quote = QuotedMessageSchema.safeParse(context?.quoted_message).data
-        selection = { hiFoxAgent: { space: roster.space, agentId: agent.id, agentName: agent.name },
-          ...(quote && quote.message_id === quotedId ? { hiFoxQuote: { messageId: quote.message_id, text: quote.text } } : {}),
-          audit: { hiFoxAgentId: agent.id, hiFoxRouteReason: item.hifox_agent_reason } }
+      if (!item.codex_workspace) return { refused: 'accept needs codex_workspace' }
+      const project = (await host.codexProjects(item.trigger_id)).find(project => project.path === item.codex_workspace)
+      if (!project) return { refused: 'Choose an available Codex workspace from orchestrator_codex_projects.' }
+      const existingThread = item.codex_thread_id
+      if (existingThread && (!trigger.text.includes(`codex://threads/${existingThread}`)
+        || !await host.codexThread?.(project.path, existingThread))) {
+        return { refused: 'Continuing an existing Codex thread requires its explicit link in the original request and the same workspace.' }
       }
+      const openWork = openDingTalkWork(host.store, trigger)
+      const completedWork = completedDingTalkWork(host.store, trigger)
+      const priorWork = [...openWork, ...completedWork]
+      const reviewed = new Set(item.reviewed_ticket_ids ?? [])
+      if (priorWork.length && (!item.reason?.trim() || reviewed.size !== priorWork.length
+        || priorWork.some(ticket => !reviewed.has(ticket.ticket_id)))) {
+        return { refused: 'Review the current open DingTalk work and the completed work shown before opening a ticket. Attach a verified continuation or explain why this needs a separate ticket.',
+          open_dingtalk_work: openWork, completed_dingtalk_work: completedWork }
+      }
+      const selection = { codexTarget: { workspace: project.path, ...(existingThread ? { threadId: existingThread } : {}) },
+        audit: { codexWorkspace: project.path, ...(priorWork.length
+          ? { reviewedTicketIds: priorWork.map(ticket => ticket.ticket_id), newWorkReason: item.reason!.trim() } : {}) } }
       return host.store.atomic(() => {
         const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
           acknowledgement: item.acknowledgement!, ...note, ...selection,
@@ -237,14 +214,14 @@ function routeTool(host: MainToolsHost): Tool {
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
-    execute: async ({ decisions }, signal) => {
+    execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
       const run = async (item: RouteItem) => {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
         const problem = invalid(item)
         if (problem) return { ...head, refused: problem }
         try {
-          const result = await route(host, item, decided, signal)
+          const result = await route(host, item, decided)
           if ('refused' in result) return { ...head, ...result }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
@@ -359,12 +336,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: 'List authorized registered local Codex workspaces for an admitted DingTalk candidate.',
       schema: z.object({ trigger_id: z.string().min(1) }).strict(),
       execute: async ({ trigger_id }) => ({ projects: await host.codexProjects!(trigger_id) }),
-    })] : [tool({
-      name: 'orchestrator_hifox_agents',
-      description: 'List the currently eligible HiFox Agents for an admitted DingTalk candidate. Match the request to their expertise using names, descriptions and skills, then pass the selected id to orchestrator_route.',
-      schema: z.object({ trigger_id: z.string().min(1) }).strict(),
-      execute: async ({ trigger_id }, signal) => host.hiFoxAgents?.(trigger_id, signal) ?? { agents: [] },
-    })]),
+    })] : []),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
@@ -373,15 +345,14 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_ticket_note',
-      description: 'Give a ticket a relevant fact, such as what another ticket found. For HiFox tickets, queue it for the original card and follow-up within the existing mandate. A note grants no authority.',
+      description: 'Give a ticket a relevant fact, such as what another ticket found. A note grants no authority.',
       schema: z.object({
         ticket_id: z.string(),
         text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
       }).strict(),
       execute: async args => {
         const ticket = host.engine.note(args.ticket_id, args.text)
-        const reason = ticket.executionTarget === 'hifox' ? 'Queued for original HiFox card and follow-up' : 'Noted for the worker'
-        return routed(host, { reason, ticketId: ticket.id })
+        return routed(host, { reason: 'Noted for the worker', ticketId: ticket.id })
       },
     }),
     tool({
@@ -421,7 +392,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. HiFox sends its own results and requests for attention. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: ${IM_WORDS} words.`,
+      description: `Send an answer to a human question, a ready result, or attention requiring human action, as the replies section says; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. IM limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),
@@ -430,10 +401,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         text: z.string().min(1).max(20000),
       }).strict(),
       execute: async args => {
-        if (args.purpose !== 'answer' && (
-          (args.ticket_id && host.store.tickets.get(args.ticket_id)?.executionTarget === 'hifox')
-          || (!args.ticket_id && args.trigger_id && host.store.triggers.get(args.trigger_id)?.source === DINGTALK)
-        )) throw new Error('The HiFox executor owns delivery of this ticket’s result or request for attention.')
+        if (args.purpose !== 'answer' && !args.ticket_id && args.trigger_id
+          && host.store.triggers.get(args.trigger_id)?.source === DINGTALK) {
+          throw new Error('A DingTalk result or request for attention needs its ticket_id.')
+        }
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
         await host.sendReplies()

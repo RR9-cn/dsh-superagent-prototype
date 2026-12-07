@@ -1,7 +1,7 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
 import { liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
   type TicketStage } from '../../core/index.ts'
-import { workerSessionId } from '../ticket-context.ts'
+import { workerSession, workerSessionId } from '../ticket-context.ts'
 import type { Store } from '../store.ts'
 import { channelLink, decisionView, newestFirst, page, snapshot, threadSummary, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
@@ -53,7 +53,7 @@ export interface ExecutorLoad { running: number; queued: number }
 export function executorLoad(store: Store, running: number): ExecutorLoad {
   const queued = (ticket: Ticket) => {
     const stage = ticketStage(ticket)
-    return ticket.executionTarget === 'hifox' && stage.stage === 'working' && stage.action === 'queued'
+    return ticket.executionTarget === 'codex' && stage.stage === 'working' && stage.action === 'queued'
   }
   return { running, queued: store.tickets.open().filter(queued).length }
 }
@@ -92,7 +92,7 @@ export function ticketDetail(host: ViewHost, id: string) {
     channels: ticket.channels.map(channel => channelLink(view, channel)),
     decision: decision ? decisionView(view, decision) : undefined,
     assignments: ticket.assignments.map(assignment => ({ ...assignment,
-      ...(assignment.startedAt && ticket.executionTarget !== 'hifox' ? { ref: workerSessionId(ticket.id) } : {}),
+      ...(assignment.startedAt && workerSession(ticket) ? { ref: workerSessionId(ticket.id) } : {}),
       ...assignment.state === 'running' && assignment.report && assignment.report.state !== 'progress' && stage !== 'working'
         ? { turnEndedAt: assignment.report.at } : {} })),
     inputs: ticket.inputs.slice().reverse().map(input),

@@ -9,39 +9,6 @@ import { usePanel, mount, remount, settle, all, find, tab, click, type, text, fi
 import { server, problemOf, fakeForm } from './fixtures/panel-server.ts'
 
 usePanel()
-it('shows saved HiFox configuration when the desktop form omits its values', async () => {
-  server.form = fakeForm().form
-  server.setup.machine = { ...server.setup.machine, hiFoxSettings: { hiFoxEnabled: true, hiFoxCli: 'hifox',
-    hiFoxSpace: 'space-1', dingTalkCli: 'dws', dingTalkProfile: 'org:user',
-    dingTalkRepliesEnabled: false } }
-  await mount()
-  await click(zh.hifoxOpenSettings)
-  expect(find(zh['hifoxConfig.hiFoxEnabled'], '[role="switch"]').getAttribute('aria-checked')).toBe('true')
-  expect(field<HTMLInputElement>(zh['hifoxConfig.hiFoxSpace']).value).toBe('space-1')
-  expect(field<HTMLInputElement>(zh['hifoxConfig.dingTalkProfile']).value).toBe('org:user')
-  expect(text()).not.toContain('HiFox Agent ID')
-  expect(text()).toContain(zh.hifoxDingTalkScope)
-  expect(text()).not.toContain('钉钉会话 ID')
-})
-
-it('saves HiFox Space and DWS profile without starting the listener or enabling replies', async () => {
-  const { form, mutations } = fakeForm()
-  server.form = form
-  await mount()
-  await click(zh.hifoxOpenSettings)
-  expect(field<HTMLInputElement>(zh['hifoxConfig.hiFoxSpace']).value).toBe('')
-  expect(text()).not.toMatch(/SLS|Logstore|VPN|执行机/)
-  await type(field<HTMLInputElement>(zh['hifoxConfig.hiFoxSpace']), ' space-1 ')
-  await type(field<HTMLInputElement>(zh['hifoxConfig.dingTalkProfile']), 'corp:user')
-  expect(find(zh['hifoxConfig.dingTalkRepliesEnabled'], '[role="switch"]').getAttribute('aria-checked')).toBe('false')
-  await click(zh.save)
-  expect(mutations).toEqual([{ revision: 1, ops: [
-    { op: 'set', path: ['hiFoxSpace'], value: 'space-1' },
-    { op: 'set', path: ['dingTalkProfile'], value: 'corp:user' },
-  ] }])
-  expect(server.requests.some(request => request.method === 'POST' && request.path.startsWith('hifox/listener'))).toBe(false)
-})
-
 it('saves this machine\'s settings in the Deployment settings through DSH\'s configuration form, without a restart', async () => {
   const { form: editable, mutations } = fakeForm()
   server.form = editable

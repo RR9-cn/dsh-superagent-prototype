@@ -4,7 +4,7 @@
   "license": "MIT",
   "version": "0.1.0",
   "private": true,
-  "description": "A proactive DSH (DeepSeek Harness) bundle that evaluates DingTalk requests and dispatches authorized tickets to HiFox.",
+  "description": "A proactive DSH (DeepSeek Harness) bundle that evaluates DingTalk requests and dispatches authorized tickets to local Codex.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

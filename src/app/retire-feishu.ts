@@ -7,13 +7,6 @@ const isFeishuThread = (thread: string): boolean => thread.startsWith('feishu:')
 export function retireFeishu(store: Store): void {
   const { db } = store
   db.exec(`
-    INSERT INTO effect (kind, key, value, seq, generation, attempts, error, due, since)
-    SELECT 'hifox', ticket.id, json_object('ticketId', ticket.id),
-      queued.seq, queued.generation, queued.attempts, queued.error, queued.due, queued.since
-    FROM effect AS queued JOIN ticket ON ticket.id = queued.value ->> '$.ticketId'
-    WHERE queued.kind IN ('launch', 'delivery') AND ticket.value ->> '$.executionTarget' = 'hifox'
-    ORDER BY queued.due, queued.seq
-    ON CONFLICT(kind, key) DO NOTHING;
     DELETE FROM effect WHERE kind IN ('launch', 'delivery');
 
     CREATE TEMP TABLE retired_feishu_trigger AS

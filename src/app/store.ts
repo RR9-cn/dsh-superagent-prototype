@@ -8,6 +8,7 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { retireFeishu } from './retire-feishu.ts'
+import { retireHiFox } from './retire-hifox.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
@@ -97,6 +98,7 @@ export class Store implements Repositories {
             ON trigger((value ->> '$.meta.conversationId'), at, id) WHERE value ->> '$.source' = 'dingtalk'`)
           if (version === 10) migrateTo11(this)
           if (migrating) retireFeishu(this)
+          retireHiFox(this)
           // Retire obsolete memory projections and follow-ups while retaining original source records.
           this.db.exec("DELETE FROM effect WHERE kind IN ('codex-followup-memory', 'codex-followup-task', 'obsidian-conversation', 'obsidian-memory')")
           this.db.prepare(`DELETE FROM effect WHERE kind = 'relay' AND
