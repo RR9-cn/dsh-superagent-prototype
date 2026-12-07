@@ -45,7 +45,11 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
     private var dismissNotice: Task<Void, Never>?
     private var previous: [String: String]?
     private var pending: [String: Ticket] = [:]
+    /// Tickets whose pending notice is a reminder. A desktop note does not replace it, so the bubble still appears.
+    private var reminders = Set<String>()
+    private var previousReminders: [String: Date]?
     private var presented: Ticket?
+    private var presentedReminder = false
 
     static func main() {
         let app = NSApplication.shared
@@ -140,6 +144,16 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
                     pending[ticket.id] = ticket
                 }
             }
+            let reminded = Dictionary(feed.tickets.compactMap { ticket in ticket.remindedAt.map { (ticket.id, $0) } },
+                uniquingKeysWith: { first, _ in first })
+            if let previousReminders {
+                for ticket in feed.tickets where reminded[ticket.id] != nil && reminded[ticket.id] != previousReminders[ticket.id] {
+                    pending[ticket.id] = ticket
+                    reminders.insert(ticket.id)
+                }
+            }
+            reminders.formIntersection(pending.keys)
+            previousReminders = reminded
             if let presented, current[presented.id] != presented.noticeKey { clearNotice() }
             previous = current
             model.feed = feed
@@ -157,7 +171,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
         } catch {
             model.connected = false
             statusItem?.button?.title = "Mate"
-            if let presented { pending[presented.id] = presented }
+            if let presented { pending[presented.id] = presented; if presentedReminder { reminders.insert(presented.id) } }
             clearNotice()
         }
     }
@@ -264,9 +278,10 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
             if !panel.isVisible { panel.orderFrontRegardless() }
         }
         if !model.quiet {
-            for ticket in model.attention {
+            // A new note already shows a new request. A reminder means the note went unnoticed, so it keeps its bubble.
+            for ticket in model.attention where !reminders.contains(ticket.id) {
                 pending.removeValue(forKey: ticket.id)
-                if presented?.id == ticket.id { clearNotice() }
+                if presented?.id == ticket.id && !presentedReminder { clearNotice() }
             }
         }
     }
@@ -331,6 +346,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
 
     private func select(_ ticket: Ticket) {
         pending.removeValue(forKey: ticket.id)
+        reminders.remove(ticket.id)
         detailRequest?.cancel()
         if model.selected?.id != ticket.id { model.detail = nil }
         model.selected = ticket
@@ -350,7 +366,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
         model.quiet.toggle()
         UserDefaults.standard.set(model.quiet, forKey: "quiet")
         if model.quiet {
-            if let presented { pending[presented.id] = presented }
+            if let presented { pending[presented.id] = presented; if presentedReminder { reminders.insert(presented.id) } }
             clearNotice()
         }
         syncNotes()
@@ -380,23 +396,28 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
         bubble?.orderOut(nil)
         bubble = nil
         presented = nil
+        presentedReminder = false
     }
 
     private func showNextNotice() {
         guard model.connected, !model.quiet, detailWindow?.isVisible != true, presented == nil,
               let ticket = pending.values.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         pending.removeValue(forKey: ticket.id)
+        let reminder = reminders.remove(ticket.id) != nil
         let panel = floating(size: NSSize(width: 338, height: 128), interactive: false)
         panel.title = "Mate 工单提醒"
-        panel.contentView = NSHostingView(rootView: NoticeView(ticket: ticket, open: { [weak self] in
+        panel.contentView = NSHostingView(rootView: NoticeView(ticket: ticket, reminder: reminder, open: { [weak self] in
             self?.open(ticket)
         }, dismiss: { [weak self] in
             self?.clearNotice()
         }))
         presented = ticket
+        presentedReminder = reminder
         bubble = panel
         placeWindows()
         panel.orderFrontRegardless()
+        // A reminder needs the person and waits until dismissed or opened.
+        if reminder { return }
         dismissNotice = Task { [weak self] in
             try? await Task.sleep(for: .seconds(12))
             if !Task.isCancelled { self?.clearNotice() }

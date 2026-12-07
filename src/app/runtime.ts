@@ -50,6 +50,7 @@ import { routineAcknowledgement, waitingDingTalkResult } from './dingtalk-memory
 import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
+import { ticketReminders } from './ticket-reminders.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -284,6 +285,8 @@ export class Runtime extends Service implements SourceHost {
         } })
       const allowMemoryReview = () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
+      if (direct) ticketReminders({ store, effects, paused: () => this.paused() || this.closing(),
+        remind: ticket => deliverGmail(ticket, 'reminder') })
       if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
         paused: () => this.paused() || this.closing(), continueTicket: (ticketId, trigger) => engine.continueFromResult(ticketId, trigger) })
       if (memory && direct && machine.dingTalkMemoryPull !== false) {

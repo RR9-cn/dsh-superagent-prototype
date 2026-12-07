@@ -67,6 +67,7 @@ const TEXT = {
   'health.matter-memory-review': ['事项记忆复核', 'Matter memory review'],
   'health.matter-memory-project': ['当前事项笔记', 'Current matter notes'],
   'health.gmail-replies': ['Gmail 回复接收', 'Gmail reply intake'],
+  'health.ticket-reminders': ['工单到期提醒', 'Ticket reminders'],
   'health.gmail-delivery': ['Gmail 成果投递', 'Gmail result delivery'],
   'health.relay': ['转达给主 Session 的消息', 'Relays to the main Session'],
   'health.notice': ['给主 Session 的通知', 'Notices to the main Session'],

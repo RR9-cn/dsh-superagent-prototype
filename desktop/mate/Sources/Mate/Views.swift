@@ -83,6 +83,7 @@ struct CompanionView: View {
 
 struct NoticeView: View {
     let ticket: Ticket
+    let reminder: Bool
     let open: () -> Void
     let dismiss: () -> Void
 
@@ -98,7 +99,8 @@ struct NoticeView: View {
             }
             Text(ticket.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
             HStack(spacing: 12) {
-                Text(ticket.summary.isEmpty ? ticket.sourceLabel : ticket.summary)
+                Text(reminder ? "这张\(ticket.status)已经放了 \(ticket.waitedHours ?? 4) 小时，还没人处理。"
+                     : ticket.summary.isEmpty ? ticket.sourceLabel : ticket.summary)
                     .font(.system(size: 12)).lineLimit(2)
                 Spacer(minLength: 0)
                 Button("查看工单", action: open).controlSize(.small)

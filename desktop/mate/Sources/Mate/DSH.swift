@@ -16,6 +16,7 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let updatedAt: Date
     let reportAt: Date?
     let endedAt: Date?
+    let remindedAt: Date?
     let summary: String
 
     var awaitsReview: Bool { stage == .person && action == "review" }
@@ -56,6 +57,11 @@ struct Ticket: Decodable, Identifiable, Equatable {
         }
     }
 
+    /** Whole hours the ticket had waited unchanged when DSH sent its one reminder. */
+    var waitedHours: Int? {
+        guard let remindedAt else { return nil }
+        return max(1, Int(remindedAt.timeIntervalSince(updatedAt) / 3600))
+    }
     var noticeKey: String? {
         if stage == .person {
             return "\(stage.rawValue)/\(action ?? "")/\((reportAt ?? updatedAt).timeIntervalSince1970)"

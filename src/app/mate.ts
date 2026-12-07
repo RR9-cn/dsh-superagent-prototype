@@ -6,8 +6,9 @@ import { latestReport, ticketStage, type Ticket } from '../core/index.ts'
 import type { Store } from './store.ts'
 import { newestFirst } from './views/records.ts'
 import { preview } from './views/text.ts'
+import { currentReminder } from './ticket-reminders.ts'
 
-function mateTicket(ticket: Ticket, codexThreadId?: string) {
+function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string) {
   const report = latestReport(ticket)
   const stage = ticketStage(ticket)
   const summary = ticket.attention?.question ?? ticket.delivery?.error ?? report?.summary ?? ''
@@ -15,14 +16,14 @@ function mateTicket(ticket: Ticket, codexThreadId?: string) {
     source: ticket.mandate.actor.source, updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
     summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
-    ...(codexThreadId ? { codexThreadId } : {}) }
+    ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}) }
 }
 
 export function mateSnapshot(store: Store) {
   const boundThread = store.db.prepare("SELECT json_extract(value, '$.threadId') AS threadId FROM codex_ticket_binding WHERE ticket = ?")
   const present = (ticket: Ticket) => {
     const row = ticket.executionTarget === 'codex' ? boundThread.get(ticket.id) as { threadId?: unknown } | undefined : undefined
-    return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined)
+    return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined, currentReminder(store, ticket)?.at)
   }
   return {
     tickets: store.tickets.open().sort(newestFirst).map(present),

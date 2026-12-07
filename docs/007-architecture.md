@@ -174,6 +174,7 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
 | `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the Codex Bridge and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
 | `codex-acceptance` | CodexExecutor | Checks a finished turn against its own native evidence and records the acceptance result | 1, none while paused | Retries transient failures with backoff |
+| `ticket-reminders` | Ticket reminders | Records one reminder for a Codex Ticket that waited for a person four hours without a change, and queues its Gmail reminder | 1, none while paused | Checks every five minutes from 09:00 to 21:00 Beijing time |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
@@ -310,7 +311,8 @@ The app still has a few channel-specific integrations:
 | `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
-| `src/app/gmail-delivery.ts` | Sends ticket creation and completion through Gmail with a persistent send receipt |
+| `src/app/gmail-delivery.ts` | Sends ticket creation, review, reminder and completion mail through Gmail with a persistent send receipt |
+| `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
@@ -422,6 +424,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
+| `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |

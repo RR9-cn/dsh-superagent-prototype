@@ -11,6 +11,7 @@ import { pilotTrigger } from '../sources/dingtalk.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { sourceTrigger } from './ticket-context.ts'
+import { ticketReminder, waitingKey } from './ticket-reminders.ts'
 
 const credentialsSchema = z.object({
   email: z.email().regex(/^[\x21-\x7e]+$/),
@@ -36,7 +37,9 @@ export const gmailResult = family<{ gmailId: string; ticketId: string; threadId?
 export const gmailRecipient = ({ email, dingTalkOwner }: GmailCredentials) => createHash('sha256').update(email).update('\0').update(dingTalkOwner).digest('hex')
 export const gmailResultId = (ticketId: string, endedAt: string) => createHash('sha256').update(ticketId).update('\0').update(endedAt).digest('hex')
 const creationId = (ticket: Ticket) => gmailResultId(ticket.id, `created:${ticket.createdAt}`)
-type MailKind = 'created' | 'review' | 'completed'
+type MailKind = 'created' | 'review' | 'reminder' | 'completed'
+const WAITING_LABELS: Record<string, string> = { review: '待验收', acceptance_failed: '验收未通过', failed: '执行失败',
+  answer: '待回答', delivery: '输入未送达', blocked: '受阻' }
 
 function pendingReview(ticket: Ticket) {
   const stage = ticketStage(ticket)
@@ -163,11 +166,13 @@ function ticketSubject(ticket: Ticket, title: string, kind: 'created' | 'complet
   return ['[SuperAgent]', ...encodeWords(`[${kind === 'created' ? '工单' : '成果'}] ${title} · ${ticket.id.slice(0, 12)}`)].join('\r\n ')
 }
 
-function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: string; kind: MailKind; canReply: boolean },
+function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: string; kind: MailKind; canReply: boolean; remindedAt?: string },
   messageId: string, thread?: GmailThreadReply): { raw: string; subject: string } {
   const { email, kind, canReply } = mail
   const created = kind === 'created'
   const reviewing = kind === 'review'
+  const reminding = kind === 'reminder'
+  const sentAt = reminding && mail.remindedAt ? Date.parse(mail.remindedAt) : undefined
   const title = excerpt(ticket.title, 120).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
   const subject = thread
     ? (/[^\x20-\x7e\r\n]/.test(thread.subject) ? encodeWords(thread.subject).join('\r\n ') : thread.subject)
@@ -175,19 +180,23 @@ function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: str
   const report = latestReport(ticket)
   const failedReview = reviewing && report?.state === 'failed'
   const reviewStatus = failedReview ? '本轮验收未通过。请到桌面便签查看原因。' : '本轮结果等你验收。请到桌面便签核对。'
+  const stage = ticketStage(ticket)
+  const waited = Math.floor(((sentAt ?? 0) - Date.parse(ticket.updatedAt)) / 3_600_000)
   const status = created ? '我已接手这张工单。'
+    : reminding ? `这张工单${stage.stage === 'person' ? WAITING_LABELS[stage.action] ?? '等你处理' : '等你处理'}，已经放了 ${waited} 小时，还没人处理。请到桌面便签处理。`
     : reviewing ? reviewStatus
       : ticket.ended?.by === 'human' ? '已人工确认完成。'
       : ticket.executionTarget === 'codex' ? '已通过自动验收。' : '工单已完成。'
   // A human override can retain a failed or incomplete report; its summary is not an accepted result.
-  const summary = reviewing || (!created && report?.state === 'ready') ? excerpt(report?.summary, 1800) : ''
+  const summary = reminding ? excerpt(report?.summary, 900)
+    : reviewing || (!created && report?.state === 'ready') ? excerpt(report?.summary, 1800) : ''
   const description = excerpt(origin?.text.trim() || ticket.execution?.assignment, 4000)
   const scope = excerpt(ticket.mandate.scope, 1200)
   const project = ticket.codexTarget?.workspace && basename(ticket.codexTarget.workspace)
   const target = project ? `Codex · ${project}` : ticket.execution?.name
   const details = [`DSH 工单 ${ticket.id}`, origin?.source && `来源  ${origin.source === 'dingtalk' ? '钉钉' : origin.source}`,
     target && `执行目标  ${excerpt(target, 160)}`].filter(Boolean).join('\n')
-  const summaryHeading = failedReview ? '验收未通过的原因' : reviewing ? '待验收摘要' : '成果'
+  const summaryHeading = reminding ? '最近一次报告' : failedReview ? '验收未通过的原因' : reviewing ? '待验收摘要' : '成果'
   const body = Buffer.from([title, kind === 'completed' ? 'SuperAgent 工单成果回执' : '', status, summary && `${summaryHeading}\n${summary}`, description && `工单描述\n${description}`,
     scope && scope !== description && `处理范围\n${scope}`, details, canReply ? '直接回复这封邮件，我会在原工单里接着处理。' : '']
     .filter(Boolean).join('\n\n').replace(/\n/g, '\r\n'))
@@ -196,7 +205,7 @@ function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: str
     `From: SuperAgent <${email}>`, `To: ${email}`, `Subject: ${subject}`,
     `Message-ID: <${messageId}>`, 'Auto-Submitted: auto-generated',
     ...(thread ? [`In-Reply-To: ${thread.parentId}`, `References: ${thread.references.join('\r\n ')}`] : []),
-    `Date: ${new Date(created ? ticket.createdAt : reviewing ? report!.at : ticket.ended!.at).toUTCString()}`, 'MIME-Version: 1.0',
+    `Date: ${new Date(sentAt ?? (created ? ticket.createdAt : reviewing ? report!.at : ticket.ended!.at)).toUTCString()}`, 'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', body, '',
   ].join('\r\n')).toString('base64url')
   return { raw, subject }
@@ -216,7 +225,7 @@ export function gmailDelivery(host: {
   const request = host.request ?? fetch
   effects.handle('gmail-delivery', async (event, id) => {
     const { ticketId, recipient } = event
-    const kind = 'createdAt' in event ? 'created' : 'reviewAt' in event ? 'review' : 'completed'
+    const kind = 'createdAt' in event ? 'created' : 'reviewAt' in event ? 'review' : 'reminderKey' in event ? 'reminder' : 'completed'
     const receiptKey = gmailReceipt(id)
     const previous = store.get(receiptKey)
     if (previous?.state === 'sending') throw new Error(`Gmail send is unconfirmed. Search Gmail for rfc822msgid:${previous.messageId}.`)
@@ -228,7 +237,9 @@ export function gmailDelivery(host: {
       if (!ticket || gmailRecipient(credentials) !== recipient || !host.authorized(ticket)) return
       const sameEvent = 'createdAt' in event ? ticket.createdAt === event.createdAt
         : 'reviewAt' in event ? pendingReview(ticket)?.at === event.reviewAt
-          : ticket.ended?.outcome === 'completed' && ticket.ended.at === event.endedAt
+          : 'reminderKey' in event ? waitingKey(ticket) === event.reminderKey
+              && store.get(ticketReminder(ticket.id))?.key === event.reminderKey
+            : ticket.ended?.outcome === 'completed' && ticket.ended.at === event.endedAt
       return sameEvent ? ticket : undefined
     }
     if (!currentTicket()) { store.set(receiptKey, { state: 'skipped' }); return }
@@ -253,8 +264,8 @@ export function gmailDelivery(host: {
         const parent = resultParent(original, store.triggers, recipient)
         if (parent && (!thread || parent.threadId === thread.threadId)) thread = await threadedReply(google, token, parent)
       }
-      // A review update belongs to an existing ticket conversation.
-      if (kind === 'review' && !thread) { store.set(receiptKey, { state: 'skipped' }); return }
+      // A review update or reminder belongs to an existing ticket conversation.
+      if ((kind === 'review' || kind === 'reminder') && !thread) { store.set(receiptKey, { state: 'skipped' }); return }
       const ticket = currentTicket()
       if (!ticket) { store.set(receiptKey, { state: 'skipped' }); return }
       if (host.paused() || host.lifetime.aborted) throw new Later('Gmail delivery is paused.')
@@ -265,7 +276,9 @@ export function gmailDelivery(host: {
       }
       const messageId = `superagent.${id}@${credentials.email.split('@').at(-1)}`
       const canReply = gmailReplyOwner(ticket, store.triggers, credentials)
-      const { raw, subject } = message(ticket, sourceTrigger({ store }, ticket), { email: credentials.email, kind, canReply: canReply && credentials.replies === true }, messageId, thread)
+      const remindedAt = kind === 'reminder' ? store.get(ticketReminder(ticket.id))?.at : undefined
+      const { raw, subject } = message(ticket, sourceTrigger({ store }, ticket), { email: credentials.email, kind,
+        canReply: canReply && credentials.replies === true, ...(remindedAt ? { remindedAt } : {}) }, messageId, thread)
       // Gmail has no send idempotency key. Preserve the intent before sending and never repeat an ambiguous POST.
       store.set(receiptKey, { state: 'sending', messageId })
       const response = await google('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
@@ -297,7 +310,7 @@ export function gmailDelivery(host: {
     catch { return } // Invalid optional authorization cannot prevent a ticket from closing.
     if (!credentials || !host.authorized(ticket)) return
     const recipient = gmailRecipient(credentials)
-    const enqueue = (id: string, timestamp: { createdAt: string } | { reviewAt: string } | { endedAt: string }) => {
+    const enqueue = (id: string, timestamp: { createdAt: string } | { reviewAt: string } | { reminderKey: string } | { endedAt: string }) => {
       if (!store.get(gmailReceipt(id)) && !effects.pending('gmail-delivery', id)) {
         effects.enqueue('gmail-delivery', id, { ticketId: ticket.id, recipient, ...timestamp })
       }
@@ -307,6 +320,9 @@ export function gmailDelivery(host: {
     } else if (kind === 'review') {
       const report = pendingReview(ticket)
       if (report) enqueue(gmailResultId(ticket.id, `review:${report.at}`), { reviewAt: report.at })
+    } else if (kind === 'reminder') {
+      const reminderKey = waitingKey(ticket)
+      if (reminderKey) enqueue(gmailResultId(ticket.id, `reminder:${reminderKey}`), { reminderKey })
     } else if (ticket.ended?.outcome === 'completed') {
       enqueue(gmailResultId(ticket.id, ticket.ended.at), { endedAt: ticket.ended.at })
     }
