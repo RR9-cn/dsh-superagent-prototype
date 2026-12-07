@@ -6,7 +6,7 @@ Use this guide to install, configure and operate dsh-superagent. It covers accou
 
 - **A dedicated DeepSeek Harness profile**, called `superagent` in this guide. Create it from the Web profile template. It loads the bundle and serves its panel on `127.0.0.1`. Keep it separate from the profile you work in: the plugin changes process-wide `PATH` and git settings, and its process needs independent restarts and upgrades.
 - **Optional:** a Feishu bot for chat requests and local DSH execution.
-- **Optional:** a DingTalk and HiFox pilot for remote execution. Configure it in **Settings → HiFox** to start the DingTalk listener automatically.
+- **DingTalk and local Codex:** the DingTalk listener receives requests, and Tickets run in Codex Desktop through the local Codex Bridge. See [Direct Codex Desktop execution](#direct-codex-desktop-execution).
 
 Plugin configuration holds the state directory and machine limits. Use the panel for everything else: Sources for channel accounts, Policy for allowed lists, and Execution for worker directories and commands.
 
@@ -37,7 +37,7 @@ With `codexProjectPaths` configured, the main Session can read current local Cod
 
 ## Direct Codex Desktop execution
 
-Set `codexBridgeNode` and `codexBridgeLauncher` to absolute paths and `codexProjectPaths` to authorized directories. Saved local Codex projects anywhere under those real paths become available for routing as soon as the Bridge lists them. A project can also be configured as its own root. Set the existing `dingTalkCli` and `dingTalkProfile` for intake. With these settings the runtime routes new admitted tickets directly to Codex, using the project from the live Bridge roster. An explicitly linked existing chat can be used when it is in the same verified workspace. Later inputs on the ticket retain its chat binding. Stop or complete legacy HiFox tickets before switching; their card IDs remain readable in history.
+Set `codexBridgeNode` and `codexBridgeLauncher` to absolute paths and `codexProjectPaths` to authorized directories. Saved local Codex projects anywhere under those real paths become available for routing as soon as the Bridge lists them. A project can also be configured as its own root. Set the existing `dingTalkCli` and `dingTalkProfile` for intake. With these settings the runtime routes new admitted tickets directly to Codex, using the project from the live Bridge roster. An explicitly linked existing chat can be used when it is in the same verified workspace. Later inputs on the ticket retain its chat binding. Tickets accepted under the retired HiFox executor end on startup and remain readable as history. Profiles may keep the retired `hiFox*`, `dingTalkConversationId`, `dingTalkRepliesEnabled` and `dingTalkClarification*` keys; nothing reads them.
 
 Codex results require a correlated turn and a structured completion report with evidence. Uncertain writes stay in reconciliation. The normal read/write loop uses Codex Desktop through the local Bridge. Ending the DSH ticket stops further dispatch; use Codex Desktop if a running turn also needs interruption. This profile leaves automatic DingTalk replies disabled.
 
@@ -173,17 +173,9 @@ Setup must succeed before polling or work starts. Overview lists missing require
    List any operational commands workers should not invoke by name as blocked commands.
 4. **Prompts.** Set the team's delivery requirements and the commit identity for repository work.
 
-### HiFox and DingTalk pilot
+### DingTalk listener
 
-1. In **Settings → HiFox**, select the HiFox Space and enter the authenticated DWS profile. If a CLI is outside the app's PATH, enter its absolute path under **CLI paths**. Maintain each available Agent's responsibilities, execution tools and permissions in HiFox.
-2. Enable HiFox and save. The plugin reloads and starts the listener if the DingTalk source is enabled and DSH processing is active. Verified group mentions and direct requests from any sender in the receiving scope are eligible for routing.
-3. Check for **Listening** in Overview or HiFox settings. Use **Stop DingTalk listener** to close the subscription for the current plugin instance, and **Start DingTalk listener** to reopen it. On the next plugin startup, the same source and processing settings determine whether the listener starts automatically.
-
-The listener subscribes to incoming group and direct messages for the profile. Ordinary group messages supply conversation context. A verified group mention or an incoming direct message can enter routing if the sender is authorized. The DSH main session reads the original request, its direct quote, nearby messages preceding it in the same conversation, and the Space's current Agent roster. It selects an Agent for the request and records the selection on the DSH Ticket. Follow-ups on that Ticket use its recorded Agent. Requests that need clarification or have no suitable Agent stay unassigned for review.
-
-Automatic quoted replies are a separate opt-in. DSH verifies the selected Agent, HiFox Task, conversation, Run and input revision, then sends the verified result as a reply to the original message. An existing reply opt-in with a legacy conversation ID remains limited to that conversation.
-
-To route HiFox clarification questions to a dedicated group, set `dingTalkClarificationGroup` to its `openConversationId` and `dingTalkClarificationResponder` to the DWS operator's open DingTalk ID in the desktop plugin configuration. DSH sends the question through the configured DWS account. Reply by quoting that message, or prefix the reply with the code in the notification. DSH reads the group for replies from the configured account, adds each reply to the existing ticket and hands it back to the original HiFox card for follow-up.
+With direct Codex configured, the plugin starts the DingTalk listener when the DingTalk source is enabled and DSH processing is active. The listener subscribes to incoming group and direct messages for the DWS profile. Ordinary group messages supply conversation context. A verified group mention or an incoming direct message can enter routing. Overview shows the listener only when it is not listening, with **Start DingTalk listener**. Automatic DingTalk replies stay off; results reach the operator through Mate and the optional Gmail notifications.
 
 ### Management API
 
@@ -195,18 +187,16 @@ API saves have the panel's permissions. They can change execution environment an
 
 Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel and change with it.
 
-`GET hifox/agents` lists the configured Space's currently eligible HiFox Agents and their available profile metadata. The roster is read-only.
-
 | Request | Answer |
 | --- | --- |
-| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` with local repository and Feishu details once setup resolves them; the HiFox status; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
+| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` with local repository and Feishu details once setup resolves them; the DingTalk listener state under `dingTalk.listener`; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
 | `POST executor/pause` with `{"paused": true}` or `false` | Pauses or resumes processing: `paused` |
 | `POST setup/check` | Runs setup again by restarting dsh-superagent: `restarting: true`. Refused when setup has nothing to fix |
-| `GET hifox/listener` | Live DingTalk subscription state and any diagnostic. `GET state` includes the same listener state under `hifox.listener` |
-| `POST hifox/listener/start`, `POST hifox/listener/stop` | Starts or stops the managed subscription and returns its state |
+| `GET dingtalk/listener` | Live DingTalk subscription state and any diagnostic. `GET state` includes the same listener state under `dingTalk.listener` |
+| `POST dingtalk/listener/start`, `POST dingtalk/listener/stop` | Starts or stops the managed subscription and returns its state |
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
@@ -243,7 +233,7 @@ Changing the Feishu CLI runs its setup check first. A failed check returns 400 w
 
 Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
 
-Setup prepares the worker environment and checks the Feishu bot if configured. A Feishu setup failure affects the Feishu source. The standard plugin builds the HiFox adapter from the desktop profile's pilot configuration.
+Setup prepares the worker environment and checks the Feishu bot if configured. A Feishu setup failure affects the Feishu source. With direct Codex configured, the plugin also starts the Codex executor and the DingTalk listener.
 
 The process environment that setup writes:
 
@@ -254,7 +244,7 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 
 ## Try it
 
-From an allowed Feishu account, mention the bot in a configured chat and check Overview for the resulting Ticket. From DingTalk, send an actionable group mention or direct message and check the Ticket for its HiFox Task and Run.
+From an allowed Feishu account, mention the bot in a configured chat and check Overview for the resulting Ticket. From DingTalk, send an actionable group mention or direct message and check the Ticket for its Codex thread and turn.
 
 ## Upgrade
 

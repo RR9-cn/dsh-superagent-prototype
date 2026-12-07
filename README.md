@@ -4,9 +4,20 @@
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
-dsh-superagent is a proactive agent packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It evaluates DingTalk requests in DSH and dispatches authorized tickets to HiFox. DSH persists the execution state and resumes tracking the original HiFox card and Run after restart. The panel shows execution status and work that needs a person.
+dsh-superagent is a proactive agent packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/) (DSH). It listens to DingTalk, decides which requests it may take on, and runs each authorized ticket in a local Codex Desktop thread. When a Codex turn ends, it checks that turn's own record before it closes the ticket. Work that needs a person appears in the DSH panel and as notes on the desktop.
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
+
+## How it works
+
+1. **Intake.** A DingTalk listener, run through the DWS CLI, records group messages, direct messages and mentions. A group mention or a direct message is an explicit request. Ordinary group messages are kept as context.
+2. **Decision.** The main DSH Session judges each admitted request: start a ticket, attach it to an existing one, stop one, ignore it, or leave it for a person with the missing detail. Before it starts a ticket, it compares the request with the open and recently completed tickets from the same conversation.
+3. **Ticket.** An accepted request becomes a ticket with a fixed mandate: the Policy version, scope, strength and matched rules.
+4. **Execution.** The ticket binds to one Codex Desktop thread in a verified workspace under `codexProjectPaths`, reached through the local Codex Bridge. Later messages in the same DingTalk thread go to the same Codex thread.
+5. **Acceptance.** When the turn ends, DSH reads that turn's native Codex record. It closes the ticket when the evidence passes, marks it failed, or leaves it for a person to review.
+6. **People.** Tickets that need a person appear on the panel overview and as Mate desktop notes, where a pending review can be accepted. Optional Gmail messages report a ticket's creation, review and result in one email conversation, and a reply to them continues the ticket.
+
+State is kept in SQLite under the plugin's state directory and survives restarts. An optional Obsidian vault holds verified orchestration lessons. Automatic DingTalk replies are off in the standard profile.
 
 ## Setup
 
@@ -14,11 +25,11 @@ Setup has many steps, so an agent does it with you. Ask your coding agent:
 
 > Read SETUP.md in this repository and set up dsh-superagent with me.
 
-It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
+It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows. For DingTalk and Codex, the agent follows **Direct Codex Desktop execution** in [006 Deployment](docs/006-deployment.md).
 
 ## Documentation
 
-Read the numbered documents in order; each builds only on the ones before it.
+Read the numbered documents in order; each builds only on the ones before it. Parts of them still describe the Feishu source and DSH worker Sessions, which the standard profile no longer runs. [003 Execution](docs/003-execution.md) and [006 Deployment](docs/006-deployment.md) describe the current Codex executor.
 
 - [000 Philosophy](docs/000-philosophy.md)
 - [001 Domain model](docs/001-domain.md)
@@ -34,7 +45,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 `pnpm check` runs the typecheck, the tests and the build.
 
-On macOS 14 or later, run `scripts/build-mate` with Swift 6.2 to build the Mate companion at `.artifacts/Mate.app`. Open it while the updated DSH desktop profile is running. The menu bar and floating companion open a short menu. Open Tickets needing a person appear as separate floating notes. Drag a note by its header to move it; Mate remembers each Ticket's position. Open the Ticket from its note, or accept it when review is pending. For a custom DSH state directory, set `MATE_ENDPOINT_FILE` to that directory's `mate-endpoint.json` when launching Mate.
+On macOS 14 or later, run `scripts/build-mate` with Swift 6.2 to build the Mate companion at `.artifacts/Mate.app`. Open it while the updated DSH desktop profile is running. The menu bar and floating companion open a short menu. Open Tickets needing a person appear as separate floating notes. Drag a note by its header to move it; Mate remembers each Ticket's position. Open the Ticket from its note, accept it when review is pending, or confirm it by hand with a reason after automatic acceptance failed. For a custom DSH state directory, set `MATE_ENDPOINT_FILE` to that directory's `mate-endpoint.json` when launching Mate.
 
 ## License
 

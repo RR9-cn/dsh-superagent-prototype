@@ -32,7 +32,7 @@ Ask in this order, one per message, following the flow of work in [docs/001-doma
 
 **Sources: where requests come from.**
 
-1. **Sources.** Which Feishu chats should accept work, or is this instance for a separately configured DingTalk and HiFox pilot? For Feishu, look up the chat IDs after the bot is configured.
+1. **Sources.** Which Feishu chats should accept work, or is this instance for DingTalk with direct Codex execution? For Feishu, look up the chat IDs after the bot is configured.
 
 **Policy: who may ask for work.**
 
@@ -40,7 +40,7 @@ Ask in this order, one per message, following the flow of work in [docs/001-doma
 
 **Execution: what the agent does with a Ticket.**
 
-3. **Checkout and commit identity.** If local DSH workers should work on a repository, ask for the local clone and the identity to use for commits. Put the checkout in the worker prepare command and the identity in the Delivery requirements prompt section. A HiFox-only pilot does not need a local checkout.
+3. **Checkout and commit identity.** If local DSH workers should work on a repository, ask for the local clone and the identity to use for commits. Put the checkout in the worker prepare command and the identity in the Delivery requirements prompt section. Direct Codex execution uses the Codex projects under `codexProjectPaths` instead.
 
 Do not ask about values with a good default; list them in the plan instead:
 
@@ -56,7 +56,7 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 
 ## 4. Execute
 
-1. **Operator steps first.** For Feishu, prepare the wrapper described in `docs/006-deployment.md` and ask the operator to publish the bot and enter the app secret locally. A DingTalk and HiFox pilot needs an explicit host configuration and agreed operational scope.
+1. **Operator steps first.** For Feishu, prepare the wrapper described in `docs/006-deployment.md` and ask the operator to publish the bot and enter the app secret locally. DingTalk with direct Codex needs an authenticated DWS profile, the local Codex Bridge and an agreed operational scope; follow Direct Codex Desktop execution in `docs/006-deployment.md`.
 2. **Install and start.** Follow the Install, Machine configuration and Start and stop sections of `docs/006-deployment.md`. Use this existing checkout. For an existing profile, edit its patch without rerunning the profile-creation command.
 3. **Settings.** Through the Management API, configure the selected source, then save its allowlist and any worker prepare command and delivery prompts. If a save returns `restarting: true`, wait for the runtime and reread revisions before the next save.
 4. **Failures.** A refused save names the setup problem in its response body. Find it in the Troubleshooting table of `docs/006-deployment.md`, fix it, and continue. Ask the operator only for what you cannot fix yourself.
@@ -66,6 +66,6 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 `scripts/dsh-superagent status` exits 0 with no setup problem. If you run in the operator's own DSH profile, create the hourly check of the Hourly check section of `docs/006-deployment.md` with your schedule tool; otherwise give the operator its prompt to schedule there. Then send one message, under 300 words:
 
 - The panel URL, and that the **Superagent** entry in the sidebar is where to look.
-- How to try it: from an allowed account, mention the Feishu bot in a configured chat. For the DingTalk pilot, check the HiFox status in the panel and follow the pilot acceptance procedure.
+- How to try it: from an allowed account, mention the Feishu bot in a configured chat. For DingTalk, send an actionable mention or direct message and check the Ticket for its Codex thread.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.

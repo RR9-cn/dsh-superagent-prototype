@@ -65,10 +65,10 @@ The concepts above and their rules are reusable. The Source implementations, the
 
 | Part | In this repository |
 | --- | --- |
-| Source | Feishu live events, history recovery and subscribed topics; DingTalk mentions and references when the HiFox pilot is mounted |
+| Source | Feishu live events, history recovery and subscribed topics; DingTalk group messages, direct messages and mentions |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
-| Executor | A DSH Session and directory, or a HiFox task and run for work routed to the pilot |
-| Channel | Feishu topic replies and DingTalk quoted replies |
+| Executor | A Codex Desktop thread in a verified local workspace, reached through the Codex Bridge |
+| Channel | Feishu topic replies; DingTalk replies are off in the standard profile |
 
 ## Glossary
 

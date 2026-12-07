@@ -88,9 +88,9 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 - **Ready without a pull request:** a `ready` Report ends the Ticket as completed.
 - **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
-### HiFox pilot
+### Codex execution
 
-A Ticket routed to HiFox binds to a remote task and Run. The executor verifies that the Run belongs to the task and input revision, then checks the evidence before recording a result and sending a channel reply. Missing evidence stays visible on the Ticket.
+A Ticket routed to Codex binds to one Codex Desktop thread in a verified local workspace. DSH saves each dispatch before it calls the Codex Bridge and follows the dispatched turn. When the turn ends, DSH checks that turn's own evidence before it records a result. Missing evidence keeps the Ticket waiting for a person's review. Tickets accepted under the retired HiFox executor end on startup and remain as history.
 
 ### Follow-ups and context Threads
 
