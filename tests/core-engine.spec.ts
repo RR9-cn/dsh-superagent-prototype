@@ -73,6 +73,32 @@ function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
   return decision
 }
 
+it.each(['dingtalk', 'feishu', 'another-source'])('verifies requester follow-ups independently of the %s adapter', source => {
+  const h = harness()
+  const owner = { ...member, source }
+  const work = { source, id: 'work' }
+  const context = { source, id: 'context' }
+  const initial = trigger('1', { source, actor: owner, threads: [work] })
+  h.engine.receive(initial)
+  h.pump()
+  const id = h.decide(h.requests[0]!, { kind: 'accept', title: 'Investigate', scope: 'Investigate', reason: 'requested', acknowledgement: 'ok' }).ticketId!
+  h.engine.followForContext(id, context)
+  h.engine.receive(trigger('2', { source, actor: owner, threads: [work], text: 'Stash the changes, then create the branch' }))
+  h.engine.receive(trigger('3', { source, actor: { ...owner, id: 'someone-else' }, threads: [work] }))
+  h.engine.receive(trigger('4', { source, actor: owner, threads: [context] }))
+  h.engine.receive(trigger('5', { source, actor: owner, threads: [work], human: false }))
+  h.engine.receive(trigger('6', { source, actor: { ...owner, source: 'different-source' }, threads: [work] }))
+  h.engine.receive(trigger('8', { source, actor: owner, addressed: 'direct', threads: [{ source, id: 'filtered' }], meta: { blocked: true } }))
+  h.engine.attach(id, '8')
+  h.setVersion('revoked')
+  h.engine.receive(trigger('7', { source, actor: owner, threads: [work] }))
+
+  const ticket = h.repo.tickets.get(id)!
+  expect(ticket.mandate.scope).toBe('Investigate')
+  expect(ticket.inputs.filter(input => input.kind === 'trigger' && input.requesterFollowup).map(input =>
+    input.kind === 'trigger' && input.triggerId)).toEqual(['2'])
+})
+
 it('supersedes an in-flight inferred evaluation when a verified mention arrives', () => {
   const h = harness({ gate: message => message.addressed
     ? { admissible: true, strength: 'explicit', basis: { via: 'addressed', addressed: message.addressed } }

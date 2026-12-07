@@ -18,3 +18,10 @@ export const fill = (template: string, values: Record<string, string>): string =
 /** Case-insensitive comparison for source identities. */
 export const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
 export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** Masks credential patterns in excerpts prepared for models or outbound notifications. */
+export function redactSecrets(text: string): string {
+  return text.replace(/-----BEGIN [^\n]+ PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]+ PRIVATE KEY-----|$)/g, '[redacted]')
+    .replace(/\b(?:Bearer\s+|(?:api[_ -]?key|access[_ -]?token|password|secret)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '[redacted]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,})\b/g, '[redacted]')
+}

@@ -776,7 +776,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
       let value
       if (name === 'list_codex_projects') value = { projects: [{ path: workspace, label: 'Fixture' }, { path: ${JSON.stringify(outside)}, label: 'Outside' }] }
       if (name === 'start_codex_thread' || name === 'send_to_codex_thread') {
-        appendFileSync(file, JSON.stringify({ name, prompt: args.prompt }) + '\\n')
+        appendFileSync(file, JSON.stringify({ name, threadId: args.threadId, prompt: args.prompt }) + '\\n')
         value = { threadId, deliveryId: threadId, deliveryStatus: 'accepted' }
       }
       if (name === 'read_codex_thread') {
@@ -909,7 +909,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
     }
   }
   const directFollowup = dingTalkMessage('unquoted-direct-followup', { addressed: 'direct',
-    at: new Date().toISOString(), text: '检查刚才样本的生成结果。' })
+    at: new Date().toISOString(), text: '暂存本地改动，然后创建分支。' })
   const directFollowupId = key('dingtalk', directFollowup.conversationId, directFollowup.messageId)
   expect(runtime.receiveDingTalk(directFollowup)).toBe('stored')
   await runtime.idle()
@@ -978,7 +978,12 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(original.mock.calls.map(call => call[2])).toContain('turn-3')
   expect(writes[0].prompt).not.toContain('DSH_RESULT')
   expect(writes[1].prompt).toContain('继续核对另一个样本。')
-  expect(writes[2].prompt).toContain('检查刚才样本的生成结果。')
+  expect(writes[2].threadId).toBe(threadId)
+  expect(writes[2].prompt).toContain('Authorized scope:')
+  const followupPayload = JSON.parse(writes[2].prompt.split('\n\n').at(-2))
+  expect(followupPayload.inputs).toContainEqual(expect.objectContaining({
+    requesterFollowup: true, evidence: expect.objectContaining({ text: '暂存本地改动，然后创建分支。' }),
+  }))
   expect(writes[3].prompt).toContain('验收-42')
 
   original.mockResolvedValueOnce({ status: 'completed', items: [
@@ -1008,13 +1013,93 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(runtime.receiveDingTalk(evidenceReview)).toBe('stored')
   await runtime.idle()
   const result = await route({ kind: 'accept', trigger_id: key('dingtalk', evidenceReview.conversationId, evidenceReview.messageId),
-    codex_workspace: workspace, title: '核对任务数量', acknowledgement: '检查任务中是否有 20 条记录。' })
+    codex_workspace: workspace, title: '核对任务数量', acknowledgement: '检查任务中是否有 20 条记录。',
+    reviewed_ticket_ids: [automatedId], reason: '任务数量核对与运行测试是两项工作。' })
   const reviewId = (result.ticket as { ticket_id: string }).ticket_id
   await runtime.effects.idle('codex-acceptance')
   expect(review).toHaveBeenCalledTimes(1)
   expect(runtime.store.tickets.get(reviewId)).toMatchObject({ ended: { outcome: 'completed' },
     assignments: [{ report: { state: 'ready', summary: expect.stringContaining('Task 42 contains 20 entries') } }] })
 
+  // The December 7 question quoted a file posted by another sender on a different message thread.
+  const reportMessage = (messageId: string, at: string, text: string, overrides: Partial<DingTalkMessage> = {}) =>
+    dingTalkMessage(messageId, { conversationId: 'report-replay', addressed: 'direct', at, text, ...overrides })
+  const receive = async (message: DingTalkMessage) => {
+    expect(runtime.receiveDingTalk(message)).toBe('stored')
+    await runtime.idle()
+    return key('dingtalk', message.conversationId, message.messageId)
+  }
+  const mockReportEvidence = (output: string) => {
+    review.mockImplementationOnce(async (_model, input) => ({
+      outcome: 'pass', reason: output,
+      checks: input.requests.map(request => ({ requestId: request.id, requirement: request.text,
+        evidenceId: 'report-query', quote: output })),
+    }))
+    original.mockResolvedValueOnce({ status: 'completed', items: [
+      { type: 'CommandExecution', id: 'report-query', command: 'inspect-report', status: 'completed', exitCode: 0,
+        aggregated_output: output },
+    ] })
+  }
+  const acceptReport = (trigger_id: string, title: string) => route({
+    kind: 'accept', trigger_id, title, acknowledgement: title, codex_workspace: workspace,
+  })
+  const reportOrigin = await receive(reportMessage('monthly-export', '2026-12-07T03:17:09.379Z', '可以分成 月份么？'))
+  mockReportEvidence('已核对227个商户的10月和11月分月报表。')
+  const monthly = await acceptReport(reportOrigin, '把商户充值消耗TOKEN成本数据按月拆分')
+  const monthlyId = (monthly.ticket as { ticket_id: string }).ticket_id
+  await runtime.effects.idle('codex-acceptance')
+  const finished = runtime.store.tickets.get(monthlyId)!
+  expect(finished.ended).toMatchObject({ by: 'executor', outcome: 'completed' })
+  const file = reportMessage('report-file', '2026-12-07T03:27:49.693Z',
+    '[文件] 商户充值消耗TOKEN与月度成本-2026年10-11月.xlsx', { senderId: 'report-file-sender' })
+  await route({ kind: 'ignore', trigger_id: await receive(file), reason: '仅投递已产出的分月报表。' })
+  const costsOrigin = await receive(reportMessage('cost-columns', '2026-12-07T03:28:18.000Z',
+    '所以还有两列是全部渠道成本', { senderId: file.senderId }))
+  const costs = await acceptReport(costsOrigin, '导出表增加两列全部渠道成本')
+  const costsId = (costs.ticket as { ticket_id: string }).ticket_id
+  await runtime.idle()
+  runtime.engine.stopTicket(costsId)
+  const refund = reportMessage('refund-question', '2026-12-07T03:46:21.518Z',
+    '这个数据有考虑退款么？', { replyToMessageId: file.messageId })
+  const refundId = await receive(refund)
+  const refundThread = runtime.engine.candidate(refundId)!.thread.key
+  expect(runtime.store.triggers.get(refundId)?.threads).not.toEqual(runtime.store.triggers.get(reportOrigin)?.threads)
+  expect(await runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: refundId })).toMatchObject({
+    completed_dingtalk_work: [{ ticket_id: monthlyId, state: 'completed', source_request: `trigger/${reportOrigin}` }],
+  })
+  await expect(acceptReport(refundId, '确认导出数据是否包含退款')).rejects.toThrow('completed work shown')
+  const ticketCount = runtime.store.tickets.list().length
+  const beforeReplay = readFileSync(calls, 'utf8')
+  const attachRefund = (ticket_id: string, trigger_id = refundId) => route({
+    kind: 'attach', trigger_id, ticket_id, note: '原发起人在同一单聊引用该分月报表，追问退款口径。',
+  })
+  const stoppedFollowup = await receive(reportMessage('stopped-followup', refund.at,
+    '刚才全部渠道成本的两列还要继续确认。', { senderId: file.senderId }))
+  expect(await runTool(runtime.masterId, 'orchestrator_dingtalk_context', { trigger_id: stoppedFollowup })).toMatchObject({
+    completed_dingtalk_work: [],
+  })
+  await expect(attachRefund(costsId, stoppedFollowup)).rejects.toThrow('verified message thread')
+  for (const overrides of [{ senderId: 'other-requester' }, { conversationId: 'other-conversation' }]) {
+    const id = await receive(reportMessage(`refund-${Object.values(overrides)[0]}`, refund.at, refund.text, overrides))
+    expect(runtime.engine.candidate(id)?.strength).toBe('explicit')
+    await expect(attachRefund(monthlyId, id)).rejects.toThrow('verified message thread')
+  }
+  expect(runtime.store.tickets.get(costsId)?.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
+  expect(readFileSync(calls, 'utf8')).toBe(beforeReplay)
+  mockReportEvidence('已复核10月和11月分月口径，导出SQL未扣减退款。')
+  expect(await attachRefund(monthlyId)).toMatchObject({ ticket: { ticket_id: monthlyId } })
+  await runtime.idle()
+  await runtime.effects.idle('codex-acceptance')
+  expect(runtime.receiveDingTalk(refund)).toBe('duplicate')
+  expect(runtime.store.tickets.list()).toHaveLength(ticketCount)
+  expect(runtime.store.threads.get(refundThread)?.subscriptions).toEqual([])
+  expect(runtime.store.triggers.disposition(refundId)?.fanout).toEqual([monthlyId])
+  expect(runtime.store.tickets.get(monthlyId)).toMatchObject({
+    mandate: finished.mandate, ended: { by: 'executor', outcome: 'completed' },
+    assignments: [finished.assignments[0], { report: { state: 'ready', summary: expect.stringContaining('自动验收通过') } }],
+  })
+  const replayWrites = readFileSync(calls, 'utf8').slice(beforeReplay.length).trim().split('\n').map(line => JSON.parse(line))
+  expect(replayWrites).toEqual([{ name: 'send_to_codex_thread', threadId, prompt: expect.stringContaining(refund.text) }])
 })
 
 it('calibrates existing SQLite notes once at 02:00 Beijing time and leaves daytime messages out', async () => {

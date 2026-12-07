@@ -57,9 +57,12 @@ export class Intake extends EnginePart {
         return 'stored'
       }
     }
+    const workTickets = [...reached.values()].filter(({ context }) => !context)
     for (const [ticketId, { ticket, context: followed }] of reached) {
+      const requesterFollowup = !followed && workTickets.length === 1 && this.tickets.requesterFollowup(ticket, trigger)
       this.tickets.addInput(ticket, { id: key('input', ticketId, 'trigger', trigger.id), kind: 'trigger', triggerId: trigger.id, at,
-        ...trigger.human ? { human: true } : {}, ...followed ? { context: true } : {} })
+        ...trigger.human ? { human: true } : {}, ...followed ? { context: true } : {},
+        ...requesterFollowup ? { requesterFollowup: true } : {} })
     }
     const fanout = [...reached.keys()], context = fanout.filter(id => reached.get(id)!.context)
     const disposition = { fanout, ...context.length ? { context } : {}, at }

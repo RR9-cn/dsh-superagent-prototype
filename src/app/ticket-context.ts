@@ -29,7 +29,7 @@ export const batchLine = (trigger: Trigger) => ({ trigger_id: trigger.id, from: 
 export const batchOf = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger[] => ticket.origin.triggerIds
   .filter(id => id !== ticket.origin.triggerId).flatMap(id => host.store.triggers.get(id) ?? [])
 const RESUMED = 'This ticket ended earlier and the message that follows, on its thread, resumed it under the same mandate. If it asks for '
-  + 'more within the original scope, inspect the worktree, git history and PR state and continue; if it asks for work beyond that scope or '
+  + 'work within the original scope or is a verified requester_followup that clearly updates this ticket, check existing work and continue within team rules. If it asks for other work outside scope or work '
   + 'for another ticket, hand it back with orchestrator_trigger_handback and report dropped; if it needs nothing, such as thanks, '
   + 'report dropped without a message. Report ready when the follow-up is done. Do not repeat completed work.'
 /** Formats a policy-change input for the worker; inputs recorded before `effect` existed fall back to a general notice. */
@@ -54,7 +54,7 @@ export const inputResource = (ticketId: string, inputId: string): string => `tic
 export function inputMessage(input: TicketInput, trigger?: object): string | undefined {
   // Mark triggers arriving on context-only subscriptions so the worker knows they are not addressed to the ticket.
   if (input.kind === 'trigger') return JSON.stringify({ ...trigger ?? { trigger_id: input.triggerId, read: `trigger/${input.triggerId}` },
-    ...input.context ? { context: true } : {} })
+    ...input.context ? { context: true } : {}, ...input.requesterFollowup ? { requester_followup: true } : {} })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`

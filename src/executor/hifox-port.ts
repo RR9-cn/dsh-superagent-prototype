@@ -31,7 +31,7 @@ export interface HiFoxWorkOrder {
   taskUuid: string
   launchKey: string
   inputRevision: string
-  initialClues: { triggerId: string; text: string; conversationId: string; messageId: string; at: string; quotedMessageId?: string }[]
+  initialClues: { triggerId: string; text: string; conversationId: string; messageId: string; at: string; quotedMessageId?: string; requesterFollowup?: true }[]
   quotedClue?: { conversationId: string; messageId: string; text: string }
   routingNote?: string
   supplementalNotes?: string[]

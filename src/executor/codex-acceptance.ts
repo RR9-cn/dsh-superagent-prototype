@@ -1,12 +1,7 @@
 import { z } from 'zod'
+import { redactSecrets } from '../infra/text.ts'
 
 const limit = 850
-
-export function redactAcceptanceText(text: string): string {
-  return text.replace(/-----BEGIN [^\n]+ PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]+ PRIVATE KEY-----|$)/g, '[redacted]')
-    .replace(/\b(?:Bearer\s+|(?:api[_ -]?key|access[_ -]?token|password|secret)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '[redacted]')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,})\b/g, '[redacted]')
-}
 
 export interface AcceptanceEvidence { id: string; command?: string; exitCode?: number; tool?: string; output: string }
 export interface AcceptanceRequest {
@@ -36,14 +31,14 @@ export function acceptanceEvidence(items: readonly unknown[]): AcceptanceEvidenc
       const record = command.safeParse({ ...item, exitCode: item.exitCode ?? item.exit_code,
         output: item.aggregatedOutput ?? item.aggregated_output }).data
       if (!record) continue
-      const output = redactAcceptanceText(record.output?.trim() ?? '')
-      results.set(record.id, { id: record.id, command: redactAcceptanceText(record.command).slice(0, 400), exitCode: record.exitCode,
+      const output = redactSecrets(record.output?.trim() ?? '')
+      results.set(record.id, { id: record.id, command: redactSecrets(record.command).slice(0, 400), exitCode: record.exitCode,
         output: output.length > limit * 2 ? output.slice(0, limit) + '\n[…]\n' + output.slice(-limit) : output })
     } else if (item.type === 'mcpToolCall' || item.type === 'McpToolCall') {
       const record = query.safeParse(item).data
       if (!record || record.result.isError) continue
       const text = z.object({ type: z.literal('text'), text: z.string() })
-      const output = redactAcceptanceText(record.result.content.flatMap(part => text.safeParse(part).data?.text ?? []).join('\n'))
+      const output = redactSecrets(record.result.content.flatMap(part => text.safeParse(part).data?.text ?? []).join('\n'))
         .trim().slice(0, limit * 2)
       if (output) results.set(record.id, { id: record.id, tool: record.tool, output })
     }

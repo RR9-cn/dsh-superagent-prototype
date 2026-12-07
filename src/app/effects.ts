@@ -40,6 +40,9 @@ export interface EffectPayloads {
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
+  'gmail-replies': Record<string, never>
+  /** Sends a ticket creation, review request or completion to the operator's Gmail account. Older queued completions use endedAt. */
+  'gmail-delivery': { ticketId: string; recipient: string } & ({ createdAt: string } | { reviewAt: string } | { endedAt: string })
 }
 export type EffectKind = keyof EffectPayloads
 interface Handler<K extends EffectKind> {

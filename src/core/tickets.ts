@@ -118,7 +118,7 @@ export class Tickets extends EnginePart {
    * then decides it, as it decides a message that reached the ticket on its own Thread; a worker that does not hold the
    * message as its ticket's takes it as a new Input, which wakes an ended ticket as any attached message does.
    */
-  attach(ticketId: string, trigger: Trigger, note?: string, subscribe = true): void {
+  attach(ticketId: string, trigger: Trigger, note?: string, subscribe = true, verifiedResultReply = false): void {
     if (subscribe) for (const ref of trigger.threads) this.subscribe(ticketId, ref)
     // A person's sending it to Eval, which routed it here, is over, and so is the ticket's reading it for context only.
     const current: TriggerDisposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
@@ -130,8 +130,10 @@ export class Tickets extends EnginePart {
     const id = key('input', ticketId, 'trigger', trigger.id)
     const existing = ticket.inputs.find(input => input.id === id)
     const at = this.now()
+    const requesterFollowup = !current.filtered && (verifiedResultReply || !!trigger.addressed)
+      && this.requesterFollowup(ticket, trigger, verifiedResultReply)
     const input = (inputId: string): TicketInput => ({ id: inputId, kind: 'trigger', triggerId: trigger.id, at, ...(note ? { note } : {}),
-      ...trigger.human ? { human: true } : {} })
+      ...trigger.human ? { human: true } : {}, ...requesterFollowup ? { requesterFollowup: true } : {} })
     if (existing?.kind !== 'trigger') this.addInput(ticket, input(id))
     else if (note && ticket.undelivered.includes(id)) { existing.note = note; ticket.updatedAt = at; this.repo.tickets.save(ticket) }
     // A person sent it to Eval, or the ticket let it go before its worker took it up, read it for context only, or ended after
@@ -248,6 +250,13 @@ export class Tickets extends EnginePart {
     for (const id of tickets) this.emit('thread.unsubscribed', { threadKey: current.key, ticketId: id, by, ...(reason ? { reason } : {}) })
     return true
   }
+  /** Decide who may give the executor new instructions on an already linked ticket. */
+  requesterFollowup(ticket: Ticket, trigger: Trigger, verifiedResultReply = false): boolean {
+    const { actor, strength } = ticket.mandate
+    const sameRequester = !!actor.id && trigger.actor.id === actor.id && trigger.actor.source === actor.source
+    return trigger.human && strength === 'explicit' && trigger.at >= ticket.createdAt
+      && (sameRequester || verifiedResultReply) && this.policy().revalidate(ticket.mandate)
+  }
   /**
    * Add an Input once (idempotently) and ask the Executor to deliver it, or to launch again a pending Assignment whose launch
    * failed once no person is waited for: a Policy change alone does not launch it again.
@@ -267,13 +276,15 @@ export class Tickets extends EnginePart {
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
-   * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
+   * and no new accept Decision. A verified requester Input can direct additional work within team rules. A ticket whose
+   * Mandate the current Policy no longer holds stays ended and
    * takes nothing (see `refuse`). While processing is paused the message waits, and the first pass after the pause resumes
    * the ticket under the Policy then. Reads the ticket afresh, so it is idempotent and leaves an already-resumed ticket alone.
    */
-  wake(ticketId: string): void {
+  wake(ticketId: string, confirmedResultReply = false): void {
     const ticket = this.repo.tickets.get(ticketId)
-    if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
+    if (!ticket || liveTicket(ticket) || (ticket.ended?.by === 'human' && !(confirmedResultReply && ticket.ended.outcome === 'completed'))
+      || !ticket.undelivered.length) return
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
@@ -282,6 +293,7 @@ export class Tickets extends EnginePart {
     if (first?.kind !== 'trigger') return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
+    if (confirmedResultReply) delete ticket.requesterCompletion
     const assignment = this.newAssignment(ticket)
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }

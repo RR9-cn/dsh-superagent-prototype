@@ -241,6 +241,8 @@ export type TicketInput =
   | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
     /** It reached the ticket only on a Thread its Executor follows for context. */
     context?: true
+    /** The host verified the requester and linked this follow-up to this ticket. */
+    requesterFollowup?: true
     /**
      * When the worker's Session took the message that carried it into a step, from which its model reads it; `null` while
      * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.

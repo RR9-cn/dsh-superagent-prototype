@@ -310,6 +310,8 @@ The app still has a few channel-specific integrations:
 | `src/app/obsidian-memory.ts` | Dedicated local Vault storage for ticket checkpoints and reusable orchestration lessons |
 | `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
+| `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
+| `src/app/gmail-delivery.ts` | Sends ticket creation and completion through Gmail with a persistent send receipt |
 | `src/app/dingtalk-clarifications.ts` | Sends open HiFox clarification questions and records verified DingTalk replies as ticket notes |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
@@ -428,6 +430,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
+| `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |

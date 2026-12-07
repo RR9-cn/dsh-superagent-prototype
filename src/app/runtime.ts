@@ -51,6 +51,8 @@ import { ObsidianMemory } from './obsidian-memory.ts'
 import { MatterMemory, matterTicketRevision, type MatterEvidence } from './matter-memory.ts'
 import { routineAcknowledgement, waitingDingTalkResult } from './dingtalk-memory-signal.ts'
 import { Outbox } from './outbox.ts'
+import { gmailDelivery } from './gmail-delivery.ts'
+import { gmailReplies } from './gmail-replies.ts'
 import { dingTalkClarifications } from './dingtalk-clarifications.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
@@ -244,13 +246,15 @@ export class Runtime extends Service implements SourceHost {
         this.dingTalkListener = hiFoxPilot.createDingTalkListener?.(message => this.receiveDingTalk(message))
       }
       const direct = machine.codexExecutor
+      const deliverGmail = gmailDelivery({ stateDir: machine.stateDir, store, effects, lifetime: this.lifetime,
+        authorized: ticket => policy().revalidate(ticket.mandate), paused: () => this.paused() || this.closing() })
       const codex = direct ? new CodexExecutor(store, effects, direct, () => runtime.engine,
         ticket => policy().revalidate(ticket.mandate), () => this.paused() || this.closing(), this.lifetime, undefined,
         input => {
           const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
           const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
           return this.reviewAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
-        }) : undefined
+        }, ticket => deliverGmail(ticket, 'review'), () => prompts.current().config) : undefined
       if (direct) {
         const scope = {}
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
@@ -322,9 +326,18 @@ export class Runtime extends Service implements SourceHost {
         }, emit: event => {
           if (event.type === 'ticket.created' || event.type === 'ticket.resumed') {
             const ticket = store.tickets.get(event.data.ticketId)
-            if (ticket) syncTicketMatter(ticket)
+            if (ticket) {
+              syncTicketMatter(ticket)
+              if (event.type === 'ticket.created') deliverGmail(ticket, 'created')
+            }
           }
-          if (memory && event.type === 'ticket.ended') store.forgetTicketProgress(event.data.ticketId)
+          if (event.type === 'ticket.ended') {
+            if (memory) store.forgetTicketProgress(event.data.ticketId)
+            if (event.data.outcome === 'completed') {
+              const ticket = store.tickets.get(event.data.ticketId)
+              if (ticket) deliverGmail(ticket, 'completed')
+            }
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -337,6 +350,8 @@ export class Runtime extends Service implements SourceHost {
         } })
       const allowMemoryReview = () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
+      if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
+        paused: () => this.paused() || this.closing(), continueTicket: (ticketId, trigger) => engine.continueFromResult(ticketId, trigger) })
       if (memory && direct && machine.dingTalkMemoryPull !== false) {
         effects.handle('dingtalk-memory-review', async ({ messageId }) => {
           const message = store.read.dingTalkPulledMessage(messageId)

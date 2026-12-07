@@ -203,6 +203,25 @@ export class Engine {
       return this.repo.tickets.get(ticketId)!
     })
   }
+  /**
+   * Continue a Codex ticket with an authenticated reply to its result. The caller has already verified the result
+   * binding and the operator's source identity. This goes directly to the existing assignment or resumes the same ticket.
+   */
+  continueFromResult(ticketId: string, trigger: Trigger): 'continued' | 'duplicate' | 'ineligible' | 'paused' {
+    return this.repo.atomic(() => {
+      if (this.repo.triggers.get(trigger.id)) return 'duplicate'
+      const ticket = this.repo.tickets.get(ticketId)
+      const policy = this.options.policy()
+      if (policy.paused) return 'paused'
+      if (!ticket || ticket.executionTarget !== 'codex' || (ticket.ended && ticket.ended.outcome !== 'completed')
+        || !trigger.human || !policy.revalidate(ticket.mandate) || trigger.at < ticket.createdAt) return 'ineligible'
+      this.repo.triggers.save(trigger)
+      this.tickets.attach(ticketId, trigger, undefined, false, true)
+      this.tickets.wake(ticketId, true)
+      return 'continued'
+    })
+  }
+
   /** Apply a reviewed source message to exactly one open ticket, without routing it as a new request. */
   applyReviewedEvidence(ticketId: string, trigger: Trigger, action: 'continue' | 'close'): 'continued' | 'closed' | 'already_received' | 'ineligible' {
     return this.repo.atomic(() => {

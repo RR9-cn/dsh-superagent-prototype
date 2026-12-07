@@ -44,6 +44,14 @@ export function openDingTalkWork(store: Pick<Store, 'tickets' | 'triggers'>, tri
     source_request: `trigger/${ticket.origin.triggerId}`,
   }))
 }
+
+/** Completed work in the same direct conversation for the original requester, with its Codex binding intact. */
+export function completedDingTalkWork(store: Pick<Store, 'tickets'>, trigger: Trigger, ticketId?: string) {
+  const conversation = dingTalkMeta(trigger.meta)?.conversationId
+  if (trigger.source !== DINGTALK || !trigger.human || trigger.addressed !== 'direct' || !conversation) return []
+  return store.tickets.completedDingTalkCodex(conversation, trigger.actor.id, ticketId)
+    .map(ticket => ({ ...ticketCard(ticket), source_request: `trigger/${ticket.origin.triggerId}` }))
+}
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate) {
   const primary = candidate.triggers.at(-1)!
@@ -61,10 +69,11 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
-    ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary) } : {}),
+    ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary),
+      completed_dingtalk_work: completedDingTalkWork(host.store, primary) } : {}),
     ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
     next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
-      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the request with open_dingtalk_work before routing. Attach a verified continuation; use manual if its destination is uncertain. For new work choose the active executor as dispatch says.'
+      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the request with open_dingtalk_work and completed_dingtalk_work before routing. Attach a verified continuation; use manual if its destination is uncertain. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }

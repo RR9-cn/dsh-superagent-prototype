@@ -259,6 +259,19 @@ export class Store implements Repositories {
       `SELECT value FROM ticket WHERE open IS NULL AND value ->> '$.ended.outcome' IN ('completed', 'merged')
        ORDER BY value ->> '$.ended.at' DESC, rowid DESC LIMIT ?`,
     ).all(limit).map(row => JSON.parse(String(row.value)) as Ticket),
+    completedDingTalkCodex: (conversation: string, requester: string, ticketId?: string): Ticket[] => this.db.prepare(
+      `SELECT t.value FROM ticket t
+       JOIN trigger origin ON origin.id = t.value ->> '$.origin.triggerId'
+       JOIN codex_ticket_binding b ON b.ticket = t.id
+       WHERE t.open IS NULL AND t.value ->> '$.ended.by' = 'executor' AND t.value ->> '$.ended.outcome' = 'completed'
+         AND t.value ->> '$.executionTarget' = 'codex' AND origin.value ->> '$.source' = 'dingtalk'
+         AND origin.value ->> '$.meta.conversationId' = ? AND origin.value ->> '$.actor.id' = ?
+         AND t.value ->> '$.mandate.actor.id' = origin.value ->> '$.actor.id'
+         AND b.value ->> '$.workspace' = t.value ->> '$.codexTarget.workspace'
+         AND b.value ->> '$.state' = 'completed' AND length(b.value ->> '$.threadId') > 0
+         AND (? IS NULL OR t.id = ?)
+       ORDER BY t.value ->> '$.ended.at' DESC, t.rowid DESC LIMIT 8`,
+    ).all(conversation, requester, ticketId ?? null, ticketId ?? null).map(row => JSON.parse(String(row.value)) as Ticket),
     /** Newest first. */
     open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
     /** Newest first. */

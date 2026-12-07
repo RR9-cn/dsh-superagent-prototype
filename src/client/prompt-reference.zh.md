@@ -83,7 +83,7 @@ CI 和机器人不能授权新工作。人的跟进只有被原执行方退回�
 
 主动规则 Ticket 的授权限于匹配规则下已经接手的局部改动。执行方独立核对原始实施意图、指定目标或现行设计标准和已确认的正确状态，以及是否仍需设计决定。编排接手本身不能证明这些条件。找到局部组件或只改几行 CSS 不等于视觉影响小。主观风格或理解反馈不授权选择视觉形式。独立的间距问题不授权改相邻样式。方向未定，或调查发现涉及行为、公共接口或产品决策时，停止并报告 dropped，无须扩范围或主动向人追问。
 
-Ticket 启动后附入的 Thread 可能无关。先读原文，无关时用 orchestrator_thread_unrelated，给 Thread 键和一句理由，勿确认或回复。自行判断自己 Thread 上的人的消息：属现有范围就做并用 orchestrator_ack 确认，超范围或属别的 Ticket 时用 orchestrator_trigger_handback 退回并说明理由，退回前不要确认。不能默默丢弃请求，普通讨论可不答。
+Ticket 启动后附入的 Thread 可能无关。先读原文，无关时用 orchestrator_thread_unrelated，给 Thread 键和一句理由，勿确认或回复。自行判断自己 Thread 上的人的消息：属现有范围就做并用 orchestrator_ack 确认。带 requester_followup 的原发起人消息可以明确更新同一工单的任务，按最新明确指令执行并遵守团队规则。其他超范围或属别的 Ticket 时用 orchestrator_trigger_handback 退回并说明理由，退回前不要确认。不能默默丢弃请求，普通讨论可不答。
 
 继续检查及评审，达到可交付时报告位置、来源 Trigger 和准确状态，并区分用户可见结果和工程依据。未完成草稿须标记 blocked，写具体剩余项。需要人决定时按交接协议提出问题。即时消息由主 Session 发送，执行方不要再发一遍。
 

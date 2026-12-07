@@ -17,7 +17,9 @@ The Source records whether a message addresses the agent: `mention` for a mentio
 
 ### Subscriptions: continuing existing work
 
-Every message on a subscribed Thread reaches its subscribed Tickets as context, including messages from bots and CI. This delivery bypasses the gate and grants no new authority. Each Ticket remains limited by its Mandate.
+Every message on a subscribed Thread reaches its subscribed Tickets, including messages from bots and CI. Subscription delivery alone grants no authority.
+
+A follow-up from the verified requester of an explicit Ticket can direct additional work on that Ticket. The host marks it as a requester follow-up when a non-context subscription links it to exactly one Ticket, when an addressed message is routed to that Ticket, or when a result reply has a verified requester and Ticket binding. The original Mandate must still pass revalidation. The executor follows the latest clear direction for that Ticket within team rules. A bare approval needs a specific pending question. Other messages, quotes and attachments cannot add authority. The original Mandate and the source message remain available for audit.
 
 A person's message on a Ticket's own Thread belongs to that Ticket's Executor to decide. The same applies when the main Session attaches a message to a Ticket. While an Executor owns the message, it takes no Eval and gets no Decision. Each Executor either handles the request within its Ticket's scope or hands it back for routing elsewhere.
 
@@ -27,7 +29,7 @@ The main Session receives a follow-up notice. While an Executor owns the message
 
 ### Handing back and releasing follow-ups
 
-An Executor hands a message back once when it asks for work beyond the Ticket's scope or belongs to another Ticket. The Ticket keeps its Subscription. If an attached Thread is unrelated, the Executor hands back the messages it owns there.
+An Executor hands a message back once when it asks for work outside the original scope without a verified requester instruction for that work, or when it belongs to another Ticket. The Ticket keeps its Subscription. If an attached Thread is unrelated, the Executor hands back the messages it owns there.
 
 A message goes to a fresh Eval only after no Ticket still owns it. Its candidate includes the Executors' reasons. The gate judges it as an ordinary message on that Thread, and the main Session can accept it, attach it elsewhere or ignore it. Handing back a message the Ticket did not own, such as a bot message or one a person already sent to Eval, queues nothing.
 
