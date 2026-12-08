@@ -1,8 +1,9 @@
-/** One reminder for a Codex ticket that has waited for a person too long without any change. */
+/** One reminder for a Codex ticket that waited for a person too long, or whose awaited reply is overdue, without any change. */
 import { ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { PollAgain, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
+import { currentWaiting, waitingDue } from './ticket-waiting.ts'
 
 /** A person-stage ticket unchanged this long gets its one reminder. */
 export const REMINDER_AFTER_MS = 4 * 3_600_000
@@ -13,16 +14,30 @@ const HOUR = 3_600_000
 const BEIJING = 8 * HOUR
 export const ticketReminder = family<{ key: string; at: string }>('ticket-reminder:')
 
-/** The waiting state a reminder belongs to: the person stage and the last change. Any change starts a new state. */
-export function waitingKey(ticket: Ticket): string | undefined {
+/**
+ * What a reminder would be about and when it falls due: a person stage left unchanged four hours, or the time an awaited
+ * reply was promised by, a day after the wait began without one. Any change to the ticket or its due starts a new state.
+ */
+export function reminderState(store: Pick<Store, 'get'>, ticket: Ticket): { key: string; due: number; overdue: boolean } | undefined {
   if (ticket.ended || ticket.executionTarget !== 'codex') return undefined
   const stage = ticketStage(ticket)
-  return stage.stage === 'person' ? `${stage.action}:${ticket.updatedAt}` : undefined
+  if (stage.stage === 'person') {
+    return { key: `${stage.action}:${ticket.updatedAt}`, due: Date.parse(ticket.updatedAt) + REMINDER_AFTER_MS, overdue: false }
+  }
+  const waiting = stage.stage === 'idle' ? currentWaiting(store, ticket) : undefined
+  if (!waiting) return undefined
+  const due = waitingDue(waiting)
+  return { key: `overdue:${ticket.updatedAt}:${due}`, due, overdue: true }
+}
+
+/** The key of the ticket's current reminder state, if it has one. */
+export function waitingKey(store: Pick<Store, 'get'>, ticket: Ticket): string | undefined {
+  return reminderState(store, ticket)?.key
 }
 
 /** The reminder recorded for the ticket's current waiting state, if it was sent. */
 export function currentReminder(store: Pick<Store, 'get'>, ticket: Ticket): { key: string; at: string } | undefined {
-  const key = waitingKey(ticket)
+  const key = waitingKey(store, ticket)
   const reminder = key && store.get(ticketReminder(ticket.id))
   return reminder && reminder.key === key ? reminder : undefined
 }
@@ -55,9 +70,9 @@ export function ticketReminders(host: {
     let next = Infinity
     store.atomic(() => {
       for (const ticket of store.tickets.open()) {
-        const key = waitingKey(ticket)
-        if (!key || store.get(ticketReminder(ticket.id))?.key === key) continue
-        const due = Date.parse(ticket.updatedAt) + REMINDER_AFTER_MS
+        const state = reminderState(store, ticket)
+        if (!state || store.get(ticketReminder(ticket.id))?.key === state.key) continue
+        const { key, due } = state
         if (due > time) { next = Math.min(next, due); continue }
         store.set(ticketReminder(ticket.id), { key, at: new Date(time).toISOString() })
         host.remind(ticket, key)

@@ -20,7 +20,8 @@ import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/polic
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { key, type Ticket, type Trigger } from '../src/core/index.ts'
+import { key, ticketStage, type Ticket, type Trigger } from '../src/core/index.ts'
+import { ticketWaiting } from '../src/app/ticket-waiting.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
@@ -602,8 +603,8 @@ function dingTalkMessage(messageId: string, overrides: Partial<DingTalkMessage> 
   }
 }
 const DIRECT_THREAD = '0b6a8f6e-3c1d-4f7a-9e2b-5d4c3b2a1f00'
-/** Start with direct Codex execution against a stand-in Bridge whose dispatched turn keeps running. */
-async function startDirect(machine: Partial<Machine> = {}): Promise<string> {
+/** Start with direct Codex execution against a stand-in Bridge whose dispatched turn keeps running, or ends with `final`. */
+async function startDirect(machine: Partial<Machine> = {}, final?: string): Promise<string> {
   const root = join(realpathSync(directory), 'coding')
   const workspace = join(root, 'fixture')
   mkdirSync(workspace, { recursive: true })
@@ -615,6 +616,7 @@ async function startDirect(machine: Partial<Machine> = {}): Promise<string> {
     const calls = ${JSON.stringify(calls)}
     const workspace = ${JSON.stringify(workspace)}
     const threadId = ${JSON.stringify(DIRECT_THREAD)}
+    const final = ${JSON.stringify(final ?? null)}
     const result = (id, value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: value }) + '\\n')
     for await (const line of createInterface({ input: process.stdin })) {
       const { id, method, params } = JSON.parse(line)
@@ -634,8 +636,9 @@ async function startDirect(machine: Partial<Machine> = {}): Promise<string> {
         let requests = []
         try { requests = readFileSync(calls, 'utf8').trim().split('\\n').map(JSON.parse) } catch {}
         value = { thread: { id: threadId, hostId: 'local', cwd: workspace, status: { type: 'active' } },
-          turns: requests.map(({ prompt }, i) => ({ id: 'turn-' + i, status: 'inProgress',
-            items: [{ type: 'userMessage', content: [{ text: prompt }] }] })) }
+          turns: requests.map(({ prompt }, i) => ({ id: 'turn-' + i, status: final === null ? 'inProgress' : 'completed',
+            items: [{ type: 'userMessage', content: [{ text: prompt }] },
+              ...(final === null ? [] : [{ type: 'agentMessage', phase: 'final_answer', text: final }])] })) }
       }
       result(id, { content: [], structuredContent: value })
     }
@@ -946,7 +949,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(writes[1].prompt).toContain('继续核对另一个样本。')
   expect(writes[2].threadId).toBe(threadId)
   expect(writes[2].prompt).toContain('Authorized scope:')
-  const followupPayload = JSON.parse(writes[2].prompt.split('\n\n').at(-2))
+  const followupPayload = JSON.parse(writes[2].prompt.split('\n\n').find((part: string) => part.startsWith('{"request"'))!)
   expect(followupPayload.inputs).toContainEqual(expect.objectContaining({
     requesterFollowup: true, evidence: expect.objectContaining({ text: '暂存本地改动，然后创建分支。' }),
   }))
@@ -1176,6 +1179,25 @@ describe('DingTalk with direct Codex execution', () => {
     runtime.store.saveSettings({ ...settings, paused, sources: { ...settings.sources, dingtalk: { enabled, config: {} } } })
     await startDirect()
     expect(start).toHaveBeenCalledTimes(starts ? 1 : 0)
+  })
+
+  it('records a Codex turn that waits on someone else as waiting, without acceptance', async () => {
+    const final = '已定位导出缺退款列，需要李想提供导出样本才能验证。\nDSH_WAITING {"for":"李想","what":"导出样本"}'
+    const workspace = await startDirect({}, final)
+    const ticketId = await acceptDirect(workspace)
+    await runtime.idle()
+    const ticket = runtime.store.tickets.get(ticketId)!
+    expect(ticketStage(ticket)).toEqual({ stage: 'idle' })
+    expect(ticket.assignments.at(-1)?.report).toMatchObject({ state: 'waiting', summary: '已定位导出缺退款列，需要李想提供导出样本才能验证。' })
+    expect(runtime.store.get(ticketWaiting(ticketId))).toMatchObject({ for: '李想', what: '导出样本', since: ticket.assignments.at(-1)?.report?.at })
+    expect(runtime.effects.pending('codex-acceptance')).toBe(false)
+    const prompts = readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')
+    expect(prompts).toContain('DSH_WAITING')
+    expect((await api('GET', 'mate/snapshot')).body).toMatchObject({ tickets: [{ id: ticketId, stage: 'idle',
+      waiting: { for: '李想', what: '导出样本', overdue: false, newMessages: 0 } }] })
+    const later = await api('POST', `mate/tickets/${ticketId}/wait-longer`, { updatedAtMs: Date.parse(ticket.updatedAt) })
+    expect(later.status).toBe(200)
+    expect((await api('POST', `mate/tickets/${ticketId}/wait-longer`, { updatedAtMs: 1 })).status).toBe(400)
   })
 
   it('accepts addressed requests across conversations and keeps equal message and quote IDs apart', async () => {

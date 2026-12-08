@@ -17,8 +17,10 @@ final class MateState {
     /// Notices held back while do-not-disturb is on.
     var held = 0
 
-    var attention: [Ticket] { feed.tickets.filter { $0.stage == .person } }
+    var attention: [Ticket] { feed.tickets.filter(\.needsYou) }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
+    /// Waiting on someone else and not yet overdue.
+    var watching: [Ticket] { feed.tickets.filter { $0.stage == .idle && !$0.overdue } }
     var reviews: [Ticket] { feed.tickets.filter(\.awaitsReview) }
 }
 
@@ -93,7 +95,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.title = "Mate"
             panel.contentView = NSHostingView(rootView: PanelView(model: model,
                 open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) },
-                close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
+                waitLonger: { [weak self] in self?.waitLonger($0) }, close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
                 toggleCompanion: { [weak self] in self?.toggleCompanion() }, toggleNotes: { [weak self] in self?.toggleNotes() },
                 quit: { NSApp.terminate(nil) }))
             panelWindow = panel
@@ -297,6 +299,13 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.acceptingReviews.remove(ticket.id)
                 model.failedReviews[ticket.id] = ticket.updatedAt
             }
+        }
+    }
+
+    private func waitLonger(_ ticket: Ticket) {
+        Task {
+            try? await client.waitLonger(ticket)
+            await refresh()
         }
     }
 

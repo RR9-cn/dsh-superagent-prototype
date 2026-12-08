@@ -7,11 +7,12 @@ import { ProxyAgent } from 'undici'
 import { key, latestReport, ticketStage, type Ticket, type Trigger } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { redactSecrets } from '../infra/text.ts'
-import { pilotTrigger } from '../sources/dingtalk.ts'
+import { dingTalkMeta, pilotTrigger } from '../sources/dingtalk.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { ticketReminder, waitingKey } from './ticket-reminders.ts'
+import { currentWaiting, messagesSince, type Waiting } from './ticket-waiting.ts'
 
 const credentialsSchema = z.object({
   email: z.email().regex(/^[\x21-\x7e]+$/),
@@ -38,6 +39,11 @@ export const gmailRecipient = ({ email, dingTalkOwner }: GmailCredentials) => cr
 export const gmailResultId = (ticketId: string, endedAt: string) => createHash('sha256').update(ticketId).update('\0').update(endedAt).digest('hex')
 const creationId = (ticket: Ticket) => gmailResultId(ticket.id, `created:${ticket.createdAt}`)
 type MailKind = 'created' | 'review' | 'reminder' | 'completed'
+/** 「李想约定 12-09 18:00 前给导出样本」, in Beijing time. */
+export function awaited(waiting: Pick<Waiting, 'for' | 'what' | 'until'>): string {
+  const time = waiting.until && new Date(Date.parse(waiting.until) + 8 * 3_600_000).toISOString().slice(5, 16).replace('T', ' ')
+  return `${waiting.for}${time ? `约定 ${time} 前` : ''}给${waiting.what}`
+}
 const WAITING_LABELS: Record<string, string> = { review: '待验收', acceptance_failed: '验收未通过', failed: '执行失败',
   answer: '待回答', delivery: '输入未送达', blocked: '受阻' }
 
@@ -166,7 +172,8 @@ function ticketSubject(ticket: Ticket, title: string, kind: 'created' | 'complet
   return ['[SuperAgent]', ...encodeWords(`[${kind === 'created' ? '工单' : '成果'}] ${title} · ${ticket.id.slice(0, 12)}`)].join('\r\n ')
 }
 
-function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: string; kind: MailKind; canReply: boolean; remindedAt?: string },
+function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: string; kind: MailKind; canReply: boolean; remindedAt?: string;
+  waiting?: Waiting & { newMessages: number } },
   messageId: string, thread?: GmailThreadReply): { raw: string; subject: string } {
   const { email, kind, canReply } = mail
   const created = kind === 'created'
@@ -183,6 +190,7 @@ function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: str
   const stage = ticketStage(ticket)
   const waited = Math.floor(((sentAt ?? 0) - Date.parse(ticket.updatedAt)) / 3_600_000)
   const status = created ? '我已接手这张工单。'
+    : reminding && mail.waiting ? `${awaited(mail.waiting)}，到现在没动静。${mail.waiting.newMessages ? `原会话之后有 ${mail.waiting.newMessages} 条新消息，请看一眼是否已经给了。` : '原会话之后没有新消息。'}`
     : reminding ? `这张工单${stage.stage === 'person' ? WAITING_LABELS[stage.action] ?? '等你处理' : '等你处理'}，已经放了 ${waited} 小时，还没人处理。请到桌面便签处理。`
     : reviewing ? reviewStatus
       : ticket.ended?.by === 'human' ? '已人工确认完成。'
@@ -213,7 +221,7 @@ function message(ticket: Ticket, origin: Trigger | undefined, mail: { email: str
 
 export function gmailDelivery(host: {
   stateDir: string
-  store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'atomic'>
+  store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'atomic' | 'db'>
   effects: Pick<Effects, 'handle' | 'enqueue' | 'pending'>
   authorized(ticket: Ticket): boolean
   paused(): boolean
@@ -237,7 +245,7 @@ export function gmailDelivery(host: {
       if (!ticket || gmailRecipient(credentials) !== recipient || !host.authorized(ticket)) return
       const sameEvent = 'createdAt' in event ? ticket.createdAt === event.createdAt
         : 'reviewAt' in event ? pendingReview(ticket)?.at === event.reviewAt
-          : 'reminderKey' in event ? waitingKey(ticket) === event.reminderKey
+          : 'reminderKey' in event ? waitingKey(store, ticket) === event.reminderKey
               && store.get(ticketReminder(ticket.id))?.key === event.reminderKey
             : ticket.ended?.outcome === 'completed' && ticket.ended.at === event.endedAt
       return sameEvent ? ticket : undefined
@@ -277,8 +285,13 @@ export function gmailDelivery(host: {
       const messageId = `superagent.${id}@${credentials.email.split('@').at(-1)}`
       const canReply = gmailReplyOwner(ticket, store.triggers, credentials)
       const remindedAt = kind === 'reminder' ? store.get(ticketReminder(ticket.id))?.at : undefined
-      const { raw, subject } = message(ticket, sourceTrigger({ store }, ticket), { email: credentials.email, kind,
-        canReply: canReply && credentials.replies === true, ...(remindedAt ? { remindedAt } : {}) }, messageId, thread)
+      const origin = sourceTrigger({ store }, ticket)
+      const waiting = kind === 'reminder' ? currentWaiting(store, ticket) : undefined
+      const conversation = waiting && dingTalkMeta(origin?.meta)?.conversationId
+      const { raw, subject } = message(ticket, origin, { email: credentials.email, kind,
+        canReply: canReply && credentials.replies === true, ...(remindedAt ? { remindedAt } : {}),
+        ...(waiting ? { waiting: { ...waiting, newMessages: conversation ? messagesSince(store, conversation, waiting.since).count : 0 } } : {}) },
+        messageId, thread)
       // Gmail has no send idempotency key. Preserve the intent before sending and never repeat an ambiguous POST.
       store.set(receiptKey, { state: 'sending', messageId })
       const response = await google('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
@@ -321,7 +334,7 @@ export function gmailDelivery(host: {
       const report = pendingReview(ticket)
       if (report) enqueue(gmailResultId(ticket.id, `review:${report.at}`), { reviewAt: report.at })
     } else if (kind === 'reminder') {
-      const reminderKey = waitingKey(ticket)
+      const reminderKey = waitingKey(store, ticket)
       if (reminderKey) enqueue(gmailResultId(ticket.id, `reminder:${reminderKey}`), { reminderKey })
     } else if (ticket.ended?.outcome === 'completed') {
       enqueue(gmailResultId(ticket.id, ticket.ended.at), { endedAt: ticket.ended.at })

@@ -21,6 +21,31 @@ struct Ticket: Decodable, Identifiable, Equatable {
     /// The ticket note's next step, when it has one.
     let next: String?
     let startedAt: Date?
+    /// What the ticket waits for from someone else, while its latest report says it is waiting.
+    let waiting: Waiting?
+
+    struct Waiting: Decodable, Equatable {
+        let party: String
+        let what: String
+        let until: Date?
+        let due: Date
+        let overdue: Bool
+        let newMessages: Int
+        let latestMessage: String?
+        private enum CodingKeys: String, CodingKey { case party = "for", what, until, due, overdue, newMessages, latestMessage }
+
+        /// 「李想约定 12-09 18:00 前给导出样本」
+        var promise: String { "\(party)\(until.map { "约定 \(clock($0)) 前" } ?? "")给\(what)" }
+    }
+
+    var overdue: Bool { waiting?.overdue == true }
+    var needsYou: Bool { stage == .person || overdue }
+    /// The status shown where it needs you; an overdue wait is not one of the ticket stages.
+    var displayStatus: String { overdue ? "到期未兑现" : status }
+    var reminderText: String {
+        if let waiting, waiting.overdue { return "\(waiting.promise)，到现在没动静。" }
+        return "这张\(status)已经放了 \(waitedHours ?? 4) 小时，还没人处理。"
+    }
 
     var awaitsReview: Bool { stage == .person && action == "review" }
     var canConfirmCompletion: Bool { stage == .person && (action == "review" || action == "acceptance_failed") }
@@ -167,6 +192,15 @@ struct TicketFeed: Decodable {
     }
 }
 
+private let clockFormat: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.dateFormat = "MM-dd HH:mm"
+    return formatter
+}()
+/// A time to check against, such as 12-09 18:00.
+func clock(_ date: Date) -> String { clockFormat.string(from: date) }
+
 /// Plain elapsed time, such as 刚刚, 40 分钟, 3 小时 or 5 天.
 func elapsed(since date: Date, now: Date = .now) -> String {
     let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
@@ -221,6 +255,13 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         let body = try JSONEncoder().encode(Request(updatedAtMs: updatedAtMs, reason: reason))
         let result: Acceptance = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/accept-review", body: body)
         guard result.completed else { throw URLError(.cannotParseResponse) }
+    }
+
+    func waitLonger(_ ticket: Ticket) async throws {
+        struct Extended: Decodable { let until: Date }
+        let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
+        let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
+        let _: Extended = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/wait-longer", body: body)
     }
 
     private func ticketPathSegment(_ id: String) throws -> String {

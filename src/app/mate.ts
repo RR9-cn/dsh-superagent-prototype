@@ -7,7 +7,9 @@ import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
 import { newestFirst } from './views/records.ts'
 import { preview } from './views/text.ts'
-import { currentReminder } from './ticket-reminders.ts'
+import { currentReminder, reminderState } from './ticket-reminders.ts'
+import { currentWaiting, messagesSince, waitingDue } from './ticket-waiting.ts'
+import { dingTalkMeta } from '../sources/dingtalk.ts'
 
 /** At most this many matters and proposals reach the panel; the rest are counted. */
 const MATTER_LIMIT = 6
@@ -16,7 +18,9 @@ const PROPOSAL_WINDOW_MS = 3 * 24 * 3_600_000
 /** Only recent Decisions can hold an open proposal, so the 4-second poll reads a bounded tail. */
 const RECENT_DECISIONS = 300
 
-function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string) {
+type MateWaiting = { for: string; what: string; until?: string; due: string; overdue: boolean; newMessages: number; latestMessage?: string }
+
+function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string, waiting?: MateWaiting) {
   const report = latestReport(ticket)
   const startedAt = latestAssignment(ticket)?.startedAt
   const stage = ticketStage(ticket)
@@ -26,7 +30,19 @@ function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string,
     summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
     ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}),
-    ...(next ? { next: preview(next, 160) } : {}), ...(startedAt ? { startedAt } : {}) }
+    ...(next ? { next: preview(next, 160) } : {}), ...(startedAt ? { startedAt } : {}), ...(waiting ? { waiting } : {}) }
+}
+
+/** What an idle ticket waits for from someone else, and whether its reminder already says it is overdue. */
+function waitingOf(store: Store, ticket: Ticket): MateWaiting | undefined {
+  const waiting = currentWaiting(store, ticket)
+  if (!waiting) return undefined
+  const conversation = dingTalkMeta(store.triggers.get(ticket.origin.triggerId)?.meta)?.conversationId
+  const messages = conversation ? messagesSince(store, conversation, waiting.since) : { count: 0 }
+  const reminded = currentReminder(store, ticket)
+  return { for: waiting.for, what: waiting.what, ...(waiting.until ? { until: waiting.until } : {}),
+    due: new Date(waitingDue(waiting)).toISOString(), overdue: !!reminded && reminderState(store, ticket)?.overdue === true,
+    newMessages: messages.count, ...(messages.latest ? { latestMessage: preview(messages.latest, 120) } : {}) }
 }
 
 /** Matters it noticed that are not tickets yet: ready to move first, then the ones waiting on a change, newest first. */
@@ -71,7 +87,7 @@ export function mateSnapshot(store: Store, now = Date.now()) {
   const present = (ticket: Ticket) => {
     const row = ticket.executionTarget === 'codex' ? boundThread.get(ticket.id) as { threadId?: unknown } | undefined : undefined
     return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined, currentReminder(store, ticket)?.at,
-      notes.get(ticket.id)?.next)
+      notes.get(ticket.id)?.next, waitingOf(store, ticket))
   }
   return {
     tickets: store.tickets.open().sort(newestFirst).map(present),

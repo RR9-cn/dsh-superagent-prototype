@@ -24,6 +24,7 @@ import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { mateSnapshot } from './mate.ts'
+import { waitLonger } from './ticket-waiting.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -184,6 +185,16 @@ function routes(runtime: HttpHost): Routes {
       runtime.engine.acceptReview(params.id, updatedAtMs, reason)
       runtime.requestPass()
       return { completed: true }
+    },
+    'POST mate/tickets/:id/wait-longer': async ({ params, body }) => {
+      const { updatedAtMs } = z.object({ updatedAtMs: z.number().int().nonnegative() }).strict().parse(await body(1024))
+      return runtime.store.atomic(() => {
+        const ticket = runtime.store.tickets.get(params.id)
+        if (!ticket) throw new RouteError(404, 'Ticket not found')
+        const waiting = Date.parse(ticket.updatedAt) === updatedAtMs ? waitLonger(runtime.store, ticket) : undefined
+        if (!waiting?.until) throw new RouteError(400, 'The ticket is no longer waiting in this state')
+        return { until: waiting.until }
+      })
     },
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem),

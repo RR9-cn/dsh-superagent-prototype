@@ -91,7 +91,7 @@ struct NoticeView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Face(mood: .asking, size: 20)
-                Text(ticket.status)
+                Text(ticket.displayStatus)
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button("关闭", systemImage: "xmark", action: dismiss).labelStyle(.iconOnly)
@@ -99,7 +99,7 @@ struct NoticeView: View {
             }
             Text(ticket.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
             HStack(spacing: 12) {
-                Text(reminder ? "这张\(ticket.status)已经放了 \(ticket.waitedHours ?? 4) 小时，还没人处理。"
+                Text(reminder ? ticket.reminderText
                      : ticket.summary.isEmpty ? ticket.sourceLabel : ticket.summary)
                     .font(.system(size: 12)).lineLimit(2)
                 Spacer(minLength: 0)
@@ -160,7 +160,7 @@ private struct DesktopNoteView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(bodyInk.opacity(0.65))
                 Spacer()
-                Text(ticket.status)
+                Text(ticket.displayStatus)
                     .font(.system(size: 11, weight: .medium))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)

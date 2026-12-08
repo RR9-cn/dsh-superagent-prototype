@@ -9,6 +9,7 @@ import { acceptanceEvidence, checkRequestedTest, validatedAcceptance, type Accep
 import { redactSecrets } from '../infra/text.ts'
 import { localCodexTerminalTurn, within } from './codex-history.ts'
 import type { Machine } from '../deployment.ts'
+import { WAITING_PREFIX, parseWaiting, ticketWaiting } from '../app/ticket-waiting.ts'
 
 type Binding = {
   workspace: string
@@ -274,6 +275,7 @@ export class CodexExecutor implements Executor {
       ...(teamRules && teamRules.delivery ? [`Team rules for delivery:\n${teamRules.delivery}`] : []),
       JSON.stringify(payload),
       'In your final answer, summarize the result, the checks actually performed and their outcomes, and any remaining gaps. Include relevant artifact or pull request links when available.',
+      `If the remaining step can only continue after another person replies or an external event happens, end the final answer with one line: ${WAITING_PREFIX}{"for":"<who or what>","what":"<what you need from them>","until":"<ISO 8601 time with offset they promised, omitted if none>"}. Use it only for that kind of wait, not for a review or approval by the requester.`,
     ].join('\n\n')
   }
 
@@ -365,6 +367,16 @@ export class CodexExecutor implements Executor {
       const legacy = operation.prompt.split('\n\n').at(-1)?.startsWith('In the final answer, also give a single line beginning with DSH_RESULT ')
       try { if (legacy && line) result = resultSchema.safeParse(JSON.parse(line.slice('DSH_RESULT '.length))).data } catch { /* Unverified result */ }
       const completed = turn.status === 'completed' && result?.outcome === 'completed' && result.evidence.length > 0
+      const parsed = !completed && turn.status === 'completed' ? parseWaiting(turn.final) : undefined
+      if (parsed?.waiting) {
+        // A wait on someone else is not a result to accept: it stays idle until a follow-up arrives or the wait falls due.
+        this.save(ticketId, { ...confirmed, turnId: turn.id, state: 'review', reviewChecked: true, acceptanceTurn: turn.id })
+        const waited = engine.report(ticketId, { state: 'waiting',
+          summary: observedReport({ status: 'completed', final: parsed.text }).summary })
+        const at = waited.assignments.at(-1)?.report?.at
+        if (at) this.store.set(ticketWaiting(ticketId), { ...parsed.waiting, since: at })
+        return
+      }
       const finished = { ...confirmed, turnId: turn.id, state: completed ? 'completed' as const : 'review' as const, reviewChecked: true }
       this.save(ticketId, finished)
       const reported = engine.report(ticketId, completed

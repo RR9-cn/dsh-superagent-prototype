@@ -64,6 +64,7 @@ struct PanelView: View {
     let model: MateState
     let open: (Ticket) -> Void
     let accept: (Ticket) -> Void
+    let waitLonger: (Ticket) -> Void
     let close: () -> Void
     let toggleQuiet: () -> Void
     let toggleCompanion: () -> Void
@@ -71,9 +72,9 @@ struct PanelView: View {
     let quit: () -> Void
     @State private var showsResults = false
 
-    private var inHand: [Ticket] { model.feed.tickets.filter { $0.stage == .working || $0.stage == .idle } }
+    private var inHand: [Ticket] { model.working }
     private var nothing: Bool {
-        model.attention.isEmpty && inHand.isEmpty && model.feed.matters.isEmpty && model.feed.proposals.isEmpty
+        model.attention.isEmpty && inHand.isEmpty && model.watching.isEmpty && model.feed.matters.isEmpty && model.feed.proposals.isEmpty
     }
 
     var body: some View {
@@ -89,6 +90,7 @@ struct PanelView: View {
                     }
                     if !model.attention.isEmpty { section("要你", count: model.attention.count) { ForEach(model.attention) { needsYou($0) } } }
                     if !inHand.isEmpty { section("手上在做", count: inHand.count) { ForEach(inHand) { working($0) } } }
+                    if !model.watching.isEmpty { section("替你盯着", count: model.watching.count) { ForEach(model.watching) { watched($0) } } }
                     if !model.feed.matters.isEmpty || !model.feed.proposals.isEmpty { watching }
                     if model.quiet && model.held > 0 {
                         section("攒着等你空", count: model.held) {
@@ -153,8 +155,8 @@ struct PanelView: View {
     private func needsYou(_ ticket: Ticket) -> some View {
         row {
             HStack {
-                Tag(text: ticket.status, tone: ticket.tone)
-                if let hours = ticket.waitedHours {
+                Tag(text: ticket.displayStatus, tone: ticket.overdue ? .attn : ticket.tone)
+                if let hours = ticket.waitedHours, !ticket.overdue {
                     Text("已放 \(hours) 小时").font(.system(size: 11)).foregroundStyle(Palette.attnInk)
                 }
                 Spacer()
@@ -162,13 +164,25 @@ struct PanelView: View {
                     .foregroundStyle(Palette.n500)
             }
             titleButton(ticket)
-            if !ticket.summary.isEmpty { Text(ticket.summary).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2) }
+            if let waiting = ticket.waiting, ticket.overdue {
+                Text("\(waiting.promise)，到现在没动静。").font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2)
+                messages(waiting)
+            } else if !ticket.summary.isEmpty {
+                Text(ticket.summary).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2)
+            }
             HStack(spacing: 10) {
                 if model.failedReviews[ticket.id] == ticket.updatedAt {
                     Text("验收没提交成功，再试一次").font(.system(size: 11)).foregroundStyle(Palette.failInk)
                 }
                 Spacer()
                 if let codexURL = ticket.codexURL { Link("打开 Codex", destination: codexURL).font(.system(size: 11, weight: .medium)) }
+                if ticket.overdue {
+                    Button { waitLonger(ticket) } label: {
+                        Text("再等一天").font(.system(size: 11, weight: .medium)).padding(.horizontal, 8).padding(.vertical, 5)
+                            .foregroundStyle(.white).background(Palette.body, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain).help("一天后再回头看")
+                }
                 if ticket.canConfirmCompletion {
                     let accepting = model.acceptingReviews.contains(ticket.id)
                     Button { accept(ticket) } label: {
@@ -194,6 +208,37 @@ struct PanelView: View {
             titleButton(ticket)
             if let next = ticket.next, !next.isEmpty {
                 Text("下一步：\(next)").font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2)
+            }
+        }
+    }
+
+    private func messages(_ waiting: Ticket.Waiting) -> some View {
+        Group {
+            if waiting.newMessages > 0 {
+                Text("原会话之后有 \(waiting.newMessages) 条新消息" + (waiting.latestMessage.map { "，最新：「\($0)」" } ?? ""))
+                    .font(.system(size: 11)).foregroundStyle(Palette.waitInk).lineLimit(2)
+            } else {
+                Text("原会话之后没有新消息").font(.system(size: 11)).foregroundStyle(Palette.n500)
+            }
+        }
+    }
+
+    private func watched(_ ticket: Ticket) -> some View {
+        row {
+            HStack {
+                Tag(text: ticket.waiting == nil ? ticket.status : "在等对方", tone: .wait)
+                Spacer()
+                if let waiting = ticket.waiting {
+                    Text((waiting.until == nil ? "没约定时间，" : "") + "\(clock(waiting.due)) 回头看")
+                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.n500)
+                }
+            }
+            titleButton(ticket)
+            if let waiting = ticket.waiting {
+                Text(waiting.promise).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2)
+                messages(waiting)
+            } else if !ticket.summary.isEmpty {
+                Text(ticket.summary).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2)
             }
         }
     }
