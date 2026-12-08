@@ -53,6 +53,8 @@ struct Ticket: Decodable, Identifiable, Equatable {
     /// Blocked or failed: it needs a hand rather than an answer or a review.
     var isBlocked: Bool { stage == .person && !["answer", "review", "delivery"].contains(action ?? "") }
     var awaitsReview: Bool { stage == .person && action == "review" }
+    /// It asked you a question, shown as its summary.
+    var awaitsAnswer: Bool { stage == .person && action == "answer" }
     var canConfirmCompletion: Bool { stage == .person && (action == "review" || action == "acceptance_failed") }
 
     var codexURL: URL? {
@@ -332,6 +334,21 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
         let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
         let _: Extended = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/wait-longer", body: body)
+    }
+
+    func answer(_ ticket: Ticket, text: String) async throws {
+        struct Answered: Decodable { let answered: Bool }
+        struct Request: Encodable { let updatedAtMs: Int64; let text: String }
+        let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
+        let body = try JSONEncoder().encode(Request(updatedAtMs: updatedAtMs, text: text))
+        let result: Answered = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/answer", body: body)
+        guard result.answered else { throw URLError(.cannotParseResponse) }
+    }
+
+    func stop(_ ticket: Ticket) async throws {
+        struct Stopped: Decodable { let stopped: Bool }
+        let result: Stopped = try await send("tickets/\(ticketPathSegment(ticket.id))/stop", body: Data("{}".utf8))
+        guard result.stopped else { throw URLError(.cannotParseResponse) }
     }
 
     private func ticketPathSegment(_ id: String) throws -> String {

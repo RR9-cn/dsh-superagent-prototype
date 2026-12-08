@@ -200,7 +200,7 @@ private struct DesktopNoteView: View {
                     .buttonStyle(MateButtonStyle(kind: .go))
                     .disabled(accepting)
                 } else {
-                    Button("查看工单", action: open).buttonStyle(MateButtonStyle(kind: .go))
+                    Button(ticket.awaitsAnswer ? "回答" : "查看工单", action: open).buttonStyle(MateButtonStyle(kind: .go))
                 }
             }
         }
@@ -218,8 +218,12 @@ struct TicketDetailView: View {
     let retry: (Ticket) -> Void
     let accept: (Ticket) -> Void
     let waitLonger: (Ticket) -> Void
+    let answer: (Ticket, String) -> Void
+    let stop: (Ticket) -> Void
     let close: () -> Void
     @State private var showsWhy = false
+    @State private var reply = ""
+    @FocusState private var replying: Bool
 
     /// The live ticket when it is still open, so actions follow its current stage.
     private var ticket: Ticket? {
@@ -255,9 +259,17 @@ struct TicketDetailView: View {
                         if let waiting = ticket.waiting {
                             Text(waiting.promise).font(.system(size: 13)).foregroundStyle(Palette.waitInk)
                         }
+                        if ticket.awaitsAnswer && !ticket.summary.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("我想问你").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.attnInk)
+                                Text(ticket.summary).font(.system(size: 13)).textSelection(.enabled)
+                            }
+                            .padding(.leading, 10)
+                            .overlay(alignment: .leading) { Rectangle().fill(Palette.attn).frame(width: 2) }
+                        }
                         // The full summary replaces the shortened one once it loads.
                         let summary = model.detail.map(\.summary).flatMap { $0.isEmpty ? nil : $0 } ?? ticket.summary
-                        if !summary.isEmpty {
+                        if !summary.isEmpty && !(ticket.awaitsAnswer && summary == ticket.summary) {
                             Text(summary).font(.system(size: 13)).textSelection(.enabled)
                         }
                         if let detail = model.detail {
@@ -282,7 +294,8 @@ struct TicketDetailView: View {
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if ticket.canConfirmCompletion || ticket.overdue { actions(ticket) }
+                if ticket.awaitsAnswer { answers(ticket) }
+                else if ticket.canConfirmCompletion || ticket.overdue { actions(ticket) }
             }
         }
         .frame(width: 368, height: 376)
@@ -326,6 +339,41 @@ struct TicketDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Palette.n100, in: RoundedRectangle(cornerRadius: 6))
             }
+        }
+    }
+
+    /// Answer its question in one line, or tell it the work is no longer needed.
+    private func answers(_ ticket: Ticket) -> some View {
+        let busy = model.answering.contains(ticket.id)
+        let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let send = { if !text.isEmpty && !busy { answer(ticket, text); reply = "" } }
+        return VStack(alignment: .leading, spacing: 8) {
+            Rectangle().fill(Palette.n150).frame(height: 1)
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("回答它的问题，回车发出", text: $reply, axis: .vertical)
+                    .lineLimit(1...4)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .background(Palette.n0, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(replying ? Palette.n500 : Palette.n200, lineWidth: 1) }
+                    .focused($replying)
+                    .onSubmit(send)
+                    .disabled(busy)
+                HStack(spacing: 6) {
+                    if model.failedAnswers[ticket.id] == ticket.updatedAt {
+                        Text("没送到，再试一次").font(.system(size: 11)).foregroundStyle(Palette.failInk)
+                    }
+                    Spacer()
+                    Button("不用做了") { stop(ticket) }
+                        .buttonStyle(MateButtonStyle(kind: .plain)).disabled(busy)
+                        .help("停掉这张工单，它不再做")
+                    Button(busy ? "正在发…" : "回答", action: send)
+                        .buttonStyle(MateButtonStyle(kind: .go)).disabled(busy || text.isEmpty)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 10)
         }
     }
 

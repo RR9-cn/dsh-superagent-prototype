@@ -21,6 +21,7 @@ type Delivery = 'injected' | 'pending'
 export interface Api {
   'GET mate/snapshot': { response: ReturnType<typeof import('./mate.ts').mateSnapshot> }
   'POST mate/tickets/:id/accept-review': { body: { updatedAtMs: number; reason?: string }; response: { completed: true } }
+  'POST mate/tickets/:id/answer': { body: { updatedAtMs: number; text: string }; response: { answered: true } }
   'POST mate/tickets/:id/wait-longer': { body: { updatedAtMs: number }; response: { until: string } }
   'POST mate/matters/dismiss': { body: { items: { id: string; at: string }[] }; response: { dismissed: string[] } }
   'POST memory/codex/backfill': { body: { day: string }; response: { scanned: number; queued: number } }

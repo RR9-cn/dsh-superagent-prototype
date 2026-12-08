@@ -173,7 +173,7 @@ struct PanelView: View {
                     Button(accepting ? "正在验收…" : ticket.awaitsReview ? "完成验收" : "人工确认完成") { accept(ticket) }
                         .buttonStyle(MateButtonStyle(kind: .go)).disabled(accepting)
                 } else if !ticket.overdue {
-                    Button("处理") { open(ticket) }.buttonStyle(MateButtonStyle(kind: .go))
+                    Button(ticket.awaitsAnswer ? "回答" : "处理") { open(ticket) }.buttonStyle(MateButtonStyle(kind: .go))
                 }
             }
             .padding(.top, 2)

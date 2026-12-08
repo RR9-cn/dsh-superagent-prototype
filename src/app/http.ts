@@ -11,7 +11,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
+import { UserError, key, type EngineForPeople, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -25,6 +25,7 @@ import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { mateSnapshot } from './mate.ts'
 import { waitLonger } from './ticket-waiting.ts'
+import { operatorChat } from './dingtalk-notify.ts'
 import { MatterMemory } from './matter-memory.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
@@ -186,6 +187,25 @@ function routes(runtime: HttpHost): Routes {
       runtime.engine.acceptReview(params.id, updatedAtMs, reason)
       runtime.requestPass()
       return { completed: true }
+    },
+    'POST mate/tickets/:id/answer': async ({ params, body }) => {
+      const { updatedAtMs, text } = z.object({ updatedAtMs: z.number().int().nonnegative(),
+        text: z.string().trim().min(1).max(4000) }).strict().parse(await body(32_768))
+      const ticket = store.tickets.get(params.id)
+      if (!ticket) throw new RouteError(404, 'Ticket not found')
+      // Mate's user is the operator: their answer is the requester's own when they asked for the ticket in DingTalk.
+      const { operator } = operatorChat(store)
+      const requester = ticket.mandate.actor
+      const own = !!operator && requester.source === 'dingtalk' && requester.id === operator
+      const trigger: Trigger = {
+        id: key('mate-answer', ticket.id, String(updatedAtMs)), source: 'mate',
+        actor: own ? { source: requester.source, id: requester.id } : { source: 'mate', id: 'operator' },
+        human: true, addressed: 'direct', threads: [{ source: 'mate', id: ticket.id }], at: new Date().toISOString(), text,
+        meta: { ticketId: ticket.id, ...ticket.attention ? { question: ticket.attention.question } : {} },
+      }
+      runtime.engine.answerQuestion(ticket.id, updatedAtMs, trigger)
+      runtime.requestPass()
+      return { answered: true }
     },
     'POST mate/matters/dismiss': async ({ body }) => {
       const { items } = z.object({ items: z.array(z.object({ id: z.string().min(1).max(200), at: z.iso.datetime() }).strict())

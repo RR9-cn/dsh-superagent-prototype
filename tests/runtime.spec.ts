@@ -1213,6 +1213,40 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime.store.get(ticketWaiting(ticketId))).toBeUndefined()
     expect(runtime.effects.pending('codex-acceptance')).toBe(false)
     expect(readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')).toContain('DSH_QUESTION')
+
+    // The operator answers in Mate; as the ticket's requester, the answer is their follow-up in the same assignment.
+    runtime.store.set(sentNotice('notice-question'), { ticketId, conversationId: runtime.store.triggers.get(ticket.origin.triggerId)!.meta.conversationId as string })
+    expect((await api('POST', `mate/tickets/${ticketId}/answer`, { updatedAtMs: 1, text: '只接上游账单对账' })).status).toBe(400)
+    const answered = await api('POST', `mate/tickets/${ticketId}/answer`, { updatedAtMs: Date.parse(ticket.updatedAt), text: '只接上游账单对账' })
+    expect(answered).toMatchObject({ status: 200, body: { answered: true } })
+    const input = runtime.store.tickets.get(ticketId)!.inputs.at(-1)!
+    expect(input).toMatchObject({ kind: 'trigger', human: true, requesterFollowup: true })
+    expect(runtime.store.triggers.get(input.kind === 'trigger' ? input.triggerId : '')).toMatchObject({ source: 'mate',
+      actor: ticket.mandate.actor, text: '只接上游账单对账', meta: { question: '本期只接上游账单对账，还是也接模型渠道？' } })
+    const after = runtime.store.tickets.get(ticketId)!
+    expect(after.attention).toBeUndefined()
+    expect(after.undelivered).toContain(input.id)
+    expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
+    expect((await api('POST', `mate/tickets/${ticketId}/answer`, { updatedAtMs: Date.parse(ticket.updatedAt), text: '只接上游账单对账' })).status).toBe(200)
+  })
+
+  it('stops a ticket when the operator answers its notice with a short 「不用做了」', async () => {
+    const workspace = await startDirect()
+    const original = dingTalkMessage('stop-origin', { addressed: 'direct' })
+    const ticketId = await acceptDirect(workspace, original)
+    runtime.store.set(sentNotice('stop-notice'), { ticketId, conversationId: original.conversationId })
+    const longer = dingTalkMessage('stop-longer', { addressed: 'direct', replyToMessageId: 'stop-notice', text: '算了，先改成只查测试环境' })
+    expect(runtime.receiveDingTalk(longer)).toBe('stored')
+    expect(runtime.store.tickets.get(ticketId)!.ended).toBeUndefined()
+    const elsewhere = dingTalkMessage('stop-elsewhere', { addressed: 'direct', conversationId: 'other-chat', replyToMessageId: 'stop-notice', text: '不用做了' })
+    runtime.receiveDingTalk(elsewhere)
+    expect(runtime.store.tickets.get(ticketId)!.ended).toBeUndefined()
+    const stop = dingTalkMessage('stop-now', { addressed: 'direct', replyToMessageId: 'stop-notice', text: '不用做了。' })
+    expect(runtime.receiveDingTalk(stop)).toBe('stored')
+    expect(runtime.store.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
+    expect(runtime.store.triggers.get(key('dingtalk', original.conversationId, 'stop-now'))).toBeUndefined()
+    expect(runtime.receiveDingTalk(dingTalkMessage('stop-again', { addressed: 'direct', replyToMessageId: 'stop-notice', text: '算了' })))
+      .toBe('duplicate')
   })
 
   it('never takes its own notice for a request, and sends a reply that quotes a notice to its ticket', async () => {

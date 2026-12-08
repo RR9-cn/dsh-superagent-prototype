@@ -735,6 +735,7 @@ const TEXT = {
   'userError.requesterConfirmationRequired': ['需要原发起人在工单会话中的最新明确确认。', USER_ERRORS.requesterConfirmationRequired[1]],
   'userError.ticketEnded': ['工单已结束。', USER_ERRORS.ticketEnded[1]],
   'userError.reviewChanged': ['工单结果已更新，请查看当前工单。', USER_ERRORS.reviewChanged[1]],
+  'userError.questionChanged': ['工单的问题已更新，请查看当前工单。', USER_ERRORS.questionChanged[1]],
   'userError.reviewReasonRequired': ['人工确认验收未通过的工单时，请填写确认理由。', USER_ERRORS.reviewReasonRequired[1]],
   'userError.assignmentEnded': ['这个派工已结束，工单已由较新的派工接手。', USER_ERRORS.assignmentEnded[1]],
   'userError.evalFinished': ['评估 {eval} 已结束，或已被之后的评估取代；请对这个触发当前的评估做决定。', USER_ERRORS.evalFinished[1]],

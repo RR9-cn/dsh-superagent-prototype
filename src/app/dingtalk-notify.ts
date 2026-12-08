@@ -15,7 +15,7 @@ import { preview } from './views/text.ts'
 
 /** Every notice starts with this mark, so the listener and the memory pull never take one for a request. */
 export const NOTICE_MARK = '【SuperAgent】'
-export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed'
+export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed' | 'stopped'
 const SCAN_MS = 30_000
 const native = z.string().regex(/^[\w:@.+=/-]{1,160}$/)
 const sendResult = z.object({ result: z.object({ result: z.object({ openTaskId: native }) }) })
@@ -30,6 +30,11 @@ const STATUS: Record<string, string> = { answer: '需要你回答', review: '做
   failed: '执行失败', blocked: '卡住了', delivery: '输入没送到 Codex' }
 
 export const isOwnNotice = (text: string): boolean => text.trimStart().startsWith(NOTICE_MARK)
+/** A short reply that only says to stop, such as 「不用做了」 or 「算了」; anything longer goes to the ticket as usual. */
+export function stopRequest(text: string): boolean {
+  const message = text.normalize('NFKC').replace(/\s/g, '').replace(/[。.!！~～]+$/u, '')
+  return /^(?:那|这个|这单|这张)?(?:就)?(?:不用(?:再)?(?:做|弄|搞|跟|管)?了|不要(?:再)?(?:做|弄|搞)了|别(?:再)?(?:做|弄|搞)了|不做了|算了|取消(?:掉)?|停(?:下|掉)?)(?:吧|啊|了)?$/u.test(message)
+}
 
 /** The operator's self-chat, known once a notice was delivered there, and the operator's DingTalk ID, its only writer. */
 export function operatorChat(store: Pick<Store, 'db'>): { selfChat?: string; operator?: string } {
@@ -56,6 +61,7 @@ function keyOf(store: Pick<Store, 'get'>, ticket: Ticket, kind: NoticeKind): str
     case 'attention': return attentionKey(ticket)
     case 'reminder': return currentReminder(store, ticket)?.key
     case 'completed': return ticket.ended?.outcome === 'completed' ? ticket.ended.at : undefined
+    case 'stopped': return ticket.ended?.outcome === 'stopped' && ticket.ended.by === 'human' ? ticket.ended.at : undefined
   }
 }
 
@@ -73,7 +79,9 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
     }
     case 'attention': {
       if (stage.stage !== 'person') return ''
-      if (stage.action === 'answer') return `${NOTICE_MARK}${title}需要你回答：${ticket.attention?.question ?? summary}\n${reply}`
+      if (stage.action === 'answer') {
+        return `${NOTICE_MARK}${title}需要你回答：${ticket.attention?.question ?? summary}\n${reply}不做了就回「不用做了」。`
+      }
       if (stage.action === 'delivery') return `${NOTICE_MARK}${title}输入没送到 Codex：${preview(ticket.delivery?.error ?? '', 160)}`
       const next = stage.action === 'review' ? '\n在 Mate 便签上点「完成验收」，或回复要改哪里。'
         : stage.action === 'acceptance_failed' ? '\n核对后可在 Mate 上人工确认完成，或回复要改哪里。' : `\n${reply}`
@@ -95,6 +103,7 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
       const how = ticket.ended?.by === 'human' ? '你已确认完成' : '自动验收通过'
       return `${NOTICE_MARK}${title}完成了（${how}）。${summary && ticket.ended?.by !== 'human' ? `\n${summary}` : ''}`
     }
+    case 'stopped': return `${NOTICE_MARK}好，${title}我停了，不再做。`
   }
 }
 

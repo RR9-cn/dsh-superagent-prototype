@@ -51,7 +51,7 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
-import { dingTalkNotices, isOwnNotice, sentNotice, type NoticeKind } from './dingtalk-notify.ts'
+import { dingTalkNotices, isOwnNotice, operatorChat, sentNotice, stopRequest, type NoticeKind } from './dingtalk-notify.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -99,6 +99,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost
   private readonly backfillCodexMatters?: (day: string) => Promise<{ scanned: number; queued: number }>
   private readonly dingTalk?: DingTalkIntake
+  private notifyDingTalk?: (ticket: Ticket, kind: NoticeKind) => void
   private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private dingTalkListener?: DingTalkListener
@@ -288,7 +289,7 @@ export class Runtime extends Service implements SourceHost {
       const allowMemoryReview = () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
       if (direct) {
-        notify = dingTalkNotices({ store, effects, command: pilotCommand, authorized, lifetime: this.lifetime,
+        notify = this.notifyDingTalk = dingTalkNotices({ store, effects, command: pilotCommand, authorized, lifetime: this.lifetime,
           dws: { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile },
           paused: () => this.paused() || this.closing() })
       }
@@ -575,6 +576,16 @@ export class Runtime extends Service implements SourceHost {
     // A reply that quotes a notice belongs to that notice's ticket, as if it quoted the original request.
     const quoted = typeof event?.replyToMessageId === 'string' ? this.store.get(sentNotice(event.replyToMessageId)) : undefined
     const ticket = quoted && this.store.tickets.get(quoted.ticketId)
+    // The operator's short 「不用做了」 to a notice in their self-chat stops its ticket, without asking Eval what it meant.
+    if (ticket && quoted.conversationId === event?.conversationId && typeof event?.text === 'string' && stopRequest(event.text)) {
+      const { operator } = operatorChat(this.store)
+      if (!operator || operator === event.senderId) {
+        if (ticket.ended) return 'duplicate'
+        const stopped = this.engine.stopTicket(ticket.id, 'Stopped from a DingTalk reply to its notice')
+        this.notifyDingTalk?.(stopped, 'stopped')
+        return 'stored'
+      }
+    }
     const origin = ticket && dingTalkMeta(this.store.triggers.get(ticket.origin.triggerId)?.meta)
     if (origin && origin.conversationId === event?.conversationId) {
       return receiveDingTalk(this.dingTalk, { ...event, replyToMessageId: origin.messageId })

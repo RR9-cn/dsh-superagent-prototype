@@ -180,6 +180,34 @@ export class Engine {
     })
   }
 
+  /**
+   * A local operator answers the open question of a Codex ticket from desktop Mate, as displayed at `updatedAtMs`. The answer
+   * reaches the worker as a person's Input in its existing assignment; it is the requester's follow-up only when the
+   * trigger's actor is the requester. The question is answered, so the ticket no longer waits for one.
+   * @returns 'duplicate' when this answer was already taken.
+   * @throws UserError when the ticket is unknown, or no longer awaits an answer to the displayed question.
+   */
+  answerQuestion(ticketId: string, updatedAtMs: number, trigger: Trigger): 'answered' | 'duplicate' {
+    return this.repo.atomic(() => {
+      if (this.repo.triggers.get(trigger.id)) return 'duplicate'
+      const ticket = this.repo.tickets.get(ticketId)
+      if (!ticket) throw new UserError('unknownTicket')
+      const stage = ticketStage(ticket)
+      if (stage.stage !== 'person' || stage.action !== 'answer' || ticket.executionTarget !== 'codex'
+        || Date.parse(ticket.updatedAt) !== updatedAtMs) throw new UserError('questionChanged')
+      if (!this.options.policy().revalidate(ticket.mandate)) throw new UserError('mandateRevoked')
+      this.repo.triggers.save(trigger)
+      this.tickets.attach(ticketId, trigger, undefined, false)
+      const answered = this.repo.tickets.get(ticketId)!
+      const question = answered.attention
+      delete answered.attention
+      this.repo.tickets.save(answered)
+      if (question) this.replies.withdrawAttention(question.id)
+      this.tickets.wake(ticketId)
+      return 'answered'
+    })
+  }
+
   /** Apply the latest original-requester confirmation already delivered to this ticket, without replaying it to the worker. */
   confirmRequesterCompletion(ticketId: string, triggerId: string): Ticket {
     return this.repo.atomic(() => {
@@ -355,7 +383,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'confirmRequesterCompletion' | 'acceptReview'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'answerQuestion' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'confirmRequesterCompletion' | 'acceptReview'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

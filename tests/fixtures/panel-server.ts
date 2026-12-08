@@ -302,6 +302,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET mate/snapshot': { answer: () => ({ tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
   'POST mate/matters/dismiss': { body: true, answer: () => ({ dismissed: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
+  'POST mate/tickets/:id/answer': { body: true, answer: () => ({ answered: true }) },
   'POST mate/tickets/:id/wait-longer': { body: true, answer: () => ({ until: '2026-12-09T10:00:00.000Z' }) },
   'GET dingtalk/listener': { answer: () => server.dingTalk.listener },
   'POST dingtalk/listener/start': { answer: () => server.listenerStartProblem

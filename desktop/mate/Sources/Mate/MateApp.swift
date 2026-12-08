@@ -14,6 +14,9 @@ final class MateState {
     var showsNotes = UserDefaults.standard.object(forKey: "showsDesktopNotes") as? Bool ?? true
     var acceptingReviews: Set<String> = []
     var failedReviews: [String: Date] = [:]
+    /// Tickets whose answer or stop is on its way, and the ticket version a failed one was sent for.
+    var answering: Set<String> = []
+    var failedAnswers: [String: Date] = [:]
     /// Notices held back while do-not-disturb is on, newest first.
     var heldTickets: [Ticket] = []
     /// Matters dismissed on the panel, hidden until the next snapshot drops them.
@@ -410,6 +413,35 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func answer(_ ticket: Ticket, text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, model.answering.insert(ticket.id).inserted else { return }
+        model.failedAnswers.removeValue(forKey: ticket.id)
+        Task {
+            do { try await client.answer(ticket, text: text) } catch { model.failedAnswers[ticket.id] = ticket.updatedAt }
+            model.answering.remove(ticket.id)
+            await refresh()
+        }
+    }
+
+    private func stop(_ ticket: Ticket) {
+        let alert = NSAlert()
+        alert.messageText = "停掉「\(ticket.title)」？"
+        alert.informativeText = "停掉后我不再做这件事，之后也不能接着做。"
+        alert.addButton(withTitle: "停掉")
+        alert.addButton(withTitle: "先不停")
+        guard alert.runModal() == .alertFirstButtonReturn, model.answering.insert(ticket.id).inserted else { return }
+        model.failedAnswers.removeValue(forKey: ticket.id)
+        Task {
+            do {
+                try await client.stop(ticket)
+                if model.selected?.id == ticket.id { closeDetail() }
+            } catch { model.failedAnswers[ticket.id] = ticket.updatedAt }
+            model.answering.remove(ticket.id)
+            await refresh()
+        }
+    }
+
     private func open(_ ticket: Ticket) {
         panelWindow?.orderOut(nil)
         model.panelOpen = false
@@ -422,6 +454,8 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 retry: { [weak self] ticket in self?.select(ticket) },
                 accept: { [weak self] in self?.acceptReview($0) },
                 waitLonger: { [weak self] in self?.waitLonger($0) },
+                answer: { [weak self] in self?.answer($0, text: $1) },
+                stop: { [weak self] in self?.stop($0) },
                 close: { [weak self] in self?.closeDetail() }))
             detailWindow = panel
         }

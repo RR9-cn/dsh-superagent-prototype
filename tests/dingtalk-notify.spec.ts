@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { NOTICE_MARK, dingTalkNotices, isOwnNotice, noticeText, replyTarget, sentNotice } from '../src/app/dingtalk-notify.ts'
+import { NOTICE_MARK, dingTalkNotices, isOwnNotice, noticeText, replyTarget, sentNotice, stopRequest } from '../src/app/dingtalk-notify.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -70,7 +70,7 @@ it('recognizes its own notices by their mark', () => {
 it('words each notice in the first person with what to do next', () => {
   const value = ticket()
   expect(noticeText(store, value, 'created', true)).toBe(`${NOTICE_MARK}我接了「billing 侧接入 API 接口文档 1204」，在 billing 里做。做完或卡住会告诉你。`)
-  expect(noticeText(store, value, 'attention', true)).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」需要你回答：本期只接上游账单对账，还是也接模型渠道？\n直接回复这条消息，我会转给这张工单。`)
+  expect(noticeText(store, value, 'attention', true)).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」需要你回答：本期只接上游账单对账，还是也接模型渠道？\n直接回复这条消息，我会转给这张工单。不做了就回「不用做了」。`)
   expect(noticeText(store, value, 'attention', false)).toContain('到原会话回复')
   const review = { ...value, assignments: [{ ...value.assignments[0]!, report: { state: 'review' as const, at, summary: '待人工验收\n已补退款列，2 个用例通过。' } }] }
   delete review.attention
@@ -138,4 +138,9 @@ it('skips a queued notice once the ticket moved on, and never resends after a lo
   await effects.idle()
   expect(calls.filter(args => args.includes('+messages-send'))).toHaveLength(1)
   await effects.drain()
+})
+
+it('takes only a short reply that says to stop as a stop', () => {
+  for (const text of ['不用做了', '不用做了。', '这个就不用了吧', '算了', '算了吧', '取消', '停', '别做了！', '不做了']) expect(stopRequest(text), text).toBe(true)
+  for (const text of ['算了，先改成只查测试环境', '不用做导出了，改查询', '停一下，我先确认', '用测试环境', '先不用']) expect(stopRequest(text), text).toBe(false)
 })
