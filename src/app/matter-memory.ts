@@ -73,7 +73,8 @@ export const MatterReviewResult = z.object({
 
 export type MatterReview = z.infer<typeof MatterReviewResult>
 
-export type MatterReference = Pick<MatterEvidence, 'source' | 'group' | 'reference' | 'at'>
+/** Where a matter's evidence or closing came from; `Mate` marks a person dismissing it on the desktop. */
+export type MatterReference = Pick<MatterEvidence, 'group' | 'reference' | 'at'> & { source: MatterEvidence['source'] | 'Mate' }
 
 interface MatterEntryVersion {
   id: string
@@ -100,6 +101,8 @@ export interface Matter extends Omit<z.infer<typeof MatterUpdate>, 'id' | 'evide
   sources: MatterEvidence[]
   entries?: MatterEntry[]
   closed?: MatterReference
+  /** A person said it needs no follow-up. Nightly calibration leaves it alone instead of archiving it. */
+  dismissed?: true
 }
 
 export interface ArchivedMatter {
@@ -219,7 +222,8 @@ export class MatterMemory {
   }
 
   cleanupBatch(limit: number, protectedWork: (matter: Matter) => boolean = () => false): Matter[] {
-    return this.list(true).filter(matter => this.store.get(cleaned(matter.id)) !== cleanupStamp(matter, protectedWork(matter)))
+    return this.list(true).filter(matter => !matter.dismissed
+      && this.store.get(cleaned(matter.id)) !== cleanupStamp(matter, protectedWork(matter)))
       .sort((a, b) => Number(!!b.closed) - Number(!!a.closed) || b.at.localeCompare(a.at)).slice(0, limit)
   }
 
@@ -433,6 +437,19 @@ export class MatterMemory {
       if (!this.store.get(evidence(id))) return
       this.store.set(handled(id), matterId)
       this.store.delete(evidence(id))
+    })
+  }
+
+  /**
+   * Closes a matter a person dismissed on the desktop, if it is still the version they saw. The closing reference records
+   * when and where, and the matter stays out of the nightly cleanup so it is never archived as a conclusion.
+   */
+  dismiss(id: string, seenAt: string, at = new Date().toISOString()): boolean {
+    return this.store.atomic(() => {
+      const matter = this.store.get(items(id))
+      if (!matter || matter.closed || matter.ticketId || matter.at !== seenAt) return false
+      this.store.set(items(id), { ...matter, closed: { source: 'Mate', group: 'mate', reference: 'dismissed', at }, dismissed: true })
+      return true
     })
   }
 

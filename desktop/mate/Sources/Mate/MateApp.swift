@@ -16,6 +16,8 @@ final class MateState {
     var failedReviews: [String: Date] = [:]
     /// Notices held back while do-not-disturb is on.
     var held = 0
+    /// Matters dismissed on the panel, hidden until the next snapshot drops them.
+    var dismissing: Set<String> = []
 
     var attention: [Ticket] { feed.tickets.filter(\.needsYou) }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
@@ -95,7 +97,8 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.title = "Mate"
             panel.contentView = NSHostingView(rootView: PanelView(model: model,
                 open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) },
-                waitLonger: { [weak self] in self?.waitLonger($0) }, close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
+                waitLonger: { [weak self] in self?.waitLonger($0) }, dismiss: { [weak self] in self?.dismiss($0) },
+                close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
                 toggleCompanion: { [weak self] in self?.toggleCompanion() }, toggleNotes: { [weak self] in self?.toggleNotes() },
                 quit: { NSApp.terminate(nil) }))
             panelWindow = panel
@@ -299,6 +302,14 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.acceptingReviews.remove(ticket.id)
                 model.failedReviews[ticket.id] = ticket.updatedAt
             }
+        }
+    }
+
+    private func dismiss(_ matters: [WatchedMatter]) {
+        model.dismissing.formUnion(matters.map(\.id))
+        Task {
+            do { try await client.dismiss(matters) } catch { model.dismissing.subtract(matters.map(\.id)) }
+            await refresh()
         }
     }
 

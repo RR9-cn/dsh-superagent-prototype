@@ -299,7 +299,8 @@ function changeListener(state: 'stopped' | 'listening') {
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST memory/codex/backfill': { body: true, answer: () => ({ scanned: 0, queued: 0 }) },
   'GET state': { answer: stateView },
-  'GET mate/snapshot': { answer: () => ({ tickets: [], results: [], matters: [], mattersMore: 0, proposals: [] }) },
+  'GET mate/snapshot': { answer: () => ({ tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
+  'POST mate/matters/dismiss': { body: true, answer: () => ({ dismissed: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
   'POST mate/tickets/:id/wait-longer': { body: true, answer: () => ({ until: '2026-12-09T10:00:00.000Z' }) },
   'GET dingtalk/listener': { answer: () => server.dingTalk.listener },

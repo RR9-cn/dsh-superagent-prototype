@@ -38,8 +38,27 @@ it('lists the matters it watches, ready ones first, and counts the rest', () => 
   expect(snapshot.mattersMore).toBe(2)
   expect(snapshot.matters[0]).toMatchObject({ next: '新的可推进：下一步', source: 'DingTalk' })
   matter('only-wait', '只等这一件', 'wait', 100, '导出样本什么时候给')
-  const waiting = mateSnapshot(store).matters.find(item => item.title === '只等这一件')
+  const waiting = mateSnapshot(store, Date.parse(at)).matters.find(item => item.title === '只等这一件')
   expect(waiting).toMatchObject({ judgement: 'waiting', waitingFor: '李想' })
+})
+
+it('folds matters not updated for three days apart and lets a person dismiss one', () => {
+  const old = matter('old', '五天前的事', 'act', -5 * 24 * 60)
+  const fresh = matter('fresh', '今天的事', 'act', 0)
+  const snapshot = mateSnapshot(store, Date.parse(at))
+  expect(snapshot.matters.map(item => item.title)).toEqual(['今天的事'])
+  expect(snapshot.staleMatters.map(item => item.title)).toEqual(['五天前的事'])
+  expect(snapshot.staleCount).toBe(1)
+
+  const memory = new MatterMemory(store)
+  expect(memory.dismiss(old, '2020-01-01T00:00:00.000Z')).toBe(false)
+  const seen = snapshot.staleMatters[0]!.at
+  expect(memory.dismiss(old, seen, at)).toBe(true)
+  expect(memory.dismiss(old, seen, at)).toBe(false)
+  expect(mateSnapshot(store, Date.parse(at)).staleCount).toBe(0)
+  expect(memory.list(true).find(item => item.id === old)).toMatchObject({ dismissed: true,
+    closed: { source: 'Mate', reference: 'dismissed', at } })
+  expect(memory.cleanupBatch(10).map(item => item.id)).toEqual([fresh])
 })
 
 it('shows the next step and start time of work in hand', () => {

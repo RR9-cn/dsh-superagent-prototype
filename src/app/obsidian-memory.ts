@@ -85,6 +85,7 @@ const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase().
 const literal = (value: string) => value.replace(/[&<>\[\]`*_~]/g, character => `&#${character.codePointAt(0)};`)
 
 function sourceLabel(ref: MatterReference): string {
+  if (ref.source === 'Mate') return `在 Mate 上标为不用跟了 · ${literal(ref.at)}`
   return ref.source === 'Codex'
     ? `[Codex 原会话](codex://threads/${encodeURIComponent(ref.group)}) · 轮次 ${literal(ref.reference)} · ${literal(ref.at)}`
     : `钉钉会话 ${literal(ref.group)} · 消息 ${literal(ref.reference)} · ${literal(ref.at)}`

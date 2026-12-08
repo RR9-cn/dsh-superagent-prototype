@@ -65,16 +65,23 @@ struct PanelView: View {
     let open: (Ticket) -> Void
     let accept: (Ticket) -> Void
     let waitLonger: (Ticket) -> Void
+    let dismiss: ([WatchedMatter]) -> Void
     let close: () -> Void
     let toggleQuiet: () -> Void
     let toggleCompanion: () -> Void
     let toggleNotes: () -> Void
     let quit: () -> Void
     @State private var showsResults = false
+    @State private var showsStale = false
+    @State private var confirmsStale = false
+
+    private var matters: [WatchedMatter] { model.feed.matters.filter { !model.dismissing.contains($0.id) } }
+    private var staleMatters: [WatchedMatter] { model.feed.staleMatters.filter { !model.dismissing.contains($0.id) } }
+    private var staleCount: Int { max(0, model.feed.staleCount - model.feed.staleMatters.count + staleMatters.count) }
 
     private var inHand: [Ticket] { model.working }
     private var nothing: Bool {
-        model.attention.isEmpty && inHand.isEmpty && model.watching.isEmpty && model.feed.matters.isEmpty && model.feed.proposals.isEmpty
+        model.attention.isEmpty && inHand.isEmpty && model.watching.isEmpty && matters.isEmpty && staleCount == 0 && model.feed.proposals.isEmpty
     }
 
     var body: some View {
@@ -91,7 +98,7 @@ struct PanelView: View {
                     if !model.attention.isEmpty { section("要你", count: model.attention.count) { ForEach(model.attention) { needsYou($0) } } }
                     if !inHand.isEmpty { section("手上在做", count: inHand.count) { ForEach(inHand) { working($0) } } }
                     if !model.watching.isEmpty { section("替你盯着", count: model.watching.count) { ForEach(model.watching) { watched($0) } } }
-                    if !model.feed.matters.isEmpty || !model.feed.proposals.isEmpty { watching }
+                    if !matters.isEmpty || staleCount > 0 || !model.feed.proposals.isEmpty { watching }
                     if model.quiet && model.held > 0 {
                         section("攒着等你空", count: model.held) {
                             Text("勿扰期间攒着 \(model.held) 件，结束勿扰后再一件件说。").font(.system(size: 12)).foregroundStyle(Palette.n600)
@@ -244,7 +251,7 @@ struct PanelView: View {
     }
 
     private var watching: some View {
-        let count = model.feed.matters.count + model.feed.mattersMore + model.feed.proposals.count
+        let count = matters.count + model.feed.mattersMore + model.feed.proposals.count + staleCount
         return section("在留意的事", count: count) {
             ForEach(model.feed.proposals) { proposal in
                 row {
@@ -260,22 +267,54 @@ struct PanelView: View {
                     }
                 }
             }
-            ForEach(model.feed.matters) { matter in
-                row {
-                    HStack {
-                        Tag(text: matter.label, tone: matter.judgement == .ready ? .attn : .wait, outline: true)
-                        if let waitingFor = matter.waitingFor {
-                            Text("在等 \(waitingFor)").font(.system(size: 11)).foregroundStyle(Palette.waitInk).lineLimit(1)
-                        }
-                        Spacer()
-                        Text(elapsed(since: matter.at) + "前").font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.n500)
-                    }
-                    Text(matter.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                    if !matter.next.isEmpty { Text(matter.next).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2) }
-                }
-            }
+            ForEach(matters) { matterRow($0) }
             if model.feed.mattersMore > 0 {
                 Text("另有 \(model.feed.mattersMore) 件，先显示最新的。").font(.system(size: 11)).foregroundStyle(Palette.n500)
+            }
+            if staleCount > 0 {
+                Button { showsStale.toggle() } label: {
+                    Label("另有 \(staleCount) 件超过 3 天没更新", systemImage: showsStale ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 12)).foregroundStyle(Palette.n600)
+                }
+                .buttonStyle(.plain)
+                if showsStale {
+                    ForEach(staleMatters) { matterRow($0) }
+                    if staleCount > staleMatters.count {
+                        Text("还有 \(staleCount - staleMatters.count) 件没列出，处理完这些后会接着显示。")
+                            .font(.system(size: 11)).foregroundStyle(Palette.n500)
+                    }
+                    Button("这 \(staleMatters.count) 件都不用跟了") { confirmsStale = true }
+                        .font(.system(size: 12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Palette.attnInk)
+                        .confirmationDialog("这 \(staleMatters.count) 件都不用跟了？", isPresented: $confirmsStale) {
+                            Button("都不用跟了", role: .destructive) { dismiss(staleMatters) }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("它们会从在留意的事里关掉，不会进入夜间整理。")
+                        }
+                }
+            }
+        }
+    }
+
+    private func matterRow(_ matter: WatchedMatter) -> some View {
+        row {
+            HStack {
+                Tag(text: matter.label, tone: matter.judgement == .ready ? .attn : .wait, outline: true)
+                if let waitingFor = matter.waitingFor {
+                    Text("在等 \(waitingFor)").font(.system(size: 11)).foregroundStyle(Palette.waitInk).lineLimit(1)
+                }
+                Spacer()
+                Text(elapsed(since: matter.at) + "前").font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.n500)
+            }
+            Text(matter.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+            if !matter.next.isEmpty { Text(matter.next).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2) }
+            HStack {
+                Spacer()
+                Button("不用跟了") { dismiss([matter]) }
+                    .font(.system(size: 11, weight: .medium)).buttonStyle(.plain).foregroundStyle(Palette.n600)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.n200, lineWidth: 1))
+                    .help("关掉这件事，不再留意")
             }
         }
     }

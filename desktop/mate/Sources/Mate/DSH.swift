@@ -151,7 +151,22 @@ struct WatchedMatter: Decodable, Identifiable, Equatable {
     let at: Date
     let waitingFor: String?
     let source: String?
+    /// The version the server compares before dismissing, exactly as it sent it.
+    let atText: String
     var label: String { judgement == .ready ? "可推进" : "等变化" }
+
+    private enum CodingKeys: String, CodingKey { case id, title, judgement, next, at, waitingFor, source }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        judgement = try container.decode(Judgement.self, forKey: .judgement)
+        next = try container.decode(String.self, forKey: .next)
+        at = try container.decode(Date.self, forKey: .at)
+        atText = try container.decode(String.self, forKey: .at)
+        waitingFor = try container.decodeIfPresent(String.self, forKey: .waitingFor)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
+    }
 }
 
 /// A request the assessment would have accepted while proactive work is only recorded.
@@ -169,18 +184,24 @@ struct TicketFeed: Decodable {
     let results: [Ticket]
     let matters: [WatchedMatter]
     let mattersMore: Int
+    /// Matters not updated for three days, folded apart for clearing up.
+    let staleMatters: [WatchedMatter]
+    let staleCount: Int
     let proposals: [Proposal]
-    static let empty = TicketFeed(tickets: [], results: [], matters: [], mattersMore: 0, proposals: [])
+    static let empty = TicketFeed(tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [])
 
-    init(tickets: [Ticket], results: [Ticket], matters: [WatchedMatter], mattersMore: Int, proposals: [Proposal]) {
+    init(tickets: [Ticket], results: [Ticket], matters: [WatchedMatter], mattersMore: Int, staleMatters: [WatchedMatter],
+         staleCount: Int, proposals: [Proposal]) {
         self.tickets = tickets
         self.results = results
         self.matters = matters
         self.mattersMore = mattersMore
+        self.staleMatters = staleMatters
+        self.staleCount = staleCount
         self.proposals = proposals
     }
 
-    private enum CodingKeys: String, CodingKey { case tickets, results, matters, mattersMore, proposals }
+    private enum CodingKeys: String, CodingKey { case tickets, results, matters, mattersMore, staleMatters, staleCount, proposals }
     /// An older DSH sends only tickets and results.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -188,6 +209,8 @@ struct TicketFeed: Decodable {
         results = try container.decode([Ticket].self, forKey: .results)
         matters = try container.decodeIfPresent([WatchedMatter].self, forKey: .matters) ?? []
         mattersMore = try container.decodeIfPresent(Int.self, forKey: .mattersMore) ?? 0
+        staleMatters = try container.decodeIfPresent([WatchedMatter].self, forKey: .staleMatters) ?? []
+        staleCount = try container.decodeIfPresent(Int.self, forKey: .staleCount) ?? 0
         proposals = try container.decodeIfPresent([Proposal].self, forKey: .proposals) ?? []
     }
 }
@@ -255,6 +278,14 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         let body = try JSONEncoder().encode(Request(updatedAtMs: updatedAtMs, reason: reason))
         let result: Acceptance = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/accept-review", body: body)
         guard result.completed else { throw URLError(.cannotParseResponse) }
+    }
+
+    func dismiss(_ matters: [WatchedMatter]) async throws {
+        struct Item: Encodable { let id: String; let at: String }
+        struct Request: Encodable { let items: [Item] }
+        struct Dismissed: Decodable { let dismissed: [String] }
+        let body = try JSONEncoder().encode(Request(items: matters.map { Item(id: $0.id, at: $0.atText) }))
+        let _: Dismissed = try await send("mate/matters/dismiss", body: body)
     }
 
     func waitLonger(_ ticket: Ticket) async throws {

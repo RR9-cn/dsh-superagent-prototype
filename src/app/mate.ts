@@ -15,6 +15,10 @@ import { dingTalkMeta } from '../sources/dingtalk.ts'
 const MATTER_LIMIT = 6
 const PROPOSAL_LIMIT = 4
 const PROPOSAL_WINDOW_MS = 3 * 24 * 3_600_000
+/** A matter not updated for this long is folded away as stale. */
+const STALE_AFTER_MS = 3 * 24 * 3_600_000
+/** Stale matters are listed for clearing up, up to this many. */
+const STALE_LIMIT = 100
 /** Only recent Decisions can hold an open proposal, so the 4-second poll reads a bounded tail. */
 const RECENT_DECISIONS = 300
 
@@ -45,19 +49,28 @@ function waitingOf(store: Store, ticket: Ticket): MateWaiting | undefined {
     newMessages: messages.count, ...(messages.latest ? { latestMessage: preview(messages.latest, 120) } : {}) }
 }
 
-/** Matters it noticed that are not tickets yet: ready to move first, then the ones waiting on a change, newest first. */
-function watchedMatters(matters: readonly Matter[]) {
+/**
+ * Matters it noticed that are not tickets yet: ready to move first, then the ones waiting on a change, newest first.
+ * Ones not updated for three days are listed apart, so they can be cleared up without crowding the current ones.
+ */
+function watchedMatters(matters: readonly Matter[], now: number) {
   const open = matters.filter(matter => !matter.ticketId && (matter.action === 'act' || matter.action === 'wait'))
     .sort((a, b) => (a.action === b.action ? 0 : a.action === 'act' ? -1 : 1) || b.at.localeCompare(a.at))
+  const since = new Date(now - STALE_AFTER_MS).toISOString()
+  const fresh = open.filter(matter => matter.at >= since)
+  const stale = open.filter(matter => matter.at < since)
+  const card = (matter: Matter) => {
+    const question = matter.entries?.find(entry => entry.type === 'question' && !entry.versions[0].resolution)?.versions[0]
+    return { id: matter.id, title: matter.title, judgement: matter.action === 'act' ? 'ready' as const : 'waiting' as const,
+      next: preview(matter.next || matter.progress, 160), at: matter.at,
+      ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
+      ...(matter.sources[0] ? { source: matter.sources[0].source } : {}) }
+  }
   return {
-    matters: open.slice(0, MATTER_LIMIT).map(matter => {
-      const question = matter.entries?.find(entry => entry.type === 'question' && !entry.versions[0].resolution)?.versions[0]
-      return { id: matter.id, title: matter.title, judgement: matter.action === 'act' ? 'ready' as const : 'waiting' as const,
-        next: preview(matter.next || matter.progress, 160), at: matter.at,
-        ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
-        ...(matter.sources[0] ? { source: matter.sources[0].source } : {}) }
-    }),
-    mattersMore: Math.max(0, open.length - MATTER_LIMIT),
+    matters: fresh.slice(0, MATTER_LIMIT).map(card),
+    mattersMore: Math.max(0, fresh.length - MATTER_LIMIT),
+    staleMatters: stale.slice(0, STALE_LIMIT).map(card),
+    staleCount: stale.length,
   }
 }
 
@@ -92,7 +105,7 @@ export function mateSnapshot(store: Store, now = Date.now()) {
   return {
     tickets: store.tickets.open().sort(newestFirst).map(present),
     results: store.tickets.recentCompleted(8).map(present),
-    ...watchedMatters(memory.list()),
+    ...watchedMatters(memory.list(), now),
     proposals: proposals(store, now),
   }
 }

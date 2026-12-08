@@ -25,6 +25,7 @@ import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { mateSnapshot } from './mate.ts'
 import { waitLonger } from './ticket-waiting.ts'
+import { MatterMemory } from './matter-memory.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -185,6 +186,12 @@ function routes(runtime: HttpHost): Routes {
       runtime.engine.acceptReview(params.id, updatedAtMs, reason)
       runtime.requestPass()
       return { completed: true }
+    },
+    'POST mate/matters/dismiss': async ({ body }) => {
+      const { items } = z.object({ items: z.array(z.object({ id: z.string().min(1).max(200), at: z.iso.datetime() }).strict())
+        .min(1).max(200) }).strict().parse(await body(64_000))
+      const memory = new MatterMemory(runtime.store)
+      return runtime.store.atomic(() => ({ dismissed: items.filter(item => memory.dismiss(item.id, item.at)).map(item => item.id) }))
     },
     'POST mate/tickets/:id/wait-longer': async ({ params, body }) => {
       const { updatedAtMs } = z.object({ updatedAtMs: z.number().int().nonnegative() }).strict().parse(await body(1024))
