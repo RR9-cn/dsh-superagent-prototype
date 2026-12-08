@@ -58,6 +58,7 @@ it('serves a read-only Mate snapshot with open work and successful results', asy
       ],
       results: [{ id: 'completed', title: 'Export', stage: 'ended', executionTarget: 'codex', source: 'dingtalk',
         endedAt: at, updatedAt: at, summary: '' }],
+      matters: [], mattersMore: 0, proposals: [],
     } })
     expect((await call('GET', 'mate/snapshot', undefined, { origin: 'https://example.invalid' })).status).toBe(403)
     expect((await call('POST', 'mate/snapshot')).status).toBe(404)

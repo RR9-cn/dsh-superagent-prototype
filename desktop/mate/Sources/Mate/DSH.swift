@@ -18,6 +18,9 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let endedAt: Date?
     let remindedAt: Date?
     let summary: String
+    /// The ticket note's next step, when it has one.
+    let next: String?
+    let startedAt: Date?
 
     var awaitsReview: Bool { stage == .person && action == "review" }
     var canConfirmCompletion: Bool { stage == .person && (action == "review" || action == "acceptance_failed") }
@@ -113,11 +116,64 @@ struct TicketDetail: Decodable {
     }
 }
 
+/// Something it noticed that is not a ticket yet.
+struct WatchedMatter: Decodable, Identifiable, Equatable {
+    enum Judgement: String, Decodable { case ready, waiting }
+    let id: String
+    let title: String
+    let judgement: Judgement
+    let next: String
+    let at: Date
+    let waitingFor: String?
+    let source: String?
+    var label: String { judgement == .ready ? "可推进" : "等变化" }
+}
+
+/// A request the assessment would have accepted while proactive work is only recorded.
+struct Proposal: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let scope: String?
+    let at: Date
+    let source: String?
+    let request: String?
+}
+
 struct TicketFeed: Decodable {
     let tickets: [Ticket]
     let results: [Ticket]
+    let matters: [WatchedMatter]
+    let mattersMore: Int
+    let proposals: [Proposal]
+    static let empty = TicketFeed(tickets: [], results: [], matters: [], mattersMore: 0, proposals: [])
 
-    static let empty = TicketFeed(tickets: [], results: [])
+    init(tickets: [Ticket], results: [Ticket], matters: [WatchedMatter], mattersMore: Int, proposals: [Proposal]) {
+        self.tickets = tickets
+        self.results = results
+        self.matters = matters
+        self.mattersMore = mattersMore
+        self.proposals = proposals
+    }
+
+    private enum CodingKeys: String, CodingKey { case tickets, results, matters, mattersMore, proposals }
+    /// An older DSH sends only tickets and results.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tickets = try container.decode([Ticket].self, forKey: .tickets)
+        results = try container.decode([Ticket].self, forKey: .results)
+        matters = try container.decodeIfPresent([WatchedMatter].self, forKey: .matters) ?? []
+        mattersMore = try container.decodeIfPresent(Int.self, forKey: .mattersMore) ?? 0
+        proposals = try container.decodeIfPresent([Proposal].self, forKey: .proposals) ?? []
+    }
+}
+
+/// Plain elapsed time, such as 刚刚, 40 分钟, 3 小时 or 5 天.
+func elapsed(since date: Date, now: Date = .now) -> String {
+    let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
+    if minutes < 1 { return "刚刚" }
+    if minutes < 60 { return "\(minutes) 分钟" }
+    if minutes < 24 * 60 { return "\(minutes / 60) 小时" }
+    return "\(minutes / (24 * 60)) 天"
 }
 
 @MainActor

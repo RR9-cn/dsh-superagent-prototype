@@ -14,6 +14,8 @@ final class MateState {
     var showsNotes = UserDefaults.standard.object(forKey: "showsDesktopNotes") as? Bool ?? true
     var acceptingReviews: Set<String> = []
     var failedReviews: [String: Date] = [:]
+    /// Notices held back while do-not-disturb is on.
+    var held = 0
 
     var attention: [Ticket] { feed.tickets.filter { $0.stage == .person } }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
@@ -27,17 +29,17 @@ private final class MatePanel: NSPanel {
 
 @main
 @MainActor
-final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = MateState()
     private let client = DSHClient(endpointFile: {
         if let path = ProcessInfo.processInfo.environment["MATE_ENDPOINT_FILE"] { return URL(fileURLWithPath: path) }
         return FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".dsh/state/superagent-desktop/mate-endpoint.json")
     }())
-    private let menu = NSMenu()
     private var statusItem: NSStatusItem?
     private var companion: NSPanel?
     private var detailWindow: NSPanel?
+    private var panelWindow: NSPanel?
     private var bubble: NSPanel?
     private var noteWindows: [String: NSPanel] = [:]
     private var polling: Task<Void, Never>?
@@ -63,14 +65,13 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "Mate"
         item.button?.setAccessibilityLabel("Mate")
-        menu.delegate = self
-        menu.autoenablesItems = false
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel)
         statusItem = item
 
         let companion = floating(size: NSSize(width: 86, height: 84), interactive: false)
         companion.title = "Mate 桌面助手"
-        companion.contentView = NSHostingView(rootView: CompanionView(model: model) { [weak self] in self?.openMenu() })
+        companion.contentView = NSHostingView(rootView: CompanionView(model: model) { [weak self] in self?.togglePanel() })
         self.companion = companion
         NotificationCenter.default.addObserver(self, selector: #selector(placeWindows),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -84,49 +85,26 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let status = NSMenuItem(title: model.connected ? "已连接 DSH" : "正在连接 DSH", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        addTickets(model.feed.tickets, titled: "当前工单", to: menu)
-        addTickets(model.feed.results, titled: "最近成果", to: menu)
-        menu.addItem(.separator())
-        menu.addItem(menuItem(model.quiet ? "结束勿扰" : "勿扰", #selector(toggleQuiet)))
-        menu.addItem(menuItem(model.showsCompanion ? "隐藏桌面角色" : "显示桌面角色", #selector(toggleCompanion)))
-        menu.addItem(menuItem(model.showsNotes ? "隐藏桌面便签" : "显示桌面便签", #selector(toggleNotes)))
-        menu.addItem(.separator())
-        menu.addItem(menuItem("退出 Mate", #selector(quit)))
-    }
-
-    private func menuItem(_ title: String, _ action: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        return item
-    }
-
-    private func addTickets(_ tickets: [Ticket], titled title: String, to menu: NSMenu) {
-        guard !tickets.isEmpty else { return }
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        let submenu = NSMenu(title: title)
-        for ticket in tickets {
-            let entry = menuItem(ticket.title, #selector(openMenuTicket(_:)))
-            entry.representedObject = ticket.id
-            submenu.addItem(entry)
+    @objc private func togglePanel() {
+        if panelWindow?.isVisible == true { closePanel(); return }
+        clearNotice()
+        if panelWindow == nil {
+            let panel = floating(size: NSSize(width: 380, height: 580), interactive: true)
+            panel.title = "Mate"
+            panel.contentView = NSHostingView(rootView: PanelView(model: model,
+                open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) },
+                close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
+                toggleCompanion: { [weak self] in self?.toggleCompanion() }, toggleNotes: { [weak self] in self?.toggleNotes() },
+                quit: { NSApp.terminate(nil) }))
+            panelWindow = panel
         }
-        item.submenu = submenu
-        menu.addItem(item)
+        placeWindows()
+        panelWindow?.makeKeyAndOrderFront(nil)
     }
 
-    private func openMenu() {
-        guard let view = companion?.contentView else { return }
-        menu.popUp(positioning: nil, at: NSPoint(x: view.bounds.midX, y: view.bounds.maxY), in: view)
-    }
-
-    @objc private func openMenuTicket(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              let ticket = (model.feed.tickets + model.feed.results).first(where: { $0.id == id }) else { return }
-        open(ticket)
+    private func closePanel() {
+        panelWindow?.orderOut(nil)
+        showNextNotice()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -162,6 +140,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
             model.failedReviews = model.failedReviews.filter { reviews[$0.key] == $0.value }
             model.connected = true
             syncNotes()
+            model.held = model.quiet ? pending.count : 0
             if let selected = model.selected, let fresh = tickets.first(where: { $0.id == selected.id }), fresh != selected {
                 select(fresh)
             }
@@ -202,6 +181,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
                 y: max(frame.minY + 10, frame.minY + min(108, frame.height - detailWindow.frame.height - 10))))
         }
         bubble?.setFrameOrigin(NSPoint(x: frame.maxX - 366, y: frame.minY + 104))
+        panelWindow?.setFrameOrigin(NSPoint(x: frame.maxX - 396, y: max(frame.minY + 10, min(frame.minY + 96, frame.maxY - 590))))
         placeNotes()
     }
 
@@ -321,6 +301,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
     }
 
     private func open(_ ticket: Ticket) {
+        panelWindow?.orderOut(nil)
         clearNotice()
         select(ticket)
         if detailWindow == nil {
@@ -370,6 +351,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
             clearNotice()
         }
         syncNotes()
+        model.held = model.quiet ? pending.count : 0
         if !model.quiet { showNextNotice() }
     }
 
@@ -400,7 +382,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDe
     }
 
     private func showNextNotice() {
-        guard model.connected, !model.quiet, detailWindow?.isVisible != true, presented == nil,
+        guard model.connected, !model.quiet, detailWindow?.isVisible != true, panelWindow?.isVisible != true, presented == nil,
               let ticket = pending.values.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         pending.removeValue(forKey: ticket.id)
         let reminder = reminders.remove(ticket.id) != nil
