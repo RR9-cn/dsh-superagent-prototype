@@ -30,6 +30,16 @@ const STATUS: Record<string, string> = { answer: '需要你回答', review: '做
   failed: '执行失败', blocked: '卡住了', delivery: '输入没送到 Codex' }
 
 export const isOwnNotice = (text: string): boolean => text.trimStart().startsWith(NOTICE_MARK)
+
+/** The operator's self-chat, known once a notice was delivered there, and the operator's DingTalk ID, its only writer. */
+export function operatorChat(store: Pick<Store, 'db'>): { selfChat?: string; operator?: string } {
+  const chat = store.db.prepare("SELECT value ->> '$.conversationId' AS id FROM kv WHERE key GLOB 'dingtalk-notice:*' LIMIT 1").get()
+  const selfChat = typeof chat?.id === 'string' ? chat.id : undefined
+  if (!selfChat) return {}
+  const writer = store.db.prepare(`SELECT value ->> '$.actor.id' AS id FROM trigger WHERE value ->> '$.source' = 'dingtalk'
+    AND value ->> '$.meta.conversationId' = ? LIMIT 1`).get(selfChat)
+  return { selfChat, ...(typeof writer?.id === 'string' ? { operator: writer.id } : {}) }
+}
 const noticeId = (ticketId: string, kind: NoticeKind, key: string) =>
   createHash('sha256').update(ticketId).update('\0').update(kind).update('\0').update(key).digest('hex').slice(0, 32)
 

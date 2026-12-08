@@ -61,11 +61,13 @@ function watchedMatters(matters: readonly Matter[], now: number) {
   const fresh = open.filter(matter => matter.at >= since)
   const stale = open.filter(matter => matter.at < since)
   const card = (matter: Matter) => {
+    const open = (type: 'decision' | 'question') => (matter.entries ?? []).filter(entry => entry.type === type && !entry.versions[0].resolution).length
     const question = matter.entries?.find(entry => entry.type === 'question' && !entry.versions[0].resolution)?.versions[0]
     return { id: matter.id, title: matter.title, judgement: matter.action === 'act' ? 'ready' as const : 'waiting' as const,
       next: preview(matter.next || matter.progress, 160), at: matter.at,
       ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
-      ...(matter.sources[0] ? { source: matter.sources[0].source } : {}) }
+      ...(matter.sources[0] ? { source: matter.sources[0].source } : {}),
+      decisions: open('decision'), questions: open('question'), messages: matter.sources.length }
   }
   return {
     matters: fresh.slice(0, MATTER_LIMIT).map(card),

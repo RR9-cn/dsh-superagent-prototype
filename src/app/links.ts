@@ -4,8 +4,10 @@ import { DINGTALK, dingTalkMeta } from '../sources/dingtalk.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { triggerMessage } from './ticket-context.ts'
 import { relatedTickets, ticketCard, triggerCard } from './cards.ts'
-import type { Store } from './store.ts'
+import { Store } from './store.ts'
 import { waitingDingTalkResult } from './dingtalk-memory-signal.ts'
+import { operatorChat } from './dingtalk-notify.ts'
+import { MatterMemory } from './matter-memory.ts'
 
 export interface LinkHost {
   readonly store: Pick<Store, 'settings' | 'triggers' | 'threads' | 'tickets' | 'read'>
@@ -52,6 +54,16 @@ export function completedDingTalkWork(store: Pick<Store, 'tickets'>, trigger: Tr
   return store.tickets.completedDingTalkCodex(conversation, trigger.actor.id, ticketId)
     .map(ticket => ({ ...ticketCard(ticket), source_request: `trigger/${ticket.origin.triggerId}` }))
 }
+/** Draft tickets to compare a DingTalk message with, and whether the operator wrote it outside their self-chat. */
+function dingTalkDrafts(host: LinkHost, trigger: Trigger) {
+  const conversation = dingTalkMeta(trigger.meta)?.conversationId
+  const store = host.store instanceof Store ? host.store : undefined
+  if (!conversation || !store) return {}
+  const { selfChat, operator } = operatorChat(store)
+  const elsewhere = !!operator && trigger.actor.id === operator && conversation !== selfChat
+  return { open_matters: new MatterMemory(store).candidates(conversation),
+    ...(elsewhere ? { operator_wrote_to_someone_else: true } : {}) }
+}
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate) {
   const primary = candidate.triggers.at(-1)!
@@ -70,10 +82,10 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary),
-      completed_dingtalk_work: completedDingTalkWork(host.store, primary) } : {}),
+      completed_dingtalk_work: completedDingTalkWork(host.store, primary), ...dingTalkDrafts(host, primary) } : {}),
     ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
     next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
-      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the request with open_dingtalk_work and completed_dingtalk_work before routing. Attach a verified continuation; use manual if its destination is uncertain. For new work choose the active executor as dispatch says.'
+      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the message with open_dingtalk_work, completed_dingtalk_work and open_matters before routing. Attach a verified continuation. If it is not a request to act now but aligns a future task, route kind matter to the related open matter or a new one. Use manual only for a request whose destination is uncertain. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }

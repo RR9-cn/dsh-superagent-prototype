@@ -17,6 +17,7 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { DINGTALK, dingTalkMeta } from '../../sources/dingtalk.ts'
+import { operatorChat } from '../dingtalk-notify.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -25,7 +26,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'db'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -46,6 +47,12 @@ export interface MainToolsHost {
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
+/** True when the operator wrote this DingTalk message to someone else, so it cannot be a request to SuperAgent. */
+function writtenElsewhere(host: MainToolsHost, trigger: Trigger): boolean {
+  const conversation = dingTalkMeta(trigger.meta)?.conversationId
+  const { selfChat, operator } = operatorChat(host.store)
+  return !!operator && !!conversation && trigger.actor.id === operator && conversation !== selfChat
+}
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
   host.requestPass()
@@ -59,15 +66,18 @@ const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason:
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
  */
 const RouteItemSchema = z.object({
-  kind: z.enum(['accept', 'attach', 'ignore', 'stop', 'manual']),
+  kind: z.enum(['accept', 'attach', 'ignore', 'stop', 'manual', 'matter']),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
   worktree_name: z.string().nullish().describe('Deprecated and ignored.'),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
-  memory_progress: z.string().nullish().describe('Optional accept/attach: evidence-backed current conclusion for the ticket note, at most 350 characters.'),
-  memory_next: z.string().nullish().describe('Optional accept/attach: the concrete next step for the ticket note, at most 180 characters.'),
+  memory_progress: z.string().nullish().describe('Optional accept/attach: evidence-backed current conclusion for the ticket note, at most 350 characters. matter: required, the current state of the future task as this message leaves it.'),
+  memory_next: z.string().nullish().describe('Optional accept/attach/matter: the concrete next step, at most 180 characters.'),
+  matter_id: z.string().nullish().describe('matter: the open_matters entry this message belongs to; omit to start a new one with a title. accept: the open matter this request starts, whose background goes to the executor.'),
+  matter_decision: z.string().nullish().describe('Optional matter: one decision or agreed fact this message states, in its own words, at most 300 characters.'),
+  matter_question: z.string().nullish().describe('Optional matter: one question this message leaves open, at most 300 characters.'),
   reason: z.string().nullish().describe('At most 500 characters. For a new Codex ticket with prior work shown, explain why it needs a separate ticket. Required for ignore and manual.'),
   reviewed_ticket_ids: z.array(z.string()).max(16).nullish().describe('Codex accept: IDs of all tickets shown in open_dingtalk_work and completed_dingtalk_work after comparing them with the request.'),
   codex_workspace: z.string().nullish().describe('Direct Codex accept: exact authorized local path from orchestrator_codex_projects.'),
@@ -79,13 +89,16 @@ type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'reviewed_ticket_i
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
-  title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
+  title: { check: z.string().max(200), reads: ['accept', 'matter'], needs: ['accept'] },
   worktree_name: { check: z.string(), reads: [], needs: [] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
-  memory_progress: { check: z.string().max(350), reads: ['accept', 'attach'], needs: [] },
-  memory_next: { check: z.string().max(180), reads: ['accept', 'attach'], needs: [] },
-  reason: { check: z.string().max(500), reads: ['accept', 'ignore', 'stop', 'manual'], needs: ['ignore', 'manual'] },
+  memory_progress: { check: z.string().max(350), reads: ['accept', 'attach', 'matter'], needs: ['matter'] },
+  memory_next: { check: z.string().max(180), reads: ['accept', 'attach', 'matter'], needs: [] },
+  matter_id: { check: z.string().min(1).max(200), reads: ['accept', 'matter'], needs: [] },
+  matter_decision: { check: z.string().max(300), reads: ['matter'], needs: [] },
+  matter_question: { check: z.string().max(300), reads: ['matter'], needs: [] },
+  reason: { check: z.string().max(500), reads: ['accept', 'ignore', 'stop', 'manual', 'matter'], needs: ['ignore', 'manual'] },
   codex_workspace: { check: z.string().min(1).max(500), reads: ['accept'], needs: [] },
   codex_thread_id: { check: z.string().uuid(), reads: ['accept'], needs: [] },
 }
@@ -142,6 +155,11 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
     case 'accept': {
       if (!dingTalk) return { refused: 'New tickets require an admitted DingTalk request.' }
       if (!host.codexProjects) return { refused: 'New tickets require direct Codex execution.' }
+      if (writtenElsewhere(host, trigger)) {
+        return { refused: 'The operator wrote this to someone else; it is not a request to you. Route kind matter or ignore.' }
+      }
+      const draft = item.matter_id ? host.matters?.list().find(matter => matter.id === item.matter_id && !matter.ticketId) : undefined
+      if (item.matter_id && !draft) return { refused: 'Start only from an open, unstarted matter listed in open_matters.' }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const recorded = before ? host.store.decisions.get(before) : undefined
       if (recorded?.kind === 'accept' && recorded.ticketId) return {
@@ -179,7 +197,10 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
         }
         const ticket = host.store.tickets.get(decision.ticketId)
         if (ticket) host.syncTicketMatter?.(ticket, trigger, memorySummary)
-        return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+        // The draft's background reaches the executor with the first dispatch.
+        const started = draft && ticket && host.matters?.startTicket(draft.id, ticket.id)
+        if (started && ticket) host.quietly(() => host.engine.note(ticket.id, host.matters!.brief(started)))
+        return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...(started ? { started_matter: started.id } : {}) }
       })
     }
     case 'attach':
@@ -200,8 +221,35 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
     }
     case 'manual': {
       if (!dingTalk) return { refused: 'Manual routing is only available for DingTalk candidates.' }
-      const decision = host.engine.decide(item.trigger_id, { kind: 'unavailable', reason: item.reason! })
+      const decision = host.engine.decide(item.trigger_id, { kind: 'unavailable', reason: item.reason!, audit: { manual: true } })
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+    }
+    case 'matter': {
+      const meta = dingTalkMeta(trigger?.meta)
+      if (!dingTalk || !trigger || !meta || !host.matters) return { refused: 'Matters are only kept for admitted DingTalk messages.' }
+      const prior = item.matter_id ? host.matters.list().find(matter => matter.id === item.matter_id && !matter.ticketId) : undefined
+      if (item.matter_id && !prior) return { refused: 'Append only to an open, unstarted matter listed in open_matters.' }
+      if (!prior && !item.title?.trim()) return { refused: 'A new matter needs a title.' }
+      return host.store.atomic(() => {
+        const evidenceId = key('matter-dingtalk', trigger.id)
+        host.matters!.observe(evidenceId, { source: 'DingTalk', at: trigger.at, group: meta.conversationId, reference: meta.messageId,
+          content: trigger.text.slice(0, 1000), triggerId: trigger.id, sender: trigger.actor.id,
+          ...(trigger.addressed ? { addressed: trigger.addressed } : {}) })
+        if (!host.matters!.pending(evidenceId)) return { refused: 'This message was already applied to a matter.' }
+        const changes = [
+          ...(item.matter_decision?.trim() ? [{ op: 'add' as const, type: 'decision' as const, text: item.matter_decision.trim() }] : []),
+          ...(item.matter_question?.trim() ? [{ op: 'ask' as const, text: item.matter_question.trim() }] : []),
+        ]
+        const id = host.matters!.save({ ...(prior ? { id: prior.id } : {}), evidence_id: evidenceId,
+          title: (prior?.title ?? item.title!.trim()).slice(0, 120), background: prior?.background ?? '',
+          progress: item.memory_progress!.trim(), next: item.memory_next?.trim() ?? prior?.next ?? '',
+          action: prior?.action === 'act' ? 'act' : 'wait', reason: item.reason?.trim() ?? '',
+          ...(changes.length ? { entry_changes: changes } : {}) })
+        const decision = host.quietly(() => host.engine.decide(item.trigger_id, { kind: 'ignore',
+          reason: item.reason?.trim() || `Kept with matter ${id}`, audit: { matter: id } }))
+        return { decision: decision.kind, reason: `Kept with matter ${id}`, matter_id: id, created: !prior,
+          triggerIds: decision.triggerIds } as Routed & { matter_id: string; created: boolean }
+      })
     }
   }
 }
@@ -225,8 +273,11 @@ function routeTool(host: MainToolsHost): Tool {
           if ('refused' in result) return { ...head, ...result }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
+          const extra = result as { matter_id?: string; created?: boolean; started_matter?: string }
           return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
-            ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
+            ...(ticket ? { ticket: ticketCard(ticket) } : {}),
+            ...(extra.matter_id ? { matter_id: extra.matter_id, created: extra.created === true } : {}),
+            ...(extra.started_matter ? { started_matter: extra.started_matter } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))

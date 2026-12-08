@@ -62,7 +62,7 @@ orchestrator_thread_unsubscribe 移除该 Thread 上的所有 Ticket 订阅。�
 
 对具体未解决事件的提问也可能是只读请求。比如询问某商户反复生成失败的原因，应分配调查或附到已核验的 Ticket。若现有上下文无法确定所指事件，选择 manual 并标明缺少的信息。
 
-为钉钉请求开新 Codex 工单前，先对比 open_dingtalk_work 和 completed_dingtalk_work。确属新工作时，用 orchestrator_codex_projects 选择工作区，在 reviewed_ticket_ids 填入两份列表的全部 ID，并简要说明为何需要单独开单。请求或去向仍有歧义时用 manual，写清缺少的信息。附近消息提供了必要事实时，路由备注只补这些事实，宿主另行附上原请求及已核验的直接引用。
+为钉钉请求开新 Codex 工单前，先对比 open_dingtalk_work 和 completed_dingtalk_work。确属新工作时，用 orchestrator_codex_projects 选择工作区，在 reviewed_ticket_ids 填入两份列表的全部 ID，并简要说明为何需要单独开单。给你的请求在目标或去向上仍有歧义时用 manual，写清缺少的信息。open_matters 列出预备工单：大家在对话里对齐、还没让你开始的未来任务。钉钉消息不是让你现在动手、而是在对齐这类任务时（例如对它的提问、范围、方案、负责人、参考实现或决定），用 kind matter：相关的已有事项给 matter_id，没有就给 title 新建；memory_progress 写它现在的状态，消息本身说了决定或问题时才填 matter_decision 或 matter_question，不写消息里没有的内容。问候、道谢、进度闲聊和无关对话仍然 ignore。operator_wrote_to_someone_else 表示这是操作者发给别人的消息，永远不是给你的请求，只能 matter 或 ignore。明确请求开始了 open_matters 里的某件事时，accept 带上它的 matter_id，宿主会把预备背景交给执行方。附近消息提供了必要事实时，路由备注只补这些事实，宿主另行附上原请求及已核验的直接引用。
 
 忽略问候、普通讨论和仅查询状态的 @。实质性跟进只能附到同一可信钉钉 Thread 的 Ticket。只有消息明确指向该 Ticket 才能附加，例如引用或链接原消息或确认，或提到刚完成的改动且只有一张卡符合。related_tickets 为空或无匹配时，先用 orchestrator_read 搜开放及已结束 Ticket。主题相似的消息作为新请求处理。重复 Ticket 可以关闭；附错会使 Ticket 持续订阅整个 Thread。
 

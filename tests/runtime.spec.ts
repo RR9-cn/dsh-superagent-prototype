@@ -1231,6 +1231,68 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime.store.triggers.disposition(replyId)?.fanout).toEqual([ticketId])
   })
 
+  it('keeps an aligning message as a draft ticket, appends the next one, and starts a ticket from it with its background', async () => {
+    const workspace = await startDirect()
+    const first = dingTalkMessage('draft-1', { addressed: 'direct', text: '佣金列表按月聚合，里面嵌套一个日佣金 list，参考回客订单列表' })
+    expect(runtime.receiveDingTalk(first)).toBe('stored')
+    await runtime.idle()
+    const firstId = key('dingtalk', first.conversationId, first.messageId)
+    expect(await route({ kind: 'matter', trigger_id: firstId, title: '佣金数据列表接口', memory_progress: '结构已定：按月聚合，内层日佣金 list',
+      matter_decision: '按月聚合，内层嵌套日佣金 list，参考回客订单列表' })).toMatchObject({ created: true })
+    const memory = new MatterMemory(runtime.store)
+    const draft = memory.list().find(item => item.title === '佣金数据列表接口')!
+    expect(draft).toMatchObject({ action: 'wait', sources: [{ source: 'DingTalk', reference: 'draft-1' }] })
+    expect(runtime.store.decisions.byThread(runtime.store.triggers.get(firstId)!.threads.map(ref => `dingtalk:${ref.id}`)[0]!).at(-1))
+      .toMatchObject({ kind: 'ignore', audit: { matter: draft.id } })
+
+    const second = dingTalkMessage('draft-2', { addressed: 'direct', at: new Date(Date.parse(from) + 60_000).toISOString(),
+      text: '提交申请时还是传日佣金项 id 吗？' })
+    expect(runtime.receiveDingTalk(second)).toBe('stored')
+    await runtime.idle()
+    const secondId = key('dingtalk', second.conversationId, second.messageId)
+    const card = deliveries.mock.calls.map(([delivery]) => delivery.text).find(text => text.includes(secondId) && text.includes('open_matters'))
+    expect(card).toContain(draft.id)
+    await expect(route({ kind: 'matter', trigger_id: secondId, matter_id: 'unknown', memory_progress: 'x' })).rejects.toThrow('open_matters')
+    expect(await route({ kind: 'matter', trigger_id: secondId, matter_id: draft.id, memory_progress: '结构已定，提交参数待确认',
+      matter_question: '提交申请时传日佣金项 id 还是月佣金 id' })).toMatchObject({ created: false, matter_id: draft.id })
+    const grown = memory.list().find(item => item.id === draft.id)!
+    expect(grown.entries?.map(entry => entry.type)).toEqual(['decision', 'question'])
+    expect(grown.sources).toHaveLength(2)
+
+    const start = dingTalkMessage('draft-start', { addressed: 'direct', at: new Date(Date.parse(from) + 120_000).toISOString(), text: '开始做佣金列表那个' })
+    expect(runtime.receiveDingTalk(start)).toBe('stored')
+    await runtime.idle()
+    const startId = key('dingtalk', start.conversationId, start.messageId)
+    const accepted = await route({ kind: 'accept', trigger_id: startId, codex_workspace: workspace, title: '佣金数据列表接口',
+      acknowledgement: '开始做佣金列表接口。', matter_id: draft.id })
+    expect(accepted).toMatchObject({ started_matter: draft.id })
+    const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
+    expect(memory.list().find(item => item.id === draft.id)?.ticketId).toBe(ticketId)
+    const note = runtime.store.tickets.get(ticketId)!.inputs.find(input => input.kind === 'note')
+    expect(note).toMatchObject({ text: expect.stringContaining('预备工单「佣金数据列表接口」') })
+    expect(note && 'text' in note ? note.text : '').toContain('按月聚合，内层嵌套日佣金 list')
+  })
+
+  it('refuses a ticket for what the operator wrote to someone else, and keeps manual decisions out of system problems', async () => {
+    const workspace = await startDirect()
+    // The operator's self-chat is the one their notices land in; they are its only writer.
+    const self = dingTalkMessage('self-request', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })
+    expect(runtime.receiveDingTalk(self)).toBe('stored')
+    runtime.store.set(sentNotice('notice-x'), { ticketId: 'none', conversationId: 'self-chat' })
+    const elsewhere = dingTalkMessage('to-colleague', { addressed: 'direct', conversationId: 'colleague-chat', senderId: 'operator-me',
+      text: '就类似回客那种吧，按月聚合，里面有个 list' })
+    expect(runtime.receiveDingTalk(elsewhere)).toBe('stored')
+    await runtime.idle()
+    const elsewhereId = key('dingtalk', 'colleague-chat', 'to-colleague')
+    expect(deliveries.mock.calls.some(([delivery]) => delivery.text.includes(elsewhereId) && delivery.text.includes('operator_wrote_to_someone_else'))).toBe(true)
+    await expect(route({ kind: 'accept', trigger_id: elsewhereId, codex_workspace: workspace, title: '佣金列表',
+      acknowledgement: '开始做。' })).rejects.toThrow('not a request to you')
+    await route({ kind: 'manual', trigger_id: elsewhereId, reason: '缺少服务归属' })
+    const overview = (await api('GET', 'overview')).body as { problems: { kind: string }[] }
+    expect(overview.problems.filter(problem => problem.kind === 'eval-unavailable')).toEqual([])
+    expect(runtime.health.evals?.state).toBe('ready')
+  })
+
   it('accepts addressed requests across conversations and keeps equal message and quote IDs apart', async () => {
     const workspace = await startDirect()
     const group = dingTalkMessage('group-root', { senderId: 'new-group-sender' })

@@ -18,7 +18,8 @@ function unjudged(store: Store, since: string): { thread: Thread; decision: Deci
     if (seen.has(decision.threadKey)) return []
     seen.add(decision.threadKey)
     const thread = store.threads.get(decision.threadKey)
-    if (!thread || thread.evaluating || awaitingEval(queue, thread).length || decision.dismissed) return []
+    // A manual routing decision is a judgement the main Session made, not a failure of the system.
+    if (!thread || thread.evaluating || awaitingEval(queue, thread).length || decision.dismissed || decision.audit?.manual === true) return []
     if (store.decisions.byThread(thread.key).at(-1)?.id !== decision.id) return []
     return [{ thread, decision }]
   })
