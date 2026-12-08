@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { NOTICE_MARK, dingTalkNotices, isOwnNotice, noticeText, sentNotice } from '../src/app/dingtalk-notify.ts'
+import { NOTICE_MARK, dingTalkNotices, isOwnNotice, noticeText, replyTarget, sentNotice } from '../src/app/dingtalk-notify.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -43,6 +43,11 @@ function dws(options: { status?: () => object } = {}) {
     calls.push(args)
     const reply = (value: object) => ({ code: 0, stdout: JSON.stringify(value), stderr: '' })
     if (args.includes('+messages-send')) return reply({ ok: true, result: { result: { openTaskId: `task-${++sent}` }, success: true } })
+    if (args.includes('+messages-reply')) {
+      sent++
+      return reply({ success: true, conversationId: args[args.indexOf('--group') + 1], idempotencyKey: args[args.indexOf('--uuid') + 1],
+        referencedMessage: { messageId: args[args.indexOf('--message-id') + 1] }, result: { openTaskId: `task-${sent}` } })
+    }
     return reply(options.status?.() ?? { messageRef: { openConversationId: self, openMessageId: `msg-${sent}` } })
   })
   return { command, calls }
@@ -78,11 +83,11 @@ it('sends one notice per person stage to the operator, and maps the sent message
   const { command, calls } = dws()
   const { effects } = start(command)
   await effects.idle()
-  const sends = () => calls.filter(args => args.includes('+messages-send'))
+  const sends = () => calls.filter(args => args.includes('+messages-send') || args.includes('+messages-reply'))
   expect(sends()).toHaveLength(1)
   expect(sends()[0]).toEqual(expect.arrayContaining(['--as', 'user', '--user', 'operator-user', '--profile', 'corp:operator-user', '--yes']))
   expect(sends()[0]![sends()[0]!.indexOf('--text') + 1]).toContain('需要你回答')
-  expect(store.get(sentNotice('msg-1'))).toEqual({ ticketId: value.id, conversationId: self })
+  expect(store.get(sentNotice('msg-1'))).toEqual({ ticketId: value.id, conversationId: self, at: expect.any(String) })
 
   clock += 60_000
   await effects.idle()
@@ -93,7 +98,22 @@ it('sends one notice per person stage to the operator, and maps the sent message
   clock += 60_000
   await effects.idle()
   expect(sends()).toHaveLength(2)
+  // Once the self-chat is known, a later notice quotes the ticket's latest message there, keeping one chain.
+  expect(sends()[1]).toEqual(expect.arrayContaining(['+messages-reply', '--group', self, '--message-id', 'msg-1', '--ref-sender', 'operator']))
   await effects.drain()
+})
+
+it('quotes the newest of the request, the person\'s replies and earlier notices in the self-chat', () => {
+  const value = ticket()
+  expect(replyTarget(store, value, undefined)).toBeUndefined()
+  expect(replyTarget(store, value, 'cidOther')).toBeUndefined()
+  expect(replyTarget(store, value, self)).toEqual({ messageId: 'm-ticket-1', sender: 'operator' })
+  store.set(sentNotice('notice-1'), { ticketId: value.id, conversationId: self, at: '2026-12-08T06:00:00.000Z' })
+  expect(replyTarget(store, value, self)?.messageId).toBe('notice-1')
+  store.triggers.save({ id: 'reply-1', source: 'dingtalk', actor: { source: 'dingtalk', id: 'operator' }, threads: [], human: true,
+    at: '2026-12-08T06:25:00.000Z', text: '我看已经改完了吧', meta: { conversationId: self, messageId: 'reply-msg', senderId: 'operator', threadRootId: 'm-ticket-1' } })
+  const answered = { ...value, inputs: [{ id: 'i1', kind: 'trigger' as const, triggerId: 'reply-1', human: true, at: '2026-12-08T06:25:00.000Z' }] } as Ticket
+  expect(replyTarget(store, answered, self)).toEqual({ messageId: 'reply-msg', sender: 'operator' })
 })
 
 it('skips a queued notice once the ticket moved on, and never resends after a lost status', async () => {

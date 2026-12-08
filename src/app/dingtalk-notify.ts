@@ -19,11 +19,13 @@ export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed'
 const SCAN_MS = 30_000
 const native = z.string().regex(/^[\w:@.+=/-]{1,160}$/)
 const sendResult = z.object({ result: z.object({ result: z.object({ openTaskId: native }) }) })
+const replyResult = z.object({ conversationId: native, referencedMessage: z.object({ messageId: native }),
+  result: z.object({ openTaskId: native }) })
 const sendStatus = z.object({ messageRef: z.object({ openConversationId: native, openMessageId: native }) })
 const receipt = family<{ state: 'sending'; taskId?: string } | { state: 'sent'; messageId: string; conversationId: string }
   | { state: 'skipped' }>('dingtalk-notice-receipt:')
 /** A sent notice by its DingTalk message ID, so a reply that quotes it can reach its ticket. */
-export const sentNotice = family<{ ticketId: string; conversationId: string }>('dingtalk-notice:')
+export const sentNotice = family<{ ticketId: string; conversationId: string; at?: string }>('dingtalk-notice:')
 const STATUS: Record<string, string> = { answer: '需要你回答', review: '做完了，等你验收', acceptance_failed: '自动验收没通过',
   failed: '执行失败', blocked: '卡住了', delivery: '输入没送到 Codex' }
 
@@ -86,6 +88,30 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
   }
 }
 
+/**
+ * The message a new notice should quote so a ticket's exchange stays in one chain: the latest of its notices, the person's
+ * messages that reached it and its original request, all in the self-chat. A ticket from elsewhere gets a plain message.
+ */
+export function replyTarget(store: Pick<Store, 'db' | 'triggers'>, ticket: Ticket, selfChat: string | undefined):
+  { messageId: string; sender: string } | undefined {
+  const origin = store.triggers.get(ticket.origin.triggerId)
+  const meta = dingTalkMeta(origin?.meta)
+  if (!selfChat || !origin || !meta || meta.conversationId !== selfChat) return undefined
+  const candidates: { messageId: string; sender: string; at: string }[] = [{ messageId: meta.messageId, sender: meta.senderId, at: origin.at }]
+  for (const input of ticket.inputs) {
+    if (input.kind !== 'trigger' || input.context) continue
+    const trigger = store.triggers.get(input.triggerId)
+    const seen = trigger?.human && dingTalkMeta(trigger.meta)
+    if (trigger && seen && seen.conversationId === selfChat) candidates.push({ messageId: seen.messageId, sender: seen.senderId, at: trigger.at })
+  }
+  const rows = store.db.prepare(`SELECT substr(key, length('dingtalk-notice:') + 1) AS id, value ->> '$.at' AS at FROM kv
+    WHERE key GLOB 'dingtalk-notice:*' AND value ->> '$.ticketId' = ? AND value ->> '$.conversationId' = ?`).all(ticket.id, selfChat)
+  // Notices are sent as the operator, who also wrote the original request in their self-chat.
+  for (const row of rows) candidates.push({ messageId: String(row.id), sender: meta.senderId, at: typeof row.at === 'string' ? row.at : '' })
+  const latest = candidates.sort((a, b) => b.at.localeCompare(a.at))[0]!
+  return { messageId: latest.messageId, sender: latest.sender }
+}
+
 export function dingTalkNotices(host: {
   store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'atomic' | 'db'>
   effects: Pick<Effects, 'handle' | 'enqueue' | 'pending'>
@@ -125,12 +151,22 @@ export function dingTalkNotices(host: {
       const self = selfChat()
       const text = noticeText(store, ticket, kind, !!origin && (!self || origin === self))
       if (!text) { store.set(receipt(id), { state: 'skipped' }); return }
+      const target = replyTarget(store, ticket, self)
       store.set(receipt(id), { state: 'sending' })
       // The idempotency key makes a resend after a lost response deliver at most one message.
-      const sent = sendResult.safeParse(await dws(['chat', '+messages-send', '--as', 'user', '--user', operator, '--text', text,
-        '--idempotency-key', id, '--yes'], 'DWS notice send')).data
-      if (!sent) throw new Error('DWS did not return a send task for the notice.')
-      taskId = sent.result.result.openTaskId
+      if (target) {
+        const replied = replyResult.safeParse(await dws(['chat', '+messages-reply', '--group', self!, '--message-id', target.messageId,
+          '--ref-sender', target.sender, '--content', text, '--uuid', id, '--yes'], 'DWS notice reply')).data
+        if (!replied || replied.conversationId !== self || replied.referencedMessage.messageId !== target.messageId) {
+          throw new Error('DWS did not confirm the notice reply target.')
+        }
+        taskId = replied.result.openTaskId
+      } else {
+        const sent = sendResult.safeParse(await dws(['chat', '+messages-send', '--as', 'user', '--user', operator, '--text', text,
+          '--idempotency-key', id, '--yes'], 'DWS notice send')).data
+        if (!sent) throw new Error('DWS did not return a send task for the notice.')
+        taskId = sent.result.result.openTaskId
+      }
       store.set(receipt(id), { state: 'sending', taskId })
     }
     const status = sendStatus.safeParse(await dws(['chat', '+messages-query-send-status', '--open-task-id', taskId],
@@ -139,7 +175,7 @@ export function dingTalkNotices(host: {
     const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
     store.atomic(() => {
       store.set(receipt(id), { state: 'sent', messageId, conversationId })
-      store.set(sentNotice(messageId), { ticketId, conversationId })
+      store.set(sentNotice(messageId), { ticketId, conversationId, at: new Date().toISOString() })
     })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   effects.handle('dingtalk-notify-scan', async () => {
