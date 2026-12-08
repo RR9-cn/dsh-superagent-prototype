@@ -156,7 +156,7 @@ private struct DesktopNoteView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
                 HStack(spacing: 4) {
-                    MateIcon.desk.image(10)
+                    MateIcon.desk.image()
                     Text("放你桌上 · ") + Text(ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
                 }
                 .font(.system(size: 10, weight: .semibold)).tracking(0.4)
@@ -312,8 +312,8 @@ struct TicketDetailView: View {
     private func why(_ mandate: TicketDetail.Mandate, rules: [TicketDetail.Basis.Rule]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button { withAnimation(Motion.ease()) { showsWhy.toggle() } } label: {
-                Label("为什么能做", systemImage: MateIcon.why.rawValue).font(.system(size: 11)).foregroundStyle(Palette.n500)
-                    .underline(color: Palette.n300).contentShape(Rectangle())
+                HStack(spacing: 4) { MateIcon.why.image(); Text("为什么能做").underline(color: Palette.n300) }
+                    .font(.system(size: 11)).foregroundStyle(Palette.n500).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             if showsWhy {

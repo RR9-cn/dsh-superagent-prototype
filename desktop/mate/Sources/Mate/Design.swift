@@ -32,15 +32,185 @@ enum Motion {
     static var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 }
 
-/// The ICONS of design-prototypes/mate/assets.js, drawn with the closest line-only SF Symbol.
-enum MateIcon: String {
-    case dingtalk = "bubble.left", feishu = "paperplane", codex = "chevron.left.forwardslash.chevron.right"
-    case matter = "leaf", ticket = "ticket", rule = "doc.text"
-    case progress = "timer", waiting = "hourglass", ready = "checkmark.circle", blocked = "minus.circle", failed = "xmark.circle"
-    case queue = "line.3.horizontal", why = "info.circle", desk = "note.text", dnd = "moon", check = "checkmark"
+extension MateIcon {
+    /// Line only, round caps and joins, no color of its own: the tag or text around it decides.
+    func image(_ size: CGFloat = 12) -> some View { IconView(icon: self, size: size) }
+}
 
-    func image(_ size: CGFloat = 11) -> some View {
-        Image(systemName: rawValue).font(.system(size: size, weight: .regular)).imageScale(.small)
+/// Draws an icon of Icons.swift: 1.5 stroke on the 16 grid at 16px, 1.6 at the smaller sizes, as in components.css.
+struct IconView: View {
+    let icon: MateIcon
+    var size: CGFloat = 12
+
+    var body: some View {
+        let width = (size < 16 ? 1.6 : 1.5) * size / 16
+        IconShape(path: SVGPath.parse(icon.pathData))
+            .stroke(style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round,
+                                       dash: icon.dash.map { $0 * size / 16 }))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct IconShape: Shape {
+    let path: Path
+    func path(in rect: CGRect) -> Path {
+        path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY).scaledBy(x: rect.width / 16, y: rect.height / 16))
+    }
+}
+
+/// Parses the SVG path data of assets.js: M L H V C S Q A Z, absolute and relative. Results are cached per string.
+enum SVGPath {
+    @MainActor private static var cache: [String: Path] = [:]
+
+    @MainActor static func parse(_ data: String) -> Path {
+        if let path = cache[data] { return path }
+        let path = build(data)
+        cache[data] = path
+        return path
+    }
+
+    private static func build(_ data: String) -> Path {
+        var scanner = Tokens(Array(data.utf8))
+        var path = Path()
+        var current = CGPoint.zero, start = CGPoint.zero, control: CGPoint?
+        var command: UInt8 = 0
+        while let next = scanner.command(after: command) {
+            command = next
+            let relative = command >= 97
+            let base = relative ? current : .zero
+            func point() -> CGPoint? {
+                guard let x = scanner.number(), let y = scanner.number() else { return nil }
+                return CGPoint(x: base.x + x, y: base.y + y)
+            }
+            var smooth: CGPoint?
+            switch command | 0x20 {
+            case UInt8(ascii: "m"):
+                guard let p = point() else { return path }
+                path.move(to: p); current = p; start = p
+                command = relative ? UInt8(ascii: "l") : UInt8(ascii: "L") // Later pairs are line-to.
+            case UInt8(ascii: "l"):
+                guard let p = point() else { return path }
+                path.addLine(to: p); current = p
+            case UInt8(ascii: "h"):
+                guard let x = scanner.number() else { return path }
+                current = CGPoint(x: base.x + x, y: current.y); path.addLine(to: current)
+            case UInt8(ascii: "v"):
+                guard let y = scanner.number() else { return path }
+                current = CGPoint(x: current.x, y: base.y + y); path.addLine(to: current)
+            case UInt8(ascii: "c"):
+                guard let c1 = point(), let c2 = point(), let p = point() else { return path }
+                path.addCurve(to: p, control1: c1, control2: c2); current = p; smooth = c2
+            case UInt8(ascii: "s"):
+                let c1 = control.map { CGPoint(x: 2 * current.x - $0.x, y: 2 * current.y - $0.y) } ?? current
+                guard let c2 = point(), let p = point() else { return path }
+                path.addCurve(to: p, control1: c1, control2: c2); current = p; smooth = c2
+            case UInt8(ascii: "q"):
+                guard let c = point(), let p = point() else { return path }
+                path.addQuadCurve(to: p, control: c); current = p
+            case UInt8(ascii: "a"):
+                guard let rx = scanner.number(), let ry = scanner.number(), let rotation = scanner.number(),
+                      let large = scanner.flag(), let sweep = scanner.flag(), let p = point() else { return path }
+                arc(&path, from: current, to: p, rx: rx, ry: ry, rotation: rotation, large: large, sweep: sweep)
+                current = p
+            case UInt8(ascii: "z"):
+                path.closeSubpath(); current = start
+            default:
+                return path
+            }
+            control = smooth
+        }
+        return path
+    }
+
+    /// An SVG elliptical arc, converted to center form and drawn as cubic curves of at most a quarter turn.
+    private static func arc(_ path: inout Path, from p0: CGPoint, to p1: CGPoint, rx: CGFloat, ry: CGFloat,
+                            rotation: CGFloat, large: Bool, sweep: Bool) {
+        var rx = abs(rx), ry = abs(ry)
+        guard rx > 0, ry > 0, p0 != p1 else { path.addLine(to: p1); return }
+        let phi = rotation * .pi / 180, cosPhi = cos(phi), sinPhi = sin(phi)
+        let dx = (p0.x - p1.x) / 2, dy = (p0.y - p1.y) / 2
+        let x1 = cosPhi * dx + sinPhi * dy, y1 = -sinPhi * dx + cosPhi * dy
+        let scale = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
+        if scale > 1 { rx *= scale.squareRoot(); ry *= scale.squareRoot() }
+        let numerator = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+        let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1
+        var factor = (max(0, numerator) / denominator).squareRoot()
+        if large == sweep { factor = -factor }
+        let cx1 = factor * rx * y1 / ry, cy1 = -factor * ry * x1 / rx
+        let center = CGPoint(x: cosPhi * cx1 - sinPhi * cy1 + (p0.x + p1.x) / 2,
+                             y: sinPhi * cx1 + cosPhi * cy1 + (p0.y + p1.y) / 2)
+        func angle(_ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat) -> CGFloat {
+            atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        }
+        let theta = angle(1, 0, (x1 - cx1) / rx, (y1 - cy1) / ry)
+        var delta = angle((x1 - cx1) / rx, (y1 - cy1) / ry, (-x1 - cx1) / rx, (-y1 - cy1) / ry)
+        if !sweep && delta > 0 { delta -= 2 * .pi }
+        if sweep && delta < 0 { delta += 2 * .pi }
+        let segments = max(1, Int((abs(delta) / (.pi / 2)).rounded(.up)))
+        let step = delta / CGFloat(segments)
+        let k = 4 / 3 * tan(step / 4)
+        func onEllipse(_ t: CGFloat) -> (CGPoint, CGPoint) {
+            let x = rx * cos(t), y = ry * sin(t), tx = -rx * sin(t), ty = ry * cos(t)
+            return (CGPoint(x: center.x + cosPhi * x - sinPhi * y, y: center.y + sinPhi * x + cosPhi * y),
+                    CGPoint(x: cosPhi * tx - sinPhi * ty, y: sinPhi * tx + cosPhi * ty))
+        }
+        var t = theta
+        for index in 0..<segments {
+            let (a, da) = onEllipse(t), (b, db) = onEllipse(t + step)
+            path.addCurve(to: index == segments - 1 ? p1 : b,
+                          control1: CGPoint(x: a.x + k * da.x, y: a.y + k * da.y),
+                          control2: CGPoint(x: b.x - k * db.x, y: b.y - k * db.y))
+            t += step
+        }
+    }
+
+    private struct Tokens {
+        let bytes: [UInt8]
+        var index = 0
+        init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+        private mutating func skip() {
+            while index < bytes.count, bytes[index] == 32 || bytes[index] == 44 || (9...13).contains(bytes[index]) { index += 1 }
+        }
+        private func isLetter(_ byte: UInt8) -> Bool { (65...90).contains(byte) || (97...122).contains(byte) }
+
+        /// The next command letter, or the previous command again when numbers follow it implicitly.
+        mutating func command(after previous: UInt8) -> UInt8? {
+            skip()
+            guard index < bytes.count else { return nil }
+            if isLetter(bytes[index]) && bytes[index] != UInt8(ascii: "e") { defer { index += 1 }; return bytes[index] }
+            return previous == 0 || previous | 0x20 == UInt8(ascii: "z") ? nil : previous
+        }
+
+        mutating func flag() -> Bool? {
+            skip()
+            guard index < bytes.count, bytes[index] == 48 || bytes[index] == 49 else { return nil }
+            defer { index += 1 }
+            return bytes[index] == 49
+        }
+
+        mutating func number() -> CGFloat? {
+            skip()
+            let begin = index
+            if index < bytes.count, bytes[index] == 45 || bytes[index] == 43 { index += 1 }
+            var dot = false, digits = false
+            while index < bytes.count {
+                let byte = bytes[index]
+                if (48...57).contains(byte) { digits = true } else if byte == 46 && !dot { dot = true } else { break }
+                index += 1
+            }
+            if digits, index < bytes.count, bytes[index] | 0x20 == UInt8(ascii: "e") {
+                let mark = index
+                index += 1
+                if index < bytes.count, bytes[index] == 45 || bytes[index] == 43 { index += 1 }
+                if index < bytes.count, (48...57).contains(bytes[index]) {
+                    while index < bytes.count, (48...57).contains(bytes[index]) { index += 1 }
+                } else { index = mark }
+            }
+            guard digits, let text = String(bytes: bytes[begin..<index], encoding: .ascii) else { index = begin; return nil }
+            return CGFloat(Double(text) ?? 0)
+        }
     }
 }
 
@@ -61,7 +231,7 @@ struct Tag: View {
         case .neutral: (Palette.n200, Palette.n150, Palette.n600)
         }
         HStack(spacing: 4) {
-            if let icon { icon.image(10) }
+            if let icon { icon.image() }
             Text(text).lineLimit(1)
         }
         .font(.system(size: 11, weight: .medium))
@@ -86,7 +256,7 @@ struct SourceChip: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            icon.image(10)
+            icon.image()
             (Text(name).fontWeight(.medium).foregroundColor(Palette.n600)
              + Text([place, who].compactMap { $0 }.map { " · \($0)" }.joined()))
                 .lineLimit(1)

@@ -62,7 +62,7 @@
 
 ### 图标
 
-16 格画布,1.5 描边,圆头圆角,只用线不填色。图标不带语义色,颜色由所在标签决定。新图标先加到 `assets.js` 的 `ICONS`,不要在别处内联路径。分四组:
+16 格画布,1.5 描边,圆头圆角,只用线不填色。图标不带语义色,颜色由所在标签决定。新图标先加到 `assets.js` 的 `ICONS`,不要在别处内联路径。桌面端的 `desktop/mate/Sources/Mate/Icons.swift` 由 `node scripts/generate-mate-icons.mjs` 从 `ICONS` 生成,改完 `ICONS` 要重新生成,`tests/mate-icons.spec.ts` 会检查两边一致。分四组:
 
 - 它从哪里知道:钉钉、飞书、Codex、HiFox、日历。
 - 业务概念:触发、事项、工单、派工、授权、订阅、团队规则。

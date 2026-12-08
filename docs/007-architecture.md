@@ -429,6 +429,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
 | `tests/mate.spec.ts` | The Mate snapshot's watched matters, stale folding and dismissal, observe-mode proposals and the next step of work in hand |
+| `tests/mate-icons.spec.ts` | Mate's generated `Icons.swift` matches the `ICONS` of `design-prototypes/mate/assets.js` |
 | `tests/dingtalk-notify.spec.ts` | Notice wording, one notice per person stage, skipped stale notices and no resend after a lost status |
 | `tests/ticket-waiting.spec.ts` | Parsing a reported wait, its due and extension, messages since, the overdue reminder and its mail |
 | `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |

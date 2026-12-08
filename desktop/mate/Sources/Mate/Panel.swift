@@ -78,7 +78,7 @@ struct PanelView: View {
             }
             Spacer(minLength: 8)
             Button(action: toggleQuiet) {
-                Label(model.quiet ? "勿扰中" : "勿扰", systemImage: MateIcon.dnd.rawValue).labelStyle(.titleAndIcon)
+                HStack(spacing: 5) { MateIcon.dnd.image(); Text(model.quiet ? "勿扰中" : "勿扰") }
             }
             .buttonStyle(MateButtonStyle(pressed: model.quiet))
             .help(model.quiet ? "结束勿扰，把攒着的一次说完" : "勿扰：不弹气泡，便签退到桌面底层")
@@ -91,7 +91,7 @@ struct PanelView: View {
     private func section<Content: View>(_ icon: MateIcon, _ title: String, count: Int, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                icon.image(11)
+                icon.image()
                 Text(title).font(.system(size: 11, weight: .semibold)).tracking(0.6)
                 Text("\(count)").font(.system(size: 11, design: .monospaced))
             }
@@ -162,7 +162,7 @@ struct PanelView: View {
                 }
                 Spacer(minLength: 0)
                 if let codexURL = ticket.codexURL {
-                    Link(destination: codexURL) { Label("打开 Codex", systemImage: MateIcon.codex.rawValue) }
+                    Link(destination: codexURL) { HStack(spacing: 5) { MateIcon.codex.image(); Text("打开 Codex") } }
                         .buttonStyle(MateButtonStyle())
                 }
                 if ticket.overdue {
