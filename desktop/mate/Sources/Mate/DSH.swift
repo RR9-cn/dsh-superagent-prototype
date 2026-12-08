@@ -12,6 +12,9 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let action: String?
     let executionTarget: String?
     let source: String
+    /// What its Mandate allows, and whether the request was explicit or inferred. An older DSH sends neither.
+    let scope: String?
+    let strength: String?
     let codexThreadId: String?
     let updatedAt: Date
     let reportAt: Date?
@@ -47,6 +50,8 @@ struct Ticket: Decodable, Identifiable, Equatable {
         return "这张\(status)已经放了 \(waitedHours ?? 4) 小时，还没人处理。"
     }
 
+    /// Blocked or failed: it needs a hand rather than an answer or a review.
+    var isBlocked: Bool { stage == .person && !["answer", "review", "delivery"].contains(action ?? "") }
     var awaitsReview: Bool { stage == .person && action == "review" }
     var canConfirmCompletion: Bool { stage == .person && (action == "review" || action == "acceptance_failed") }
 
@@ -77,13 +82,7 @@ struct Ticket: Decodable, Identifiable, Equatable {
         }
     }
 
-    var sourceLabel: String {
-        switch source {
-        case "dingtalk": "钉钉"
-        case "feishu": "飞书"
-        default: source
-        }
-    }
+    var sourceLabel: String { sourceName(source) }
 
     /** Whole hours the ticket had waited unchanged when DSH sent its one reminder. */
     var waitedHours: Int? {
@@ -107,10 +106,50 @@ struct TicketDetail: Decodable {
     }
 
     struct Codex: Decodable { let threadId: String? }
+    struct Localized: Decodable { let zh: String }
+    struct Actor: Decodable { let source: String; let id: String; let name: Localized? }
+
+    /// Why it may do this: the Mandate of docs/001-domain.md.
+    struct Mandate: Decodable {
+        let strength: String
+        let policyVersion: String
+        let scope: String
+        let actor: Actor
+    }
+
+    struct Basis: Decodable {
+        struct Rule: Decodable { let id: String; let name: String }
+        struct Fact: Decodable {
+            let name: String
+            let rules: [Rule]
+            private enum CodingKeys: String, CodingKey { case name, value }
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                name = try container.decode(String.self, forKey: .name)
+                rules = name == "rules" ? (try? container.decode([Rule].self, forKey: .value)) ?? [] : []
+            }
+        }
+        let facts: [Fact]
+        var rules: [Rule] { facts.flatMap(\.rules) }
+    }
+
+    /// The message a ticket came from, with the conversation and sender names when DingTalk could resolve them.
+    struct Origin: Decodable {
+        let source: String
+        let conversationName: String?
+        let senderName: String?
+        let actor: Actor?
+    }
 
     let summary: String
     let channels: [Channel]
     let codex: Codex?
+    let mandate: Mandate?
+    let basis: Basis?
+    let originMessages: [Origin]?
+
+    var origin: Origin? { originMessages?.first }
+    var sender: String? { origin?.senderName ?? origin?.actor?.name?.zh ?? mandate?.actor.name?.zh }
 
     struct Destination: Identifiable {
         var id: URL { url }

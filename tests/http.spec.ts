@@ -52,12 +52,12 @@ it('serves a read-only Mate snapshot with open work and successful results', asy
     expect(await call('GET', 'mate/snapshot')).toEqual({ status: 200, body: {
       tickets: [
         { id: 'blocked', title: 'Export', stage: 'person', action: 'blocked', executionTarget: 'codex', source: 'dingtalk',
-          updatedAt: at, reportAt: at, summary: 'Waiting for permission', codexThreadId: '01a23f8d-4d10-7a42-bdf7-e0d6fc49d8ba' },
+          strength: 'explicit', scope: 'Run tests', updatedAt: at, reportAt: at, summary: 'Waiting for permission', codexThreadId: '01a23f8d-4d10-7a42-bdf7-e0d6fc49d8ba' },
         { id: 'active', title: 'Export', stage: 'working', action: 'queued', executionTarget: 'codex', source: 'dingtalk',
-          updatedAt: at, summary: '' },
+          strength: 'explicit', scope: 'Run tests', updatedAt: at, summary: '' },
       ],
       results: [{ id: 'completed', title: 'Export', stage: 'ended', executionTarget: 'codex', source: 'dingtalk',
-        endedAt: at, updatedAt: at, summary: '' }],
+        strength: 'explicit', scope: 'Run tests', endedAt: at, updatedAt: at, summary: '' }],
       matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [],
     } })
     expect(await call('POST', 'mate/matters/dismiss', { items: [{ id: 'missing', at }] })).toEqual({ status: 200, body: { dismissed: [] } })

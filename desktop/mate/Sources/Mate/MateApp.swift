@@ -14,16 +14,47 @@ final class MateState {
     var showsNotes = UserDefaults.standard.object(forKey: "showsDesktopNotes") as? Bool ?? true
     var acceptingReviews: Set<String> = []
     var failedReviews: [String: Date] = [:]
-    /// Notices held back while do-not-disturb is on.
-    var held = 0
+    /// Notices held back while do-not-disturb is on, newest first.
+    var heldTickets: [Ticket] = []
     /// Matters dismissed on the panel, hidden until the next snapshot drops them.
     var dismissing: Set<String> = []
+    var panelOpen = false
+    /// Set for about two seconds after a ticket ends, so it shows that something just finished.
+    var finishedAt: Date?
 
     var attention: [Ticket] { feed.tickets.filter(\.needsYou) }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
     /// Waiting on someone else and not yet overdue.
     var watching: [Ticket] { feed.tickets.filter { $0.stage == .idle && !$0.overdue } }
     var reviews: [Ticket] { feed.tickets.filter(\.awaitsReview) }
+    var blocked: Ticket? { attention.first(where: \.isBlocked) }
+
+    /// What it is doing, without the panel being open. While quiet it holds everything back.
+    var baseMood: Face.Mood {
+        if !connected { return .offline }
+        if quiet { return .holding }
+        if finishedAt != nil { return .done }
+        if blocked != nil { return .blocked }
+        if !attention.isEmpty { return .wants }
+        return working.contains(where: { $0.action != "queued" }) ? .working : .idle
+    }
+    var mood: Face.Mood { panelOpen && connected ? .listening : baseMood }
+
+    /// One line in its own words, for the menu bar and the panel header.
+    func statusText(_ mood: Face.Mood) -> String {
+        func short(_ text: String) -> String { text.count > 14 ? text.prefix(14) + "…" : text }
+        switch mood {
+        case .offline: return "连不上 DSH"
+        case .holding: return heldTickets.isEmpty ? "勿扰中" : "勿扰中，攒着 \(heldTickets.count) 件"
+        case .done: return "刚做完一件"
+        case .blocked: return "卡住了：\(short(blocked?.title ?? ""))"
+        case .wants: return attention.count == 1 ? "要你：\(short(attention[0].title))" : "\(attention.count) 件要你"
+        case .working:
+            let running = working.filter { $0.action != "queued" }
+            return "在做：\(short(running.first?.title ?? ""))" + (running.count > 1 ? " 等 \(running.count) 件" : "")
+        case .idle, .listening: return "在旁边"
+        }
+    }
 }
 
 private final class MatePanel: NSPanel {
@@ -54,6 +85,8 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Tickets whose pending notice is a reminder. A desktop note does not replace it, so the bubble still appears.
     private var reminders = Set<String>()
     private var previousReminders: [String: Date]?
+    private var previousResults: Set<String>?
+    private var finishFlash: Task<Void, Never>?
     private var presented: Ticket?
     private var presentedReminder = false
 
@@ -67,11 +100,12 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "Mate"
         item.button?.setAccessibilityLabel("Mate")
+        item.button?.imagePosition = .imageLeading
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         statusItem = item
+        observeStatus()
 
         let companion = floating(size: NSSize(width: 86, height: 84), interactive: false)
         companion.title = "Mate 桌面助手"
@@ -92,6 +126,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func togglePanel() {
         if panelWindow?.isVisible == true { closePanel(); return }
         clearNotice()
+        if detailWindow?.isVisible == true { closeDetail(showsNotice: false) }
         if panelWindow == nil {
             let panel = floating(size: NSSize(width: 380, height: 580), interactive: true)
             panel.title = "Mate"
@@ -104,12 +139,67 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panelWindow = panel
         }
         placeWindows()
-        panelWindow?.makeKeyAndOrderFront(nil)
+        model.panelOpen = true
+        if let panelWindow { reveal(panelWindow, key: true) }
     }
 
     private func closePanel() {
         panelWindow?.orderOut(nil)
+        model.panelOpen = false
         showNextNotice()
+    }
+
+    /// Fades a window in over 220ms, or shows it at once when the person asked for reduced motion.
+    private func reveal(_ window: NSWindow, key: Bool) {
+        let animate = !Motion.reduced && !window.isVisible
+        if animate { window.alphaValue = 0 }
+        if key { window.makeKeyAndOrderFront(nil) } else { window.orderFrontRegardless() }
+        guard animate else { window.alphaValue = 1; return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.2, 1)
+            window.animator().alphaValue = 1
+        }
+    }
+
+    /// Keeps the menu bar item in step with its mood: a glyph, a colored dot and one line of status.
+    private func observeStatus() {
+        withObservationTracking { updateStatusItem() } onChange: {
+            Task { @MainActor [weak self] in self?.observeStatus() }
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        let mood = model.baseMood
+        let renderer = ImageRenderer(content: MenuGlyph(mood: mood))
+        renderer.scale = 2
+        if let image = renderer.nsImage {
+            image.isTemplate = true
+            button.image = image
+        }
+        let dot: NSColor? = switch mood {
+        case .wants, .blocked: NSColor(Palette.attn)
+        case .working, .done: NSColor(Palette.work)
+        case .offline: NSColor(Palette.fail)
+        default: nil
+        }
+        let font = NSFont.menuBarFont(ofSize: 0)
+        let title = NSMutableAttributedString()
+        if let dot { title.append(NSAttributedString(string: " ●", attributes: [.foregroundColor: dot, .font: NSFont.systemFont(ofSize: 7)])) }
+        if mood != .idle { title.append(NSAttributedString(string: " " + model.statusText(mood), attributes: [.font: font])) }
+        button.attributedTitle = title
+        button.toolTip = "Mate · " + model.statusText(mood)
+    }
+
+    /// Shows for about two seconds that a ticket just ended.
+    private func flashDone() {
+        model.finishedAt = .now
+        finishFlash?.cancel()
+        finishFlash = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            if !Task.isCancelled { self?.model.finishedAt = nil }
+        }
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -139,22 +229,22 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previousReminders = reminded
             if let presented, current[presented.id] != presented.noticeKey { clearNotice() }
             previous = current
+            let finished = Set(feed.results.map(\.id))
+            if let previousResults, !finished.subtracting(previousResults).isEmpty { flashDone() }
+            previousResults = finished
             model.feed = feed
             let reviews = Dictionary(uniqueKeysWithValues: model.reviews.map { ($0.id, $0.updatedAt) })
             model.acceptingReviews.formIntersection(reviews.keys)
             model.failedReviews = model.failedReviews.filter { reviews[$0.key] == $0.value }
             model.connected = true
             syncNotes()
-            model.held = model.quiet ? pending.count : 0
+            updateHeld()
             if let selected = model.selected, let fresh = tickets.first(where: { $0.id == selected.id }), fresh != selected {
                 select(fresh)
             }
-            let count = model.attention.count
-            statusItem?.button?.title = count > 0 ? "Mate · \(count)" : "Mate"
             showNextNotice()
         } catch {
             model.connected = false
-            statusItem?.button?.title = "Mate"
             if let presented { pending[presented.id] = presented; if presentedReminder { reminders.insert(presented.id) } }
             clearNotice()
         }
@@ -260,7 +350,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             panel.isFloatingPanel = !model.quiet
             if panel.level != level { panel.level = level }
-            if !panel.isVisible { panel.orderFrontRegardless() }
+            if !panel.isVisible { reveal(panel, key: false) }
         }
         if !model.quiet {
             // A new note already shows a new request. A reminder means the note went unnoticed, so it keeps its bubble.
@@ -322,6 +412,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func open(_ ticket: Ticket) {
         panelWindow?.orderOut(nil)
+        model.panelOpen = false
         clearNotice()
         select(ticket)
         if detailWindow == nil {
@@ -329,20 +420,26 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.title = "Mate 工单详情"
             panel.contentView = NSHostingView(rootView: TicketDetailView(model: model,
                 retry: { [weak self] ticket in self?.select(ticket) },
+                accept: { [weak self] in self?.acceptReview($0) },
+                waitLonger: { [weak self] in self?.waitLonger($0) },
                 close: { [weak self] in self?.closeDetail() }))
             detailWindow = panel
         }
         placeWindows()
-        detailWindow?.makeKeyAndOrderFront(nil)
+        if let detailWindow { reveal(detailWindow, key: true) }
     }
 
-    private func closeDetail() {
+    private func closeDetail(showsNotice: Bool = true) {
         detailWindow?.orderOut(nil)
         detailRequest?.cancel()
         model.selected = nil
         model.detail = nil
         model.detailFailed = false
-        showNextNotice()
+        if showsNotice { showNextNotice() }
+    }
+
+    private func updateHeld() {
+        model.heldTickets = model.quiet ? pending.values.sorted { $0.updatedAt > $1.updatedAt } : []
     }
 
     private func select(_ ticket: Ticket) {
@@ -371,7 +468,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clearNotice()
         }
         syncNotes()
-        model.held = model.quiet ? pending.count : 0
+        updateHeld()
         if !model.quiet { showNextNotice() }
     }
 
@@ -395,7 +492,16 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func clearNotice() {
         dismissNotice?.cancel()
         dismissNotice = nil
-        bubble?.orderOut(nil)
+        if let bubble {
+            // Bubbles retract over 300ms.
+            if Motion.reduced { bubble.orderOut(nil) } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.3
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.2, 1)
+                    bubble.animator().alphaValue = 0
+                } completionHandler: { Task { @MainActor in bubble.orderOut(nil) } }
+            }
+        }
         bubble = nil
         presented = nil
         presentedReminder = false
@@ -406,13 +512,14 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let ticket = pending.values.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         pending.removeValue(forKey: ticket.id)
         let reminder = reminders.remove(ticket.id) != nil
-        let panel = floating(size: NSSize(width: 338, height: 128), interactive: false)
-        panel.title = "Mate 工单提醒"
-        panel.contentView = NSHostingView(rootView: NoticeView(ticket: ticket, reminder: reminder, open: { [weak self] in
+        let view = NSHostingView(rootView: NoticeView(ticket: ticket, reminder: reminder, at: .now, open: { [weak self] in
             self?.open(ticket)
         }, dismiss: { [weak self] in
             self?.clearNotice()
         }))
+        let panel = floating(size: view.fittingSize, interactive: false)
+        panel.title = "Mate 工单提醒"
+        panel.contentView = view
         presented = ticket
         presentedReminder = reminder
         bubble = panel
@@ -421,7 +528,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // A reminder needs the person and waits until dismissed or opened.
         if reminder { return }
         dismissNotice = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(12))
+            try? await Task.sleep(for: .seconds(NoticeView.life))
             if !Task.isCancelled { self?.clearNotice() }
         }
     }

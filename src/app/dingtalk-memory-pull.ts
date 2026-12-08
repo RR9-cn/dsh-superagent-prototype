@@ -1,4 +1,5 @@
 /** Scheduled readback of DingTalk messages for short-term memory and open-ticket review. */
+import { isOwnNotice } from './dingtalk-notify.ts'
 import { z } from 'zod'
 import { key } from '../core/index.ts'
 import { family } from '../kv.ts'
@@ -90,7 +91,9 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
         let changed = false
         for (const value of conversation.messages) {
           const item = message.safeParse(value).data
-          if (!item || item.openConversationId !== id || !(memorySignal(item.content) || retain?.(id, conversation.singleChat, item.content))) continue
+          // SuperAgent's own notices in the self-chat are never evidence of progress.
+          if (!item || item.openConversationId !== id || isOwnNotice(item.content)
+            || !(memorySignal(item.content) || retain?.(id, conversation.singleChat, item.content))) continue
           const timestamp = dateOf(item.createTime)
           if (!Number.isFinite(timestamp) || timestamp < start || timestamp >= end) continue
           const at = iso(timestamp)

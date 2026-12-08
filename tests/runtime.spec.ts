@@ -22,6 +22,7 @@ import { feishuKind } from '../src/sources/feishu.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { key, ticketStage, type Ticket, type Trigger } from '../src/core/index.ts'
 import { ticketWaiting } from '../src/app/ticket-waiting.ts'
+import { NOTICE_MARK, sentNotice } from '../src/app/dingtalk-notify.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
@@ -1198,6 +1199,36 @@ describe('DingTalk with direct Codex execution', () => {
     const later = await api('POST', `mate/tickets/${ticketId}/wait-longer`, { updatedAtMs: Date.parse(ticket.updatedAt) })
     expect(later.status).toBe(200)
     expect((await api('POST', `mate/tickets/${ticketId}/wait-longer`, { updatedAtMs: 1 })).status).toBe(400)
+  })
+
+  it('records a question for the requester as needing an answer, and drops it once a later turn reports', async () => {
+    const final = '已读完文档，对照 Billing 代码有两个接入目标。\nDSH_QUESTION {"question":"本期只接上游账单对账，还是也接模型渠道？"}'
+    const workspace = await startDirect({}, final)
+    const ticketId = await acceptDirect(workspace)
+    await runtime.idle()
+    const ticket = runtime.store.tickets.get(ticketId)!
+    expect(ticketStage(ticket)).toEqual({ stage: 'person', action: 'answer' })
+    expect(ticket.attention?.question).toBe('本期只接上游账单对账，还是也接模型渠道？')
+    expect(ticket.assignments.at(-1)?.report?.summary).toBe('已读完文档，对照 Billing 代码有两个接入目标。')
+    expect(runtime.store.get(ticketWaiting(ticketId))).toBeUndefined()
+    expect(runtime.effects.pending('codex-acceptance')).toBe(false)
+    expect(readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')).toContain('DSH_QUESTION')
+  })
+
+  it('never takes its own notice for a request, and sends a reply that quotes a notice to its ticket', async () => {
+    const workspace = await startDirect()
+    const original = dingTalkMessage('notice-origin', { addressed: 'direct' })
+    const ticketId = await acceptDirect(workspace, original)
+    expect(runtime.receiveDingTalk(dingTalkMessage('own-notice', { addressed: 'direct',
+      text: `${NOTICE_MARK}「测试环境排障」需要你回答：用哪个环境？` }))).toBe('duplicate')
+    expect(runtime.store.triggers.get(key('dingtalk', original.conversationId, 'own-notice'))).toBeUndefined()
+    runtime.store.set(sentNotice('notice-message'), { ticketId, conversationId: original.conversationId })
+    const reply = dingTalkMessage('notice-reply', { addressed: 'direct', replyToMessageId: 'notice-message', text: '用测试环境' })
+    expect(runtime.receiveDingTalk(reply)).toBe('stored')
+    await runtime.idle()
+    const replyId = key('dingtalk', original.conversationId, 'notice-reply')
+    expect(runtime.store.triggers.get(replyId)?.meta).toMatchObject({ quotedMessageId: original.messageId })
+    expect(runtime.store.triggers.disposition(replyId)?.fanout).toEqual([ticketId])
   })
 
   it('accepts addressed requests across conversations and keeps equal message and quote IDs apart', async () => {

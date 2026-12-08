@@ -1,118 +1,114 @@
 import AppKit
 import SwiftUI
 
-private let bodyInk = Color(red: 36/255, green: 39/255, blue: 44/255)
-private let paper = Color(red: 251/255, green: 250/255, blue: 248/255)
-private let eyes = Color(red: 242/255, green: 239/255, blue: 232/255)
-private let attention = Color(red: 226/255, green: 104/255, blue: 60/255)
-private let failure = Color(red: 184/255, green: 58/255, blue: 46/255)
-private let work = Color(red: 76/255, green: 154/255, blue: 106/255)
-private let note = Color(red: 246/255, green: 231/255, blue: 168/255)
-
-private struct Face: View {
-    enum Mood { case idle, working, asking, quiet, disconnected }
-
-    let mood: Mood
-    let size: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.12)) { time in
-            let blinking = !reduceMotion && time.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 6) < 0.18
-            RoundedRectangle(cornerRadius: size * 0.29).fill(bodyInk)
-                .overlay {
-                    HStack(spacing: size * 0.16) {
-                        eye(blinking)
-                        eye(blinking)
-                    }
-                    .offset(y: mood == .working ? size * 0.09 : mood == .asking ? -size * 0.08 : 0)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if mood == .asking {
-                        Capsule().fill(attention).frame(width: size * 0.13, height: size * 0.27)
-                            .rotationEffect(.degrees(-18)).offset(x: size * 0.03, y: -size * 0.09)
-                    }
-                }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-
-    private func eye(_ blinking: Bool) -> some View {
-        Capsule().fill(eyes.opacity(mood == .disconnected ? 0.5 : 1))
-            .frame(width: size * 0.12, height: size * (blinking || mood == .quiet ? 0.07 : 0.24))
-    }
-}
-
 struct CompanionView: View {
     let model: MateState
     let open: () -> Void
 
-    private var mood: Face.Mood {
-        if !model.connected { return .disconnected }
-        if model.quiet { return .quiet }
-        if !model.attention.isEmpty { return .asking }
-        return model.working.contains(where: { $0.action != "queued" }) ? .working : .idle
-    }
+    /// Held notices while quiet, otherwise what needs you.
+    private var badge: Int { model.quiet ? model.heldTickets.count : model.attention.count }
 
     var body: some View {
         Button(action: open) {
             ZStack(alignment: .topTrailing) {
-                Circle().strokeBorder(work.opacity(0.75), lineWidth: 2)
-                    .opacity(mood == .working ? 1 : 0)
+                Circle().strokeBorder(Palette.work.opacity(0.75), lineWidth: 2)
+                    .opacity(model.mood == .working ? 1 : 0)
                     .frame(width: 70, height: 70)
-                Face(mood: mood, size: 54)
+                    .animation(Motion.ease(), value: model.mood)
+                Face(mood: model.mood, size: 54)
                     .frame(width: 70, height: 70)
-                    .shadow(color: .black.opacity(0.26), radius: 6, y: 4)
-                if model.connected && !model.attention.isEmpty {
-                    Text(model.attention.count.formatted())
+                    .compositingGroup()
+                    .shadow(color: .black.opacity(0.35), radius: 7, y: 4)
+                if model.connected && badge > 0 {
+                    Text(badge.formatted())
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(paper, in: Capsule())
+                        .padding(.horizontal, 6).frame(minWidth: 18, minHeight: 18)
+                        .background(Palette.n0, in: Capsule())
+                        .compositingGroup()
+                        .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
+            .animation(Motion.spring(0.3), value: badge)
             .frame(width: 86, height: 84)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(bodyInk)
+        .foregroundStyle(Palette.n900)
         .accessibilityLabel("Mate 桌面助手")
-        .help(model.connected ? "Mate 菜单" : "Mate 菜单 · DSH 未连接")
+        .help(model.statusText(model.baseMood))
     }
 }
 
+/// A bubble. A reminder needs you and waits; a fresh request fades with a progress line.
 struct NoticeView: View {
+    static let width: CGFloat = 316
+    static let life: Double = 12
+
     let ticket: Ticket
     let reminder: Bool
+    let at: Date
     let open: () -> Void
     let dismiss: () -> Void
+    @State private var shown = false
+    @State private var left: CGFloat = 1
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var edge: Color? { ticket.tone == .fail ? Palette.fail : ticket.isBlocked ? Palette.attn : nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Face(mood: .asking, size: 20)
-                Text(ticket.displayStatus)
-                    .font(.system(size: 12, weight: .semibold))
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 14, bottomLeadingRadius: 14, bottomTrailingRadius: 4, topTrailingRadius: 14)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Mate").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.n900)
+                Text(clock(at)).font(.system(size: 11, design: .monospaced))
                 Spacer()
-                Button("关闭", systemImage: "xmark", action: dismiss).labelStyle(.iconOnly)
-                    .buttonStyle(.plain).help("关闭气泡")
+                LevelTag(level: reminder ? .heavy : .medium)
             }
-            Text(ticket.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-            HStack(spacing: 12) {
-                Text(reminder ? ticket.reminderText
-                     : ticket.summary.isEmpty ? ticket.sourceLabel : ticket.summary)
-                    .font(.system(size: 12)).lineLimit(2)
+            .font(.system(size: 11)).foregroundStyle(Palette.n500)
+            .padding(.bottom, 6)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                 Spacer(minLength: 0)
-                Button("查看工单", action: open).controlSize(.small)
+                ticket.stageTag
+            }
+            Text(reminder ? ticket.reminderText : ticket.summary.isEmpty ? "\(ticket.sourceLabel)来的请求在等你。" : ticket.summary)
+                .font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(3)
+                .padding(.top, 3)
+            VStack(alignment: .leading, spacing: 6) {
+                ticket.sourceChip
+                if let scope = ticket.scope, reminder { ScopeChip(text: scope) }
+            }
+            .padding(.top, 8)
+            HStack(spacing: 6) {
+                Button("查看工单", action: open).buttonStyle(MateButtonStyle(kind: .go))
+                Button(reminder ? "知道了" : "稍后", action: dismiss).buttonStyle(MateButtonStyle(kind: .plain))
+                    .help(reminder ? "关掉提醒，便签还在桌上" : "关掉气泡，它还在面板的要你里")
+            }
+            .padding(.top, 10)
+        }
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 14)
+        .frame(width: Self.width, alignment: .leading)
+        .background(Palette.n0)
+        .overlay(alignment: .leading) { if let edge { Rectangle().fill(edge).frame(width: 3) } }
+        .overlay(alignment: .bottomLeading) {
+            if !reminder {
+                Rectangle().fill(Palette.n200).frame(height: 2).scaleEffect(x: left, anchor: .leading)
             }
         }
-        .padding(13)
-        .frame(width: 316, height: 105, alignment: .leading)
-        .background(paper, in: RoundedRectangle(cornerRadius: 14))
-        .foregroundStyle(bodyInk)
-        .shadow(color: .black.opacity(0.22), radius: 6, y: 4)
-        .frame(width: 338, height: 128)
+        .clipShape(shape)
+        .background { shape.fill(Palette.n0).shadow(color: .black.opacity(0.3), radius: 10, y: 8) }
+        .foregroundStyle(Palette.n900)
+        .scaleEffect(shown || reduceMotion ? 1 : 0.96, anchor: .bottomTrailing)
+        .offset(x: shown || reduceMotion ? 0 : 12, y: shown || reduceMotion ? 0 : 8)
+        .opacity(shown || reduceMotion ? 1 : 0)
+        .padding(.horizontal, 11).padding(.top, 8).padding(.bottom, 16)
+        .fixedSize(horizontal: false, vertical: true)
         .environment(\.colorScheme, .light)
+        .onAppear {
+            withAnimation(Motion.ease(0.35)) { shown = true }
+            if !reminder { withAnimation(.linear(duration: Self.life)) { left = 0 } }
+        }
     }
 }
 
@@ -146,27 +142,31 @@ private struct NoteDragArea: NSViewRepresentable {
     func updateNSView(_ view: DragView, context: Context) {}
 }
 
+/// A note it put on your desk, marked with when it was put there.
 private struct DesktopNoteView: View {
     let ticket: Ticket
     let accepting: Bool
     let failed: Bool
     let open: () -> Void
     let accept: () -> Void
+    @State private var dropped = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(bodyInk.opacity(0.65))
+            HStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    MateIcon.desk.image(10)
+                    Text("放你桌上 · ") + Text(ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
+                }
+                .font(.system(size: 10, weight: .semibold)).tracking(0.4)
+                .opacity(0.65)
                 Spacer()
                 Text(ticket.displayStatus)
                     .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 5).frame(height: 18)
                     .foregroundStyle(.white)
-                    .background(ticket.action == "failed" || ticket.action == "acceptance_failed" ? failure : attention,
-                                in: RoundedRectangle(cornerRadius: 4))
+                    .background(ticket.tone == .fail ? Palette.fail : Palette.attn, in: RoundedRectangle(cornerRadius: 4))
             }
             .frame(height: 18)
             .overlay { NoteDragArea().frame(maxWidth: .infinity, maxHeight: .infinity).help("按住顶部拖动便签") }
@@ -178,7 +178,7 @@ private struct DesktopNoteView: View {
                         Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
                     }
                     if !ticket.summary.isEmpty {
-                        Text(ticket.summary).font(.system(size: 11)).lineLimit(1)
+                        Text(ticket.summary).font(.system(size: 11)).lineLimit(1).opacity(0.75)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -188,73 +188,93 @@ private struct DesktopNoteView: View {
             .help("打开工单详情")
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                if failed { Text("验收未完成").font(.system(size: 11)).foregroundStyle(failure) }
+                if failed { Text("验收没提交成功").font(.system(size: 11)).foregroundStyle(Palette.failInk) }
                 Spacer()
                 if let codexURL = ticket.codexURL {
-                    Link("打开 Codex", destination: codexURL)
-                        .font(.system(size: 11, weight: .medium))
+                    Link("打开 Codex", destination: codexURL).buttonStyle(MateButtonStyle(kind: .plain))
                 }
                 if ticket.canConfirmCompletion {
                     Button(action: accept) {
                         Label(accepting ? "正在验收…" : ticket.awaitsReview ? "完成验收" : "人工确认完成", systemImage: "checkmark")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .foregroundStyle(.white)
-                            .background(bodyInk, in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MateButtonStyle(kind: .go))
                     .disabled(accepting)
                 } else {
-                    Button("查看工单", action: open)
-                        .font(.system(size: 11, weight: .medium))
+                    Button("查看工单", action: open).buttonStyle(MateButtonStyle(kind: .go))
                 }
             }
         }
         .padding(11)
-        .foregroundStyle(bodyInk)
-        .background(note, in: RoundedRectangle(cornerRadius: 2))
-        .shadow(color: .black.opacity(0.26), radius: 6, y: 4)
+        .foregroundStyle(Palette.noteInk)
+        .background(Palette.note, in: RoundedRectangle(cornerRadius: 2))
+        .offset(y: dropped || reduceMotion ? 0 : -14)
+        .opacity(dropped || reduceMotion ? 1 : 0)
+        .onAppear { withAnimation(Motion.spring(0.6)) { dropped = true } }
     }
 }
 
 struct TicketDetailView: View {
     let model: MateState
     let retry: (Ticket) -> Void
+    let accept: (Ticket) -> Void
+    let waitLonger: (Ticket) -> Void
     let close: () -> Void
+    @State private var showsWhy = false
+
+    /// The live ticket when it is still open, so actions follow its current stage.
+    private var ticket: Ticket? {
+        guard let selected = model.selected else { return nil }
+        return model.feed.tickets.first { $0.id == selected.id } ?? selected
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Face(mood: .idle, size: 26)
+                Face(mood: .listening, size: 26)
                 Text("工单详情").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button("关闭详情", systemImage: "xmark", action: close).labelStyle(.iconOnly)
-                    .buttonStyle(.plain).help("关闭详情")
+                    .buttonStyle(MateButtonStyle(kind: .plain)).help("关闭详情（Esc）")
             }
-            .padding(14)
-            Divider()
-            if let ticket = model.selected {
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            Rectangle().fill(Palette.n150).frame(height: 1)
+            if let ticket {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(ticket.title).font(.system(size: 18, weight: .semibold)).textSelection(.enabled)
-                        Text([ticket.status, ticket.sourceLabel, ticket.executor].compactMap { $0 }.joined(separator: " · "))
-                            .font(.system(size: 12)).foregroundStyle(.secondary)
-                        Text(ticket.endedAt ?? ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
-                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                        if !ticket.summary.isEmpty {
-                            Text(ticket.summary).font(.system(size: 13)).textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            ticket.stageTag
+                            SourceChip(icon: sourceIcon(ticket.source), name: ticket.sourceLabel,
+                                       place: model.detail?.origin?.conversationName, who: model.detail?.sender)
+                        }
+                        HStack(spacing: 10) {
+                            if let executor = ticket.executor { SourceChip(icon: .codex, name: executor) }
+                            Text(ticket.endedAt ?? ticket.reportAt ?? ticket.updatedAt, format: .dateTime.month().day().hour().minute())
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.n500)
+                        }
+                        if let waiting = ticket.waiting {
+                            Text(waiting.promise).font(.system(size: 13)).foregroundStyle(Palette.waitInk)
+                        }
+                        // The full summary replaces the shortened one once it loads.
+                        let summary = model.detail.map(\.summary).flatMap { $0.isEmpty ? nil : $0 } ?? ticket.summary
+                        if !summary.isEmpty {
+                            Text(summary).font(.system(size: 13)).textSelection(.enabled)
                         }
                         if let detail = model.detail {
-                            if !detail.summary.isEmpty && detail.summary != ticket.summary {
-                                Text(detail.summary).font(.system(size: 13)).textSelection(.enabled)
-                            }
-                            ForEach(detail.destinations) { destination in
-                                Link(destination.label, destination: destination.url)
+                            if let mandate = detail.mandate { why(mandate, rules: detail.basis?.rules ?? []) }
+                            if !detail.destinations.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(detail.destinations) { destination in
+                                        Link(destination: destination.url) {
+                                            Label(destination.label, systemImage: "arrow.up.right").font(.system(size: 12))
+                                        }
+                                    }
+                                }
+                                .tint(Palette.waitInk)
                             }
                         }
                         if model.detailFailed {
-                            Button("重试读取详情") { retry(ticket) }
+                            Button("重试读取详情") { retry(ticket) }.buttonStyle(MateButtonStyle())
                         } else if model.detail == nil {
                             ProgressView().controlSize(.small)
                         }
@@ -262,13 +282,69 @@ struct TicketDetailView: View {
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if ticket.canConfirmCompletion || ticket.overdue { actions(ticket) }
             }
         }
         .frame(width: 368, height: 376)
-        .background(paper, in: RoundedRectangle(cornerRadius: 14))
-        .foregroundStyle(bodyInk)
-        .shadow(color: .black.opacity(0.22), radius: 7, y: 5)
+        .background(Palette.n0)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .background { RoundedRectangle(cornerRadius: 14).fill(Palette.n0).shadow(color: .black.opacity(0.28), radius: 10, y: 8) }
+        .foregroundStyle(Palette.n900)
         .frame(width: 388, height: 400)
         .environment(\.colorScheme, .light)
+        .onExitCommand(perform: close)
+    }
+
+    /// Why it may do this: strength, scope, the team rules it matched and the policy version.
+    private func why(_ mandate: TicketDetail.Mandate, rules: [TicketDetail.Basis.Rule]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { withAnimation(Motion.ease()) { showsWhy.toggle() } } label: {
+                Label("为什么能做", systemImage: MateIcon.why.rawValue).font(.system(size: 11)).foregroundStyle(Palette.n500)
+                    .underline(color: Palette.n300).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showsWhy {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+                    GridRow {
+                        Text("强度").foregroundStyle(Palette.n500)
+                        Text(mandate.strength == "explicit" ? "明确：有人直接交代" : "推断：它从对话里判断出来")
+                    }
+                    if !mandate.scope.isEmpty {
+                        GridRow { Text("范围").foregroundStyle(Palette.n500); ScopeChip(text: mandate.scope) }
+                    }
+                    GridRow {
+                        Text("团队规则").foregroundStyle(Palette.n500)
+                        Text(rules.isEmpty ? "没有命中" : rules.map(\.name).joined(separator: "、"))
+                    }
+                    GridRow {
+                        Text("策略版本").foregroundStyle(Palette.n500)
+                        Text(mandate.policyVersion.prefix(8)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    }
+                }
+                .font(.system(size: 11)).foregroundStyle(Palette.n800)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.n100, in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+
+    private func actions(_ ticket: Ticket) -> some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Palette.n150).frame(height: 1)
+            HStack(spacing: 6) {
+                if model.failedReviews[ticket.id] == ticket.updatedAt {
+                    Text("验收没提交成功，再点一次").font(.system(size: 11)).foregroundStyle(Palette.failInk)
+                }
+                Spacer()
+                if ticket.overdue { Button("再等一天") { waitLonger(ticket) }.buttonStyle(MateButtonStyle()) }
+                if ticket.canConfirmCompletion {
+                    let accepting = model.acceptingReviews.contains(ticket.id)
+                    Button(accepting ? "正在验收…" : ticket.awaitsReview ? "完成验收" : "人工确认完成") { accept(ticket) }
+                        .buttonStyle(MateButtonStyle(kind: .go)).disabled(accepting)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+        }
     }
 }

@@ -68,7 +68,8 @@ it('shows the next step and start time of work in hand', () => {
     assignments: [{ id: 'a', state: 'running', createdAt: at, startedAt: at }] }
   store.tickets.save(ticket)
   new MatterMemory(store).syncTicket(ticket, undefined, { progress: '已定位导出缺列', next: '补退款口径的用例' })
-  expect(mateSnapshot(store).tickets[0]).toMatchObject({ id: 'working', stage: 'working', startedAt: at, next: '补退款口径的用例' })
+  expect(mateSnapshot(store).tickets[0]).toMatchObject({ id: 'working', stage: 'working', startedAt: at, next: '补退款口径的用例',
+    scope: '补导出测试', strength: 'explicit' })
 })
 
 it('shows recent observe-mode proposals that are still the latest decision on their message', () => {

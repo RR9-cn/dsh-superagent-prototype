@@ -41,6 +41,10 @@ export interface EffectPayloads {
   'gmail-delivery': { ticketId: string; recipient: string } & ({ createdAt: string } | { reviewAt: string } | { reminderKey: string } | { endedAt: string })
   /** Checks open Codex tickets for one that has waited for a person too long, and reminds once per waiting state. */
   'ticket-reminders': Record<string, never>
+  /** Sends one notice about a Codex ticket to the operator's DingTalk self-chat; the key is the notice ID. */
+  'dingtalk-notify': { ticketId: string; kind: 'created' | 'attention' | 'reminder' | 'completed'; key: string }
+  /** Checks open Codex tickets for a new person stage that has no notice yet. */
+  'dingtalk-notify-scan': Record<string, never>
 }
 export type EffectKind = keyof EffectPayloads
 interface Handler<K extends EffectKind> {

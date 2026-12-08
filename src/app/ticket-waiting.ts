@@ -9,6 +9,8 @@ export const DEFAULT_WAIT_MS = 24 * 3_600_000
 /** A promised time further out than this is treated as no promised time. */
 const LONGEST_WAIT_MS = 30 * 24 * 3_600_000
 export const WAITING_PREFIX = 'DSH_WAITING '
+export const QUESTION_PREFIX = 'DSH_QUESTION '
+const asked = z.object({ question: z.string().trim().min(1).max(500) }).strict()
 const reported = z.object({
   for: z.string().trim().min(1).max(60),
   what: z.string().trim().min(1).max(160),
@@ -33,6 +35,18 @@ export function parseWaiting(final: string | undefined, now = Date.now()): { wai
   const valid = until && until > now && until - now <= LONGEST_WAIT_MS
   const text = lines.filter((_, line) => line !== index).join('\n').trim()
   return { waiting: { for: parsed.for, what: parsed.what, ...(valid ? { until: new Date(until).toISOString() } : {}) }, text }
+}
+
+/** Splits a final answer into its text and a valid trailing `DSH_QUESTION {json}` line for the requester or operator. */
+export function parseQuestion(final: string | undefined): { question?: string; text: string } {
+  const lines = (final ?? '').split('\n')
+  const index = lines.findLastIndex(line => line.trimStart().startsWith(QUESTION_PREFIX))
+  if (index < 0) return { text: final ?? '' }
+  let value: unknown
+  try { value = JSON.parse(lines[index]!.trimStart().slice(QUESTION_PREFIX.length)) } catch { return { text: final ?? '' } }
+  const parsed = asked.safeParse(value).data
+  if (!parsed) return { text: final ?? '' }
+  return { question: parsed.question, text: lines.filter((_, line) => line !== index).join('\n').trim() }
 }
 
 /** The wait that belongs to the ticket's latest report, while that report is still `waiting`. */

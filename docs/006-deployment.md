@@ -43,7 +43,13 @@ Codex results require a correlated turn and a structured completion report with 
 
 The DingTalk listener sends group messages, direct messages, and verified mentions through the same intake. An unaddressed group message is evaluated using the configured admission policy. A verified mention can strengthen the same message's admission even if the group copy arrived first.
 
+## DingTalk notices
+
+With direct Codex configured, the runtime tells the operator about their Codex Tickets in their own DingTalk self-chat, sent through the configured DWS profile with the AI badge. It sends one notice when a Ticket is created, when it enters a stage that needs a person (a question, review, failed acceptance, failure, blocker or undelivered input), for each reminder, and when it completes. Every notice starts with `【SuperAgent】`; the listener and the DingTalk memory pull ignore those messages, so a notice never becomes a request. A reply that quotes a notice reaches that notice's Ticket when the Ticket started in the same conversation, as if it quoted the original request. Each notice uses an idempotency key, so a resend after a lost response delivers at most one message.
+
 ## Gmail ticket notifications (optional)
+
+Gmail is off while `gmail-delivery.json` is absent from the state directory; DingTalk notices replace it in the standard profile.
 
 The runtime sends a `[SuperAgent] [工单]` email when DSH creates an authorized ticket and replies in the same Gmail conversation after the ticket completes. Both events work across sources and execution targets, using the same Google account as sender and recipient. Both emails carry the title, ticket ID, original description, scope, source and execution target when available. Completion emails also carry the ready result summary. To filter results, match `SuperAgent 工单成果回执` in the body along with the sender and the `[SuperAgent] [工单]` subject. Gmail can apply the result label without putting that reply in the inbox. The creation message remains in the inbox until it is archived. Tickets without a recorded creation email can begin with a `[SuperAgent] [成果]` message. If Codex needs manual acceptance or automatic acceptance fails, the runtime replies in the same conversation with the review summary or failure reason and points the operator to the Mate note. Automatic acceptance sends the completion directly. The review update does not match the completion filter. On startup the runtime also queues this update for open Codex tickets already awaiting manual acceptance or intervention after an acceptance failure, with a known Gmail conversation.
 

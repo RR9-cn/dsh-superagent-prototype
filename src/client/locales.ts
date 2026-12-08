@@ -68,6 +68,8 @@ const TEXT = {
   'health.matter-memory-project': ['当前事项笔记', 'Current matter notes'],
   'health.gmail-replies': ['Gmail 回复接收', 'Gmail reply intake'],
   'health.ticket-reminders': ['工单到期提醒', 'Ticket reminders'],
+  'health.dingtalk-notify': ['钉钉工单通知', 'DingTalk ticket notices'],
+  'health.dingtalk-notify-scan': ['钉钉通知检查', 'DingTalk notice check'],
   'health.gmail-delivery': ['Gmail 成果投递', 'Gmail result delivery'],
   'health.relay': ['转达给主 Session 的消息', 'Relays to the main Session'],
   'health.notice': ['给主 Session 的通知', 'Notices to the main Session'],

@@ -51,6 +51,7 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
+import { dingTalkNotices, isOwnNotice, sentNotice, type NoticeKind } from './dingtalk-notify.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -201,6 +202,7 @@ export class Runtime extends Service implements SourceHost {
       const { assessor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const direct = machine.codexExecutor
+      let notify: ((ticket: Ticket, kind: NoticeKind) => void) | undefined
       const deliverGmail = gmailDelivery({ stateDir: machine.stateDir, store, effects, lifetime: this.lifetime,
         authorized: ticket => policy().revalidate(ticket.mandate), paused: () => this.paused() || this.closing() })
       const codex = direct ? new CodexExecutor(store, effects, direct, () => runtime.engine,
@@ -263,14 +265,14 @@ export class Runtime extends Service implements SourceHost {
             const ticket = store.tickets.get(event.data.ticketId)
             if (ticket) {
               syncTicketMatter(ticket)
-              if (event.type === 'ticket.created') deliverGmail(ticket, 'created')
+              if (event.type === 'ticket.created') { deliverGmail(ticket, 'created'); notify?.(ticket, 'created') }
             }
           }
           if (event.type === 'ticket.ended') {
             if (memory) store.forgetTicketProgress(event.data.ticketId)
             if (event.data.outcome === 'completed') {
               const ticket = store.tickets.get(event.data.ticketId)
-              if (ticket) deliverGmail(ticket, 'completed')
+              if (ticket) { deliverGmail(ticket, 'completed'); notify?.(ticket, 'completed') }
             }
           }
           // Notify the main Session only about domain events it did not initiate itself.
@@ -285,8 +287,13 @@ export class Runtime extends Service implements SourceHost {
         } })
       const allowMemoryReview = () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
+      if (direct) {
+        notify = dingTalkNotices({ store, effects, command: pilotCommand, authorized, lifetime: this.lifetime,
+          dws: { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile },
+          paused: () => this.paused() || this.closing() })
+      }
       if (direct) ticketReminders({ store, effects, paused: () => this.paused() || this.closing(),
-        remind: ticket => deliverGmail(ticket, 'reminder') })
+        remind: ticket => { deliverGmail(ticket, 'reminder'); notify?.(ticket, 'reminder') } })
       if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
         paused: () => this.paused() || this.closing(), continueTicket: (ticketId, trigger) => engine.continueFromResult(ticketId, trigger) })
       if (memory && direct && machine.dingTalkMemoryPull !== false) {
@@ -562,6 +569,16 @@ export class Runtime extends Service implements SourceHost {
   }
   receiveDingTalk(message: unknown): DingTalkIntakeResult {
     if (!this.dingTalk) throw new Error('The DingTalk source is unavailable')
+    const event = message && typeof message === 'object' ? message as Record<string, unknown> : undefined
+    // A notice SuperAgent sent from the operator's account is never a request.
+    if (typeof event?.text === 'string' && isOwnNotice(event.text)) return 'duplicate'
+    // A reply that quotes a notice belongs to that notice's ticket, as if it quoted the original request.
+    const quoted = typeof event?.replyToMessageId === 'string' ? this.store.get(sentNotice(event.replyToMessageId)) : undefined
+    const ticket = quoted && this.store.tickets.get(quoted.ticketId)
+    const origin = ticket && dingTalkMeta(this.store.triggers.get(ticket.origin.triggerId)?.meta)
+    if (origin && origin.conversationId === event?.conversationId) {
+      return receiveDingTalk(this.dingTalk, { ...event, replyToMessageId: origin.messageId })
+    }
     return receiveDingTalk(this.dingTalk, message)
   }
   private confirmDingTalkMention(id: string): boolean {

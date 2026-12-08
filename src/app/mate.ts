@@ -30,7 +30,8 @@ function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string,
   const stage = ticketStage(ticket)
   const summary = ticket.attention?.question ?? ticket.delivery?.error ?? report?.summary ?? ''
   return { id: ticket.id, title: ticket.title, ...stage, executionTarget: ticket.executionTarget,
-    source: ticket.mandate.actor.source, updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
+    source: ticket.mandate.actor.source, strength: ticket.mandate.strength,
+    ...(ticket.mandate.scope ? { scope: preview(ticket.mandate.scope, 160) } : {}), updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
     summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
     ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}),

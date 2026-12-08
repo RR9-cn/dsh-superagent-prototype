@@ -174,6 +174,8 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
 | `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the Codex Bridge and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
 | `codex-acceptance` | CodexExecutor | Checks a finished turn against its own native evidence and records the acceptance result | 1, none while paused | Retries transient failures with backoff |
+| `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
+| `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
 | `ticket-reminders` | Ticket reminders | Records one reminder for a Codex Ticket that waited for a person four hours without a change, or whose awaited reply is overdue, and queues its Gmail reminder | 1, none while paused | Checks every five minutes from 09:00 to 21:00 Beijing time |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
@@ -312,6 +314,7 @@ The app still has a few channel-specific integrations:
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
 | `src/app/gmail-delivery.ts` | Sends ticket creation, review, reminder and completion mail through Gmail with a persistent send receipt |
+| `src/app/dingtalk-notify.ts` | Notices about Codex Tickets sent from the operator's DWS account to their DingTalk self-chat, and the map from a sent notice to its Ticket |
 | `src/app/ticket-waiting.ts` | What a Codex Ticket waits for from someone else, when to look again, and the messages since in its conversation |
 | `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
@@ -426,6 +429,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
 | `tests/mate.spec.ts` | The Mate snapshot's watched matters, stale folding and dismissal, observe-mode proposals and the next step of work in hand |
+| `tests/dingtalk-notify.spec.ts` | Notice wording, one notice per person stage, skipped stale notices and no resend after a lost status |
 | `tests/ticket-waiting.spec.ts` | Parsing a reported wait, its due and extension, messages since, the overdue reminder and its mail |
 | `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |

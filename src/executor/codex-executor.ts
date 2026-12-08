@@ -9,7 +9,7 @@ import { acceptanceEvidence, checkRequestedTest, validatedAcceptance, type Accep
 import { redactSecrets } from '../infra/text.ts'
 import { localCodexTerminalTurn, within } from './codex-history.ts'
 import type { Machine } from '../deployment.ts'
-import { WAITING_PREFIX, parseWaiting, ticketWaiting } from '../app/ticket-waiting.ts'
+import { QUESTION_PREFIX, WAITING_PREFIX, parseQuestion, parseWaiting, ticketWaiting } from '../app/ticket-waiting.ts'
 
 type Binding = {
   workspace: string
@@ -275,7 +275,8 @@ export class CodexExecutor implements Executor {
       ...(teamRules && teamRules.delivery ? [`Team rules for delivery:\n${teamRules.delivery}`] : []),
       JSON.stringify(payload),
       'In your final answer, summarize the result, the checks actually performed and their outcomes, and any remaining gaps. Include relevant artifact or pull request links when available.',
-      `If the remaining step can only continue after another person replies or an external event happens, end the final answer with one line: ${WAITING_PREFIX}{"for":"<who or what>","what":"<what you need from them>","until":"<ISO 8601 time with offset they promised, omitted if none>"}. Use it only for that kind of wait, not for a review or approval by the requester.`,
+      `If you need a decision or an answer from the requester of this ticket, end the final answer with one line: ${QUESTION_PREFIX}{"question":"<the one concrete question>"}.`,
+      `If the remaining step can only continue after someone other than the requester replies, or after an external event, end the final answer with one line: ${WAITING_PREFIX}{"for":"<who or what>","what":"<what you need from them>","until":"<ISO 8601 time with offset they promised, omitted if none>"}. Never use it for the requester, and not for a review or approval.`,
     ].join('\n\n')
   }
 
@@ -367,11 +368,19 @@ export class CodexExecutor implements Executor {
       const legacy = operation.prompt.split('\n\n').at(-1)?.startsWith('In the final answer, also give a single line beginning with DSH_RESULT ')
       try { if (legacy && line) result = resultSchema.safeParse(JSON.parse(line.slice('DSH_RESULT '.length))).data } catch { /* Unverified result */ }
       const completed = turn.status === 'completed' && result?.outcome === 'completed' && result.evidence.length > 0
+      const asked = !completed && turn.status === 'completed' ? parseQuestion(turn.final) : undefined
+      if (asked?.question) {
+        // A question for the requester is not a result to accept: it waits for their answer.
+        this.save(ticketId, { ...confirmed, turnId: turn.id, state: 'review', reviewChecked: true, acceptanceTurn: turn.id })
+        engine.report(ticketId, { state: 'waiting', question: asked.question,
+          summary: observedReport({ status: 'completed', final: asked.text }).summary })
+        return
+      }
       const parsed = !completed && turn.status === 'completed' ? parseWaiting(turn.final) : undefined
       if (parsed?.waiting) {
         // A wait on someone else is not a result to accept: it stays idle until a follow-up arrives or the wait falls due.
         this.save(ticketId, { ...confirmed, turnId: turn.id, state: 'review', reviewChecked: true, acceptanceTurn: turn.id })
-        const waited = engine.report(ticketId, { state: 'waiting',
+        const waited = engine.report(ticketId, { state: 'waiting', question: null,
           summary: observedReport({ status: 'completed', final: parsed.text }).summary })
         const at = waited.assignments.at(-1)?.report?.at
         if (at) this.store.set(ticketWaiting(ticketId), { ...parsed.waiting, since: at })
@@ -381,7 +390,7 @@ export class CodexExecutor implements Executor {
       this.save(ticketId, finished)
       const reported = engine.report(ticketId, completed
         ? { state: 'ready', summary: `${result!.summary}\n${result!.evidence.join('\n')}` }
-        : observedReport(turn))
+        : { ...observedReport(turn), question: null })
       this.queueAcceptance(reported, finished)
     })
   }
