@@ -66,11 +66,11 @@ function keyOf(store: Pick<Store, 'get'>, ticket: Ticket, kind: NoticeKind): str
 }
 
 /** The notice text: first person, the conclusion first, with what to do next. */
-export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket: Ticket, kind: NoticeKind, replies: boolean): string {
+export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket: Ticket, kind: NoticeKind): string {
   const title = `「${preview(ticket.title, 60)}」`
   const report = latestReport(ticket)
   const summary = report?.summary ? preview(report.summary.replace(/^(自动验收未通过|待人工验收|自动验收通过)\n/, ''), 220) : ''
-  const reply = replies ? '直接回复这条消息，我会转给这张工单。' : '到原会话回复，我会转给这张工单。'
+  const reply = '直接回复这条消息，我会转给这张工单。'
   const stage = ticketStage(ticket)
   switch (kind) {
     case 'created': {
@@ -109,14 +109,16 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
 
 /**
  * The message a new notice should quote so a ticket's exchange stays in one chain: the latest of its notices, the person's
- * messages that reached it and its original request, all in the self-chat. A ticket from elsewhere gets a plain message.
+ * messages that reached it and its original request, all in the self-chat. A ticket's first notice about a request from
+ * elsewhere is a plain message.
  */
 export function replyTarget(store: Pick<Store, 'db' | 'triggers'>, ticket: Ticket, selfChat: string | undefined):
   { messageId: string; sender: string } | undefined {
+  if (!selfChat) return undefined
   const origin = store.triggers.get(ticket.origin.triggerId)
   const meta = dingTalkMeta(origin?.meta)
-  if (!selfChat || !origin || !meta || meta.conversationId !== selfChat) return undefined
-  const candidates: { messageId: string; sender: string; at: string }[] = [{ messageId: meta.messageId, sender: meta.senderId, at: origin.at }]
+  const own = origin && meta?.conversationId === selfChat ? meta : undefined
+  const candidates: { messageId: string; sender: string; at: string }[] = own ? [{ messageId: own.messageId, sender: own.senderId, at: origin!.at }] : []
   for (const input of ticket.inputs) {
     if (input.kind !== 'trigger' || input.context) continue
     const trigger = store.triggers.get(input.triggerId)
@@ -125,9 +127,11 @@ export function replyTarget(store: Pick<Store, 'db' | 'triggers'>, ticket: Ticke
   }
   const rows = store.db.prepare(`SELECT substr(key, length('dingtalk-notice:') + 1) AS id, value ->> '$.at' AS at FROM kv
     WHERE key GLOB 'dingtalk-notice:*' AND value ->> '$.ticketId' = ? AND value ->> '$.conversationId' = ?`).all(ticket.id, selfChat)
-  // Notices are sent as the operator, who also wrote the original request in their self-chat.
-  for (const row of rows) candidates.push({ messageId: String(row.id), sender: meta.senderId, at: typeof row.at === 'string' ? row.at : '' })
-  const latest = candidates.sort((a, b) => b.at.localeCompare(a.at))[0]!
+  // Notices are sent as the operator, the only writer of their self-chat.
+  const operator = own?.senderId ?? operatorChat(store).operator
+  if (operator) for (const row of rows) candidates.push({ messageId: String(row.id), sender: operator, at: typeof row.at === 'string' ? row.at : '' })
+  const latest = candidates.sort((a, b) => b.at.localeCompare(a.at))[0]
+  if (!latest) return undefined
   return { messageId: latest.messageId, sender: latest.sender }
 }
 
@@ -166,9 +170,8 @@ export function dingTalkNotices(host: {
     if (host.paused() || host.lifetime.aborted) throw new Later('DingTalk notices are paused.')
     let taskId = previous?.state === 'sending' ? previous.taskId : undefined
     if (!taskId) {
-      const origin = dingTalkMeta(store.triggers.get(ticket.origin.triggerId)?.meta)?.conversationId
       const self = selfChat()
-      const text = noticeText(store, ticket, kind, !!origin && (!self || origin === self))
+      const text = noticeText(store, ticket, kind)
       if (!text) { store.set(receipt(id), { state: 'skipped' }); return }
       const target = replyTarget(store, ticket, self)
       store.set(receipt(id), { state: 'sending' })

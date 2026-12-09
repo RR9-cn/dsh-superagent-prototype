@@ -69,12 +69,11 @@ it('recognizes its own notices by their mark', () => {
 
 it('words each notice in the first person with what to do next', () => {
   const value = ticket()
-  expect(noticeText(store, value, 'created', true)).toBe(`${NOTICE_MARK}我接了「billing 侧接入 API 接口文档 1204」，在 billing 里做。做完或卡住会告诉你。`)
-  expect(noticeText(store, value, 'attention', true)).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」需要你回答：本期只接上游账单对账，还是也接模型渠道？\n直接回复这条消息，我会转给这张工单。不做了就回「不用做了」。`)
-  expect(noticeText(store, value, 'attention', false)).toContain('到原会话回复')
+  expect(noticeText(store, value, 'created')).toBe(`${NOTICE_MARK}我接了「billing 侧接入 API 接口文档 1204」，在 billing 里做。做完或卡住会告诉你。`)
+  expect(noticeText(store, value, 'attention')).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」需要你回答：本期只接上游账单对账，还是也接模型渠道？\n直接回复这条消息，我会转给这张工单。不做了就回「不用做了」。`)
   const review = { ...value, assignments: [{ ...value.assignments[0]!, report: { state: 'review' as const, at, summary: '待人工验收\n已补退款列，2 个用例通过。' } }] }
   delete review.attention
-  expect(noticeText(store, review, 'attention', true)).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」做完了，等你验收：\n已补退款列，2 个用例通过。\n在 Mate 便签上点「完成验收」，或回复要改哪里。`)
+  expect(noticeText(store, review, 'attention')).toBe(`${NOTICE_MARK}「billing 侧接入 API 接口文档 1204」做完了，等你验收：\n已补退款列，2 个用例通过。\n在 Mate 便签上点「完成验收」，或回复要改哪里。`)
 })
 
 it('sends one notice per person stage to the operator, and maps the sent message to its ticket', async () => {
@@ -114,6 +113,17 @@ it('quotes the newest of the request, the person\'s replies and earlier notices 
     at: '2026-12-08T06:25:00.000Z', text: '我看已经改完了吧', meta: { conversationId: self, messageId: 'reply-msg', senderId: 'operator', threadRootId: 'm-ticket-1' } })
   const answered = { ...value, inputs: [{ id: 'i1', kind: 'trigger' as const, triggerId: 'reply-1', human: true, at: '2026-12-08T06:25:00.000Z' }] } as Ticket
   expect(replyTarget(store, answered, self)).toEqual({ messageId: 'reply-msg', sender: 'operator' })
+})
+
+it('chains the notices of a ticket a colleague asked for, once its first notice reached the self-chat', () => {
+  ticket()
+  store.set(sentNotice('own-notice'), { ticketId: 'ticket-1', conversationId: self, at })
+  store.triggers.save({ id: 'origin-kiwi', source: 'dingtalk', actor: { source: 'dingtalk', id: 'kiwi' }, threads: [], at, human: true,
+    text: '要加个新模型', meta: { conversationId: 'cidKiwi', messageId: 'm-kiwi', senderId: 'kiwi', threadRootId: 'm-kiwi' } })
+  const value = ticket('kiwi-ticket', { origin: { triggerId: 'origin-kiwi', triggerIds: ['origin-kiwi'] } })
+  expect(replyTarget(store, value, self)).toBeUndefined()
+  store.set(sentNotice('kiwi-notice'), { ticketId: value.id, conversationId: self, at: '2026-12-08T06:00:00.000Z' })
+  expect(replyTarget(store, value, self)).toEqual({ messageId: 'kiwi-notice', sender: 'operator' })
 })
 
 it('skips a queued notice once the ticket moved on, and never resends after a lost status', async () => {

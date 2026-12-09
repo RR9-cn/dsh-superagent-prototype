@@ -1230,6 +1230,28 @@ describe('DingTalk with direct Codex execution', () => {
     expect((await api('POST', `mate/tickets/${ticketId}/answer`, { updatedAtMs: Date.parse(ticket.updatedAt), text: '只接上游账单对账' })).status).toBe(200)
   })
 
+  it('takes the operator\'s reply to a notice about a colleague\'s ticket as a verified follow-up', async () => {
+    const workspace = await startDirect()
+    // The operator's self-chat is the one their notices land in; they are its only writer.
+    expect(runtime.receiveDingTalk(dingTalkMessage('self-note', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })))
+      .toBe('stored')
+    await runtime.idle()
+    const request = dingTalkMessage('kiwi-request', { addressed: 'direct', conversationId: 'kiwi-chat', senderId: 'kiwi' })
+    const ticketId = await acceptDirect(workspace, request)
+    runtime.store.set(sentNotice('kiwi-notice'), { ticketId, conversationId: 'self-chat' })
+    const other = dingTalkMessage('not-operator', { addressed: 'direct', conversationId: 'self-chat', senderId: 'someone',
+      replyToMessageId: 'kiwi-notice', at: new Date().toISOString(), text: '授权' })
+    runtime.receiveDingTalk(other)
+    await runtime.idle()
+    expect(runtime.store.triggers.disposition(key('dingtalk', 'self-chat', 'not-operator'))?.fanout ?? []).not.toContain(ticketId)
+    const reply = dingTalkMessage('operator-ok', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me',
+      replyToMessageId: 'kiwi-notice', at: new Date(Date.now() + 1000).toISOString(), text: '授权' })
+    expect(runtime.receiveDingTalk(reply)).toBe('stored')
+    const replyId = key('dingtalk', 'self-chat', 'operator-ok')
+    expect(runtime.store.tickets.get(ticketId)!.inputs.at(-1)).toMatchObject({ kind: 'trigger', triggerId: replyId, human: true, requesterFollowup: true })
+    expect(runtime.receiveDingTalk(reply)).toBe('duplicate')
+  })
+
   it('stops a ticket when the operator answers its notice with a short 「不用做了」', async () => {
     const workspace = await startDirect()
     const original = dingTalkMessage('stop-origin', { addressed: 'direct' })

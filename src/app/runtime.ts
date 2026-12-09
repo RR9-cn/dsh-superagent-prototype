@@ -573,24 +573,29 @@ export class Runtime extends Service implements SourceHost {
     const event = message && typeof message === 'object' ? message as Record<string, unknown> : undefined
     // A notice SuperAgent sent from the operator's account is never a request.
     if (typeof event?.text === 'string' && isOwnNotice(event.text)) return 'duplicate'
-    // A reply that quotes a notice belongs to that notice's ticket, as if it quoted the original request.
+    // A reply that quotes a notice in the operator's self-chat is the operator's, who directs every ticket.
     const quoted = typeof event?.replyToMessageId === 'string' ? this.store.get(sentNotice(event.replyToMessageId)) : undefined
-    const ticket = quoted && this.store.tickets.get(quoted.ticketId)
-    // The operator's short 「不用做了」 to a notice in their self-chat stops its ticket, without asking Eval what it meant.
-    if (ticket && quoted.conversationId === event?.conversationId && typeof event?.text === 'string' && stopRequest(event.text)) {
-      const { operator } = operatorChat(this.store)
-      if (!operator || operator === event.senderId) {
-        if (ticket.ended) return 'duplicate'
-        const stopped = this.engine.stopTicket(ticket.id, 'Stopped from a DingTalk reply to its notice')
-        this.notifyDingTalk?.(stopped, 'stopped')
-        return 'stored'
-      }
+    const ticket = quoted && quoted.conversationId === event?.conversationId ? this.store.tickets.get(quoted.ticketId) : undefined
+    const { operator } = ticket ? operatorChat(this.store) : {}
+    if (!ticket || (operator && operator !== event?.senderId)) return receiveDingTalk(this.dingTalk, message)
+    // A short 「不用做了」 stops the ticket, without asking Eval what it meant.
+    if (typeof event?.text === 'string' && stopRequest(event.text)) {
+      if (ticket.ended) return 'duplicate'
+      const stopped = this.engine.stopTicket(ticket.id, 'Stopped from a DingTalk reply to its notice')
+      this.notifyDingTalk?.(stopped, 'stopped')
+      return 'stored'
     }
-    const origin = ticket && dingTalkMeta(this.store.triggers.get(ticket.origin.triggerId)?.meta)
+    // A ticket the operator asked for in this chat takes the reply as if it quoted the original request.
+    const origin = dingTalkMeta(this.store.triggers.get(ticket.origin.triggerId)?.meta)
     if (origin && origin.conversationId === event?.conversationId) {
       return receiveDingTalk(this.dingTalk, { ...event, replyToMessageId: origin.messageId })
     }
-    return receiveDingTalk(this.dingTalk, message)
+    // Any other ticket, such as one a colleague asked for, takes it directly as the operator's verified follow-up.
+    const intake = this.dingTalk
+    return receiveDingTalk({ ...intake, receive: trigger => {
+      const result = this.engine.continueFromResult(ticket.id, trigger)
+      return result === 'continued' ? 'stored' : result === 'duplicate' ? 'duplicate' : intake.receive(trigger)
+    } }, message)
   }
   private confirmDingTalkMention(id: string): boolean {
     if (this.closing()) throw new Error('Orchestrator is stopping')

@@ -193,13 +193,11 @@ function routes(runtime: HttpHost): Routes {
         text: z.string().trim().min(1).max(4000) }).strict().parse(await body(32_768))
       const ticket = store.tickets.get(params.id)
       if (!ticket) throw new RouteError(404, 'Ticket not found')
-      // Mate's user is the operator: their answer is the requester's own when they asked for the ticket in DingTalk.
+      // Mate's user is the operator, known by their DingTalk identity once a notice reached their self-chat.
       const { operator } = operatorChat(store)
-      const requester = ticket.mandate.actor
-      const own = !!operator && requester.source === 'dingtalk' && requester.id === operator
       const trigger: Trigger = {
         id: key('mate-answer', ticket.id, String(updatedAtMs)), source: 'mate',
-        actor: own ? { source: requester.source, id: requester.id } : { source: 'mate', id: 'operator' },
+        actor: operator ? { source: 'dingtalk', id: operator } : { source: 'mate', id: 'operator' },
         human: true, addressed: 'direct', threads: [{ source: 'mate', id: ticket.id }], at: new Date().toISOString(), text,
         meta: { ticketId: ticket.id, ...ticket.attention ? { question: ticket.attention.question } : {} },
       }

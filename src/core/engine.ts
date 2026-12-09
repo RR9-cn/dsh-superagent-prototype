@@ -182,8 +182,8 @@ export class Engine {
 
   /**
    * A local operator answers the open question of a Codex ticket from desktop Mate, as displayed at `updatedAtMs`. The answer
-   * reaches the worker as a person's Input in its existing assignment; it is the requester's follow-up only when the
-   * trigger's actor is the requester. The question is answered, so the ticket no longer waits for one.
+   * reaches the worker as a person's Input in its existing assignment, as a verified follow-up: the operator directs every
+   * ticket. The question is answered, so the ticket no longer waits for one.
    * @returns 'duplicate' when this answer was already taken.
    * @throws UserError when the ticket is unknown, or no longer awaits an answer to the displayed question.
    */
@@ -197,7 +197,7 @@ export class Engine {
         || Date.parse(ticket.updatedAt) !== updatedAtMs) throw new UserError('questionChanged')
       if (!this.options.policy().revalidate(ticket.mandate)) throw new UserError('mandateRevoked')
       this.repo.triggers.save(trigger)
-      this.tickets.attach(ticketId, trigger, undefined, false)
+      this.tickets.attach(ticketId, trigger, undefined, false, true)
       const answered = this.repo.tickets.get(ticketId)!
       const question = answered.attention
       delete answered.attention

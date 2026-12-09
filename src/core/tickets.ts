@@ -250,12 +250,15 @@ export class Tickets extends EnginePart {
     for (const id of tickets) this.emit('thread.unsubscribed', { threadKey: current.key, ticketId: id, by, ...(reason ? { reason } : {}) })
     return true
   }
-  /** Decide who may give the executor new instructions on an already linked ticket. */
+  /**
+   * Decide who may give the executor new instructions on an already linked ticket: the requester of an explicit ticket, or a
+   * verified reply bound to the ticket, which only the operator who runs SuperAgent can send and which directs any ticket.
+   */
   requesterFollowup(ticket: Ticket, trigger: Trigger, verifiedResultReply = false): boolean {
     const { actor, strength } = ticket.mandate
     const sameRequester = !!actor.id && trigger.actor.id === actor.id && trigger.actor.source === actor.source
-    return trigger.human && strength === 'explicit' && trigger.at >= ticket.createdAt
-      && (sameRequester || verifiedResultReply) && this.policy().revalidate(ticket.mandate)
+    return trigger.human && trigger.at >= ticket.createdAt
+      && ((strength === 'explicit' && sameRequester) || verifiedResultReply) && this.policy().revalidate(ticket.mandate)
   }
   /**
    * Add an Input once (idempotently) and ask the Executor to deliver it, or to launch again a pending Assignment whose launch
