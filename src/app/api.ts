@@ -9,6 +9,7 @@ import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
+import type { CodexConnectionView, RelayRegistration } from './codex-connection.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -29,6 +30,8 @@ export interface Api {
   'GET dingtalk/listener': { response: DingTalkListenerStatus }
   'POST dingtalk/listener/start': { response: DingTalkListenerStatus }
   'POST dingtalk/listener/stop': { response: DingTalkListenerStatus }
+  'GET codex/connection': { response: CodexConnectionView }
+  'POST codex/relay/install': { response: { changed: boolean; registration: RelayRegistration } }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }

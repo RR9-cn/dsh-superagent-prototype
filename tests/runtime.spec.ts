@@ -644,7 +644,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string): Prom
       result(id, { content: [], structuredContent: value })
     }
   `)
-  await restart({ ...machine, codexExecutor: { node: process.execPath, launcher, workspaces: [root],
+  await restart({ ...machine, codexExecutor: { external: { node: process.execPath, launcher }, workspaces: [root],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
   return workspace
@@ -768,7 +768,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
   const conversationNote = (conversationId: string) =>
     join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
-  const machine = { memoryVaultPath: vault, codexExecutor: { node: process.execPath, launcher, workspaces: [codingRoot],
+  const machine = { memoryVaultPath: vault, codexExecutor: { external: { node: process.execPath, launcher }, workspaces: [codingRoot],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:codex-executor' } }
   await restart(machine)
   await runtime.ready
@@ -1127,6 +1127,29 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
 })
 
 describe('DingTalk with direct Codex execution', () => {
+  it('delivers same-conversation context with a one-line DingTalk follow-up before routing', async () => {
+    await startDirect()
+    const finding = dingTalkMessage('voiceover-finding', { addressed: undefined, at: '2026-12-09T02:30:43.329Z',
+      text: '预发已定位：手动口播的 speechId 格式错误，同时还缺少候选同步。' })
+    const followup = dingTalkMessage('voiceover-followup', { at: '2026-12-09T02:31:08.777Z',
+      text: '@陈俊杰 手动先写口播后执行换一条分析' })
+    const otherRoom = { ...finding, messageId: 'other-room-finding', conversationId: 'other-chat' }
+    const later = { ...finding, messageId: 'later-finding', at: '2026-12-09T02:31:30.000Z' }
+    for (const message of [finding, otherRoom, later, followup]) expect(runtime.receiveDingTalk(message)).toBe('stored')
+    await runtime.idle()
+
+    const triggerId = key('dingtalk', followup.conversationId, followup.messageId)
+    const priorId = key('dingtalk', finding.conversationId, finding.messageId)
+    expect(runtime.store.triggers.get(priorId)?.threads).not.toEqual(runtime.store.triggers.get(triggerId)?.threads)
+    const cards = deliveries.mock.calls.flatMap(([delivery]) => delivery.text.startsWith('{"kind":"candidate"')
+      ? [JSON.parse(delivery.text)] : [])
+    const card = cards.find(candidate => candidate.trigger_id === triggerId)
+    expect(card).toMatchObject({ text: followup.text, addressed: 'mention', dingtalk_context: {
+      preceding_messages: [{ message_id: finding.messageId, text: finding.text }], preceding_messages_unavailable: false,
+    } })
+    expect(card.dingtalk_context.preceding_messages).toHaveLength(1)
+  })
+
   it('uses a dedicated Obsidian vault for verified long-term recall', async () => {
     const vault = join(directory, 'memory-vault')
     for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })

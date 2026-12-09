@@ -1,0 +1,168 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
+import path from "node:path";
+import { homeDir } from "./platform.mjs";
+
+const HASH = /^[a-f0-9]{64}$/;
+const REQUEST_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const FIELDS = new Set(["version", "key", "cwd", "promptHash", "state", "startedAt", "threadId", "projectId", "projectName", "name", "accountContext", "requestId", "deliveryId"]);
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+const normalizedName = (name) => name?.normalize("NFC").trim().replace(/\s+/g, " ");
+const canonicalCwd = (cwd) => process.platform === "win32" ? path.normalize(cwd).toLowerCase() : path.normalize(cwd);
+const nonemptyString = (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 8192 && !/[\u0000-\u001f]/.test(value);
+const receiptKey = ({ cwd, name, promptHash, requestId }) => digest(JSON.stringify(requestId
+  ? [canonicalCwd(cwd), "request", requestId.toLowerCase()]
+  : [canonicalCwd(cwd), normalizedName(name) || promptHash]));
+
+function assertKey(key) {
+  if (typeof key !== "string" || !HASH.test(key)) throw new Error("Invalid Desktop task receipt key; refusing unsafe filesystem access.");
+}
+
+function unsafeReceipt(key, cause) {
+  return new Error(`Desktop task receipt ${key} is unsafe or corrupt. Do not resend creation; inspect the existing Desktop task and repair the receipt first.`, { cause });
+}
+
+function validateReceipt(key, receipt) {
+  const valid = receipt && typeof receipt === "object" && !Array.isArray(receipt)
+    && Object.keys(receipt).every((field) => FIELDS.has(field))
+    && receipt.version === 1 && receipt.key === key && HASH.test(receipt.promptHash)
+    && (receipt.deliveryId === undefined || typeof receipt.deliveryId === "string" && REQUEST_ID.test(receipt.deliveryId))
+    && (receipt.requestId === undefined || typeof receipt.requestId === "string" && REQUEST_ID.test(receipt.requestId))
+    && nonemptyString(receipt.cwd) && path.isAbsolute(receipt.cwd)
+    && ["pending", "unknown", "known"].includes(receipt.state)
+    && Number.isSafeInteger(receipt.startedAt) && receipt.startedAt >= 0
+    && (receipt.accountContext === undefined || receipt.accountContext && typeof receipt.accountContext === "object" && !Array.isArray(receipt.accountContext)
+      && Object.keys(receipt.accountContext).every((provider) => ["claude", "codex"].includes(provider))
+      && typeof receipt.accountContext.codex === "string" && HASH.test(receipt.accountContext.codex)
+      && (receipt.accountContext.claude === undefined || typeof receipt.accountContext.claude === "string" && HASH.test(receipt.accountContext.claude)))
+    && ["threadId", "projectId", "projectName", "name"].every((field) => receipt[field] === undefined || nonemptyString(receipt[field]))
+    && (receipt.state !== "known" || nonemptyString(receipt.threadId));
+  if (!valid) throw unsafeReceipt(key);
+  const expected = receiptKey(receipt);
+  if (expected !== key) throw unsafeReceipt(key);
+  return receipt;
+}
+
+export class DesktopTaskReceipts {
+  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-task-receipts") } = {}) {
+    this.directory = path.resolve(directory);
+  }
+
+  key({ cwd, prompt, name, requestId }) {
+    if (!nonemptyString(cwd) || !path.isAbsolute(cwd) || typeof prompt !== "string" || (name !== undefined && typeof name !== "string")) {
+      throw new Error("Desktop task receipts require an absolute validated cwd, a prompt string, and an optional name string.");
+    }
+    if (requestId !== undefined && (typeof requestId !== "string" || !REQUEST_ID.test(requestId))) {
+      throw new Error("Desktop task creation requestId must be a stable UUID; use a fresh UUID only for independent new work.");
+    }
+    const promptHash = digest(prompt);
+    return { key: receiptKey({ cwd, name, promptHash, requestId }), promptHash, ...(requestId ? { requestId: requestId.toLowerCase() } : {}) };
+  }
+
+  async ensureDirectory(create = false) {
+    if (create) await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    try {
+      const info = await fs.lstat(this.directory);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Desktop task receipt directory is unsafe; refusing creation or resend.");
+      return true;
+    } catch (err) {
+      if (!create && err.code === "ENOENT") return false;
+      throw err;
+    }
+  }
+
+  async read(key) {
+    assertKey(key);
+    if (!await this.ensureDirectory()) return null;
+    const file = path.join(this.directory, `${key}.json`);
+    let handle;
+    try {
+      const info = await fs.lstat(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw unsafeReceipt(key);
+      handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const opened = await handle.stat();
+      const fields = ["dev", "ino", "size", "mtimeMs", "ctimeMs"];
+      const matches = (left, right) => fields.every((field) => left[field] === right[field]);
+      if (!opened.isFile() || opened.nlink !== 1 || opened.size > 65536 || !matches(info, opened)) throw unsafeReceipt(key);
+      const data = Buffer.alloc(opened.size);
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+        if (!bytesRead) throw unsafeReceipt(key);
+        offset += bytesRead;
+      }
+      const after = await handle.stat();
+      const current = await fs.lstat(file);
+      if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || !matches(opened, after) || !matches(after, current)) throw unsafeReceipt(key);
+      return validateReceipt(key, JSON.parse(data.toString("utf8")));
+    } catch (err) {
+      if (err.code === "ENOENT" && !handle) return null;
+      throw unsafeReceipt(key, err);
+    } finally {
+      await handle?.close();
+    }
+  }
+
+  async write(key, receipt) {
+    assertKey(key);
+    validateReceipt(key, receipt);
+    await this.ensureDirectory(true);
+    await this.read(key);
+    const temporary = path.join(this.directory, `${key}.${randomUUID()}.tmp`);
+    let handle;
+    try {
+      handle = await fs.open(temporary, "wx", 0o600);
+      await handle.writeFile(`${JSON.stringify(receipt)}\n`, "utf8");
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await fs.rename(temporary, path.join(this.directory, `${key}.json`));
+      if (process.platform !== "win32") {
+        const directory = await fs.open(this.directory, "r");
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
+        }
+      }
+    } finally {
+      await handle?.close();
+      await fs.unlink(temporary).catch((err) => { if (err.code !== "ENOENT") throw err; });
+    }
+  }
+
+  async withLock(key, callback) {
+    assertKey(key);
+    await this.ensureDirectory(true);
+    const file = path.join(this.directory, `${key}.lock`);
+    const token = randomUUID();
+    let handle;
+    try {
+      handle = await fs.open(file, "wx+", 0o600);
+    } catch (err) {
+      if (err.code === "EEXIST") {
+        throw new Error(`Desktop task creation ${key} is already in progress or a previous process left its lock. Do not resend; inspect the existing task. Locks never expire automatically.`, { cause: err });
+      }
+      throw err;
+    }
+    try {
+      await handle.writeFile(token, "utf8");
+      await handle.sync();
+      return await callback();
+    } finally {
+      try {
+        const owned = await handle.stat();
+        const data = Buffer.alloc(Buffer.byteLength(token));
+        const { bytesRead } = await handle.read(data, 0, data.length, 0);
+        const current = await fs.lstat(file);
+        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || owned.dev !== current.dev || owned.ino !== current.ino || owned.size !== data.length || current.size !== data.length || bytesRead !== data.length || data.toString("utf8") !== token) {
+          throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock");
+        }
+        await fs.unlink(file);
+      } finally {
+        await handle.close();
+      }
+    }
+  }
+}

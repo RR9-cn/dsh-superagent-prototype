@@ -3,6 +3,7 @@ import { delimiter } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { z } from 'zod'
+import { codexDesktopCalls, type DesktopCall } from './codex-desktop-client.ts'
 import { localCodexDispatchTurns } from './codex-history.ts'
 
 const message = z.object({
@@ -29,6 +30,24 @@ export interface CodexTicketBridge extends CodexFollowupBridge {
   creationTurns(id: string, prompt: string): Promise<string[]>
 }
 
+/** The ticket bridge over the Codex Desktop client built into dsh-superagent, bounded by `requestTimeoutMs` like the external one. */
+export function builtinCodexBridge(workspace: string, signal: AbortSignal, requestTimeoutMs = 45_000, allowedWorkspaces?: readonly string[],
+  calls: (roots: readonly string[]) => DesktopCall = codexDesktopCalls): CodexTicketBridge {
+  workspace = realpathSync(workspace)
+  const desktop = calls(allowedWorkspaces ?? [workspace])
+  return ticketBridge(workspace, signal, async (name, args) => {
+    signal.throwIfAborted()
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)])
+    // A timed-out call may still complete in Codex Desktop; callers reconcile it as they do an MCP timeout.
+    return await new Promise((resolve, reject) => {
+      const abort = () => { reject(bounded.reason instanceof Error ? bounded.reason : new Error(`Codex Desktop did not answer ${name} in time`)) }
+      bounded.addEventListener('abort', abort, { once: true })
+      desktop(name, args).then(resolve, reject).finally(() => { bounded.removeEventListener('abort', abort) })
+    })
+  })
+}
+
+/** The ticket bridge over an external Codex Bridge MCP server, started as `node launcher`. */
 export function codexBridge(node: string, launcher: string, workspace: string, signal: AbortSignal, requestTimeoutMs = 45_000, allowedWorkspaces?: readonly string[]): CodexTicketBridge {
   workspace = realpathSync(workspace)
   let connection: Promise<Client> | undefined
@@ -68,7 +87,10 @@ export function codexBridge(node: string, launcher: string, workspace: string, s
     if (result.isError) throw new Error(`Codex Bridge could not confirm ${name}`)
     return result.structuredContent
   }
+  return ticketBridge(workspace, signal, call)
+}
 
+function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall): CodexTicketBridge {
   return {
     async projects() {
       return z.object({ projects: z.array(z.object({ path: z.string(), label: z.string() })) })

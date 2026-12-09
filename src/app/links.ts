@@ -65,7 +65,7 @@ function dingTalkDrafts(host: LinkHost, trigger: Trigger) {
     ...(elsewhere ? { operator_wrote_to_someone_else: true } : {}) }
 }
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
-export async function candidateCard(host: LinkHost, candidate: Candidate) {
+export async function candidateCard(host: LinkHost, candidate: Candidate, conversationContext?: object) {
   const primary = candidate.triggers.at(-1)!
   const settings = host.store.settings()
   const delivered = host.store.triggers.disposition(primary.id)?.fanout ?? []
@@ -83,9 +83,10 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary),
       completed_dingtalk_work: completedDingTalkWork(host.store, primary), ...dingTalkDrafts(host, primary) } : {}),
+    ...(conversationContext ? { dingtalk_context: conversationContext, addressed: primary.addressed } : {}),
     ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
     next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
-      : dingTalk ? 'Read orchestrator_dingtalk_context and compare the message with open_dingtalk_work, completed_dingtalk_work and open_matters before routing. Attach a verified continuation. If it is not a request to act now but aligns a future task, route kind matter to the related open matter or a new one. Use manual only for a request whose destination is uncertain. For new work choose the active executor as dispatch says.'
+      : dingTalk ? 'Use dingtalk_context to interpret the message before routing, especially short follow-ups. Check its verified quote and preceding messages for the same incident, then compare with open_dingtalk_work, completed_dingtalk_work and open_matters. Use orchestrator_dingtalk_context if you need to refresh the context. Attach a verified continuation. If it aligns a future task, use matter. If a plausible request remains unclear after reading context, use manual and name what is missing. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }

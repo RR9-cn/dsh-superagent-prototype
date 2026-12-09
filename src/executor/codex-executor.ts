@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { key, latestAssignment, ticketStage, type EngineForExecutor, type Executor, type Ticket } from '../core/index.ts'
 import { PollAgain, type Effects } from '../app/effects.ts'
 import type { Store } from '../app/store.ts'
-import { codexBridge, codexFollowupTurns, type CodexTicketBridge } from './codex-bridge.ts'
+import { builtinCodexBridge, codexBridge, codexFollowupTurns, type CodexTicketBridge } from './codex-bridge.ts'
 import { acceptanceEvidence, checkRequestedTest, validatedAcceptance, type AcceptanceDecision, type AcceptanceRequest } from './codex-acceptance.ts'
 import { redactSecrets } from '../infra/text.ts'
 import { localCodexTerminalTurn, within } from './codex-history.ts'
@@ -75,7 +75,9 @@ export class CodexExecutor implements Executor {
   constructor(private readonly store: Store, private readonly effects: Effects,
     config: NonNullable<Machine['codexExecutor']>, private readonly engine: () => EngineForExecutor,
     private readonly authorized: (ticket: Ticket) => boolean, private readonly paused: () => boolean, private readonly signal: AbortSignal,
-    private readonly makeClient = (workspace: string, roots?: readonly string[]) => codexBridge(config.node, config.launcher, workspace, signal, undefined, roots),
+    private readonly makeClient = (workspace: string, roots?: readonly string[]) => config.external
+      ? codexBridge(config.external.node, config.external.launcher, workspace, signal, undefined, roots)
+      : builtinCodexBridge(workspace, signal, undefined, roots),
     private readonly reviewAcceptance?: (input: AcceptanceRequest) => Promise<AcceptanceDecision>,
     private readonly awaitingReview?: (ticket: Ticket) => void,
     private readonly teamRules?: () => { scope: string; delivery: string }) {

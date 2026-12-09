@@ -16,6 +16,8 @@ import type { Store } from './store.ts'
 
 export interface EffectPayloads {
   'review-session-archive': Record<string, never>
+  /** Ask Codex Desktop through its relay whether it answers, so the overview can say when it does not. */
+  'codex-relay-check': Record<string, never>
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
   assessment: { triggerId: string }
   /** Legacy queue kind read during upgrades. The key is the Assignment ID. */

@@ -96,7 +96,9 @@ export class MasterAssessor implements Assessor {
     host.effects.handle('assessment', async ({ triggerId }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
-      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
+      const card = await this.host.candidateCard(candidate)
+      if (this.host.engine.candidate(triggerId)?.evalId !== evalId) return
+      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...card }))
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
   }

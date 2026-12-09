@@ -21,6 +21,7 @@ import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
+import type { CodexConnection } from './codex-connection.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
 import { mateSnapshot } from './mate.ts'
@@ -54,6 +55,7 @@ export interface HttpHost {
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
+  readonly codexConnection?: Pick<CodexConnection, 'summary' | 'view' | 'install'>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
   listenerStop?(): DingTalkListenerStatus
@@ -118,6 +120,7 @@ export function stateView(runtime: HttpHost) {
     maxWorkers: 1 },
     dingTalk: { listener: runtime.listenerStatus?.() ?? { state: 'unavailable' as const } },
     ...(runtime.machine.codexExecutor ? { codexExecution: true as const } : {}),
+    ...(runtime.codexConnection ? { codex: runtime.codexConnection.summary() } : {}),
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
@@ -279,6 +282,14 @@ function routes(runtime: HttpHost): Routes {
     'GET dingtalk/listener': () => runtime.listenerStatus?.() ?? { state: 'unavailable' },
     'POST dingtalk/listener/start': () => runtime.listenerStart?.() ?? { state: 'unavailable' },
     'POST dingtalk/listener/stop': () => runtime.listenerStop?.() ?? { state: 'unavailable' },
+    'GET codex/connection': () => {
+      if (!runtime.codexConnection) throw new RouteError(404, 'The Codex connection is unavailable')
+      return runtime.codexConnection.view()
+    },
+    'POST codex/relay/install': () => {
+      if (!runtime.codexConnection) throw new RouteError(404, 'The Codex connection is unavailable')
+      return runtime.codexConnection.install()
+    },
     'GET models': () => runtime.models(),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {

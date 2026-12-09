@@ -23,15 +23,16 @@ import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
 import { localCodexActivity, type CodexActivity } from '../executor/codex-activity.ts'
-import { dingTalkRoutingContext } from '../sources/dingtalk-context.ts'
+import { dingTalkRoutingContext, DINGTALK_CONTEXT_LIMIT } from '../sources/dingtalk-context.ts'
 import { dingTalkOriginLabels, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
-import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
+import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult, type DingTalkMeta } from '../sources/dingtalk.ts'
 import { MasterAssessor } from './assessment.ts'
 import { family, KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
+import { CodexConnection } from './codex-connection.ts'
 import { Effects, PollAgain } from './effects.ts'
 import { pilotCommand } from '../infra/pilot-cli.ts'
 import { ReviewAgent } from './review-agent.ts'
@@ -103,6 +104,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private dingTalkListener?: DingTalkListener
+  private readonly codexConnection: CodexConnection
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -198,7 +200,13 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'),
+        candidateCard: async candidate => {
+          const trigger = candidate.triggers.at(-1)!
+          const meta = this.dingTalk && pilotTrigger(trigger, this.dingTalk.scope)
+          const context = meta && await this.dingTalkConversationContext(trigger, meta, this.lifetime)
+          return candidateCard(links, candidate, context)
+        } })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
@@ -213,6 +221,15 @@ export class Runtime extends Service implements SourceHost {
           const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
           return this.reviewAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
         }, ticket => deliverGmail(ticket, 'review'), () => prompts.current().config) : undefined
+      const connection = this.codexConnection = new CodexConnection({ store, roots: machine.codexProjectPaths ?? [],
+        mode: direct ? direct.external ? 'external' : 'builtin' : 'off' })
+      if (direct) {
+        effects.handle('codex-relay-check', async () => {
+          await connection.check()
+          throw new PollAgain('Next Codex relay check', 300_000)
+        }, { limit: () => this.closing() ? 0 : 1 })
+        if (!effects.pending('codex-relay-check', 'relay')) effects.enqueue('codex-relay-check', 'relay', {})
+      }
       if (direct) {
         const scope = {}
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
@@ -506,21 +523,9 @@ export class Runtime extends Service implements SourceHost {
           codexThread: (workspace: string, threadId: string) => codex.verifyThread(workspace, threadId),
         } : {}),
         dingTalkContext: async (triggerId, signal) => {
-          const origin = this.dingTalkOrigin(triggerId)
-          const room = origin.meta
-          const nearby = await this.readDingTalkContext?.({ conversationId: room.conversationId, messageId: room.messageId,
-            ...(room.quotedMessageId ? { quotedMessageId: room.quotedMessageId } : {}), at: origin.trigger.at },
-          AbortSignal.any([this.lifetime, signal]))
-          const remoteMessages = nearby?.preceding_messages
-          const preceding = Array.isArray(remoteMessages) && remoteMessages.length ? []
-            : store.read.dingTalkConversation(room.conversationId, 13, origin.trigger.at).flatMap(message => {
-              const meta = dingTalkMeta(message.meta)
-              return meta && meta.messageId !== room.quotedMessageId ? [{ message_id: meta.messageId, sender: meta.senderId,
-                at: message.at, text: message.text.slice(0, 1000) }] : []
-            }).slice(0, 12).reverse()
-          return { original: { conversationId: room.conversationId, messageId: room.messageId,
-            text: origin.trigger.text, at: origin.trigger.at }, ...(nearby ?? {}),
-            ...(preceding.length ? { preceding_messages: preceding, preceding_messages_unavailable: false } : {}) }
+          const { trigger, meta } = this.dingTalkOrigin(triggerId)
+          return { original: { conversationId: meta.conversationId, messageId: meta.messageId, text: trigger.text, at: trigger.at },
+            ...await this.dingTalkConversationContext(trigger, meta, AbortSignal.any([this.lifetime, signal])) }
         },
         ...(memory ? { memory } : {}),
         matters, syncTicketMatter, advanceMatter,
@@ -611,6 +616,33 @@ export class Runtime extends Service implements SourceHost {
     }
     return { trigger, meta }
   }
+  /** Read the conversation across issue threads before the candidate reaches the main Session. */
+  private async dingTalkConversationContext(trigger: Trigger, room: DingTalkMeta, signal: AbortSignal) {
+    const quoteId = room.quotedMessageId ?? room.replyToMessageId
+    const nearby = await this.readDingTalkContext?.({ conversationId: room.conversationId, messageId: room.messageId,
+      ...(quoteId ? { quotedMessageId: quoteId } : {}), at: trigger.at }, signal)
+    signal.throwIfAborted()
+    const localQuote = quoteId && quoteId === room.replyToMessageId && this.dingTalk?.getReference(key(DINGTALK, room.conversationId, quoteId))
+    const quote = nearby?.quoted_message ?? (quoteId && localQuote ? { message_id: quoteId,
+      sender: localQuote.actor.id, at: localQuote.at, text: localQuote.text.slice(0, 4000) } : undefined)
+    // Include locally recorded messages even when DWS returns some history. It may omit recent messages.
+    const preceding = new Map(nearby?.preceding_messages.map(message => [message.message_id, message]))
+    const local = this.store.read.dingTalkConversation(room.conversationId, DINGTALK_CONTEXT_LIMIT + 1, trigger.at)
+    for (const message of local) {
+      const meta = dingTalkMeta(message.meta)
+      if (!meta || meta.messageId === quoteId || !message.text.trim()) continue
+      const remote = preceding.get(meta.messageId)
+      preceding.set(meta.messageId, { message_id: meta.messageId, sender: remote?.sender || meta.senderId,
+        at: message.at, text: remote?.text ?? (message.text.length > 1000 ? `${message.text.slice(0, 1000)}…` : message.text) })
+    }
+    // DWS timestamps are in local time, while stored timestamps include the UTC offset.
+    const time = (at: string) => Date.parse(at.replace(' ', 'T'))
+    return { ...(quote ? { quoted_message: quote } : quoteId ? { quoted_message_unavailable: true } : {}),
+      preceding_messages: [...preceding.values()].sort((a, b) => time(a.at) - time(b.at))
+      .slice(-DINGTALK_CONTEXT_LIMIT),
+      ...(preceding.size ? { preceding_messages_unavailable: false } : !nearby || nearby.preceding_messages_unavailable
+        ? { preceding_messages_unavailable: true } : {}) }
+  }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
@@ -657,7 +689,7 @@ export class Runtime extends Service implements SourceHost {
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
-      backfillCodexMatters: this.backfillCodexMatters,
+      backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
       get deployment() { return setup.deployment },
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),

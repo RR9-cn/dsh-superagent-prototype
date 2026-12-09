@@ -99,6 +99,8 @@ export interface PanelServer {
   setup: Omit<SetupView, 'accounts'> & { feishuProblem: SetupView['problem']; accounts: (NonNullable<SetupView['accounts']> & { feishu: { appId: string; brand: 'feishu' | 'lark'; botId: string; name: string } | null }) | null }
   dingTalk: StateView['dingTalk']
   listenerStartProblem?: string
+  /** The Codex connection; absent when direct Codex execution is not configured. */
+  codex?: ApiResponse<'GET codex/connection'>
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
   down: boolean
@@ -159,6 +161,7 @@ function sourceStatuses(): SourceStatusRow[] {
 const stateView = (): StateView => ({
   setup: server.setup, dingTalk: server.dingTalk, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
+  ...(server.codex ? { codex: { mode: server.codex.mode, relay: server.codex.relay } } : {}),
   // The panel does not read health; the service script does.
   health: {},
 })
@@ -308,6 +311,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST dingtalk/listener/start': { answer: () => server.listenerStartProblem
     ? { state: 'error', detail: server.listenerStartProblem } : changeListener('listening') },
   'POST dingtalk/listener/stop': { answer: () => changeListener('stopped') },
+  'GET codex/connection': { answer: () => server.codex ?? refuse(404, 'The Codex connection is unavailable') },
+  'POST codex/relay/install': { answer: () => {
+    if (!server.codex) return refuse(404, 'The Codex connection is unavailable')
+    const changed = server.codex.registration.source !== 'dsh'
+    server.codex = { ...server.codex, registration: { ...server.codex.registration, source: 'dsh', entry: server.codex.vendor } }
+    return { changed, registration: server.codex.registration }
+  } },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''

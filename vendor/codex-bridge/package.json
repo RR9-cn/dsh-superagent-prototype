@@ -1,0 +1,11 @@
+{
+  "name": "dsh-superagent-codex-bridge",
+  "version": "1.21.1-dsh.1",
+  "private": true,
+  "description": "Codex Desktop client and native relay vendored into dsh-superagent from codex-mcp-bridge.",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1"
+  }
+}

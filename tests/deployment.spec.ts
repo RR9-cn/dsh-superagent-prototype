@@ -45,6 +45,15 @@ describe('configuration schema', () => {
     expect(machineOf(Config(minimal({ repositoryPath: '/srv/widgets' }))).repositoryPath).toBe('/srv/widgets')
     expect(() => Config(minimal({ repositoryPath: 'widgets' }))).toThrow()
   })
+  it('runs direct Codex execution on the built-in client unless an external Bridge launcher is configured', () => {
+    const codex = { codexProjectPaths: ['/srv/coding'], dingTalkProfile: 'corp:user' }
+    expect(machineOf(Config(minimal(codex))).codexExecutor)
+      .toEqual({ workspaces: ['/srv/coding'], dingTalkCli: 'dws', dingTalkProfile: 'corp:user' })
+    expect(machineOf(Config(minimal({ ...codex, codexBridgeNode: '/usr/bin/node', codexBridgeLauncher: '/srv/bridge/launcher.mjs' })))
+      .codexExecutor?.external).toEqual({ node: '/usr/bin/node', launcher: '/srv/bridge/launcher.mjs' })
+    expect(machineOf(Config(minimal({ codexProjectPaths: ['/srv/coding'] }))).codexExecutor).toBeUndefined()
+    expect(() => machineOf(Config(minimal({ codexBridgeLauncher: '/srv/bridge/launcher.mjs', ...codex })))).toThrow('codexBridgeNode')
+  })
   it('names keys the configuration does not define, and where the values of older keys live now', () => {
     const raw = minimal({ repository: 'acme/widgets', repositoryPath: '/srv/widgets', blockedCommands: [], author: { name: 'Alice' }, extra: 1 })
     expect(() => machineOf(Config(raw))).toThrow('keys it does not use: repository (now the optional local repositoryPath), blockedCommands (now in the Execution settings), author (now prompt text), extra;')

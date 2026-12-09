@@ -13,7 +13,7 @@ It is also a way of working with an agent: **take as little human attention as p
 1. **Intake.** A DingTalk listener, run through the DWS CLI, records group messages, direct messages and mentions. A group mention or a direct message is an explicit request. Ordinary group messages are kept as context.
 2. **Decision.** The main DSH Session judges each admitted request: start a ticket, attach it to an existing one, stop one, ignore it, or leave it for a person with the missing detail. Before it starts a ticket, it compares the request with the open and recently completed tickets from the same conversation.
 3. **Ticket.** An accepted request becomes a ticket with a fixed mandate: the Policy version, scope, strength and matched rules.
-4. **Execution.** The ticket binds to one Codex Desktop thread in a verified workspace under `codexProjectPaths`, reached through the local Codex Bridge. Later messages in the same DingTalk thread go to the same Codex thread.
+4. **Execution.** The ticket binds to one Codex Desktop thread in a verified workspace under `codexProjectPaths`, reached through the Codex Desktop client built into DSH. Later messages in the same DingTalk thread go to the same Codex thread.
 5. **Acceptance.** When the turn ends, DSH reads that turn's native Codex record. It closes the ticket when the evidence passes, marks it failed, or leaves it for a person to review.
 6. **People.** Tickets that need a person appear on the panel overview and as Mate desktop notes, where a pending review can be accepted. Optional Gmail messages report a ticket's creation, review and result in one email conversation, and a reply to them continues the ticket.
 

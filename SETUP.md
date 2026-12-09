@@ -56,7 +56,7 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 
 ## 4. Execute
 
-1. **Operator steps first.** For Feishu, prepare the wrapper described in `docs/006-deployment.md` and ask the operator to publish the bot and enter the app secret locally. DingTalk with direct Codex needs an authenticated DWS profile, the local Codex Bridge and an agreed operational scope; follow Direct Codex Desktop execution in `docs/006-deployment.md`.
+1. **Operator steps first.** For Feishu, prepare the wrapper described in `docs/006-deployment.md` and ask the operator to publish the bot and enter the app secret locally. DingTalk with direct Codex needs an authenticated DWS profile, the Codex Desktop native relay and an agreed operational scope; follow Direct Codex Desktop execution in `docs/006-deployment.md`.
 2. **Install and start.** Follow the Install, Machine configuration and Start and stop sections of `docs/006-deployment.md`. Use this existing checkout. For an existing profile, edit its patch without rerunning the profile-creation command.
 3. **Settings.** Through the Management API, configure the selected source, then save its allowlist and any worker prepare command and delivery prompts. If a save returns `restarting: true`, wait for the runtime and reread revisions before the next save.
 4. **Failures.** A refused save names the setup problem in its response body. Find it in the Troubleshooting table of `docs/006-deployment.md`, fix it, and continue. Ask the operator only for what you cannot fix yourself.

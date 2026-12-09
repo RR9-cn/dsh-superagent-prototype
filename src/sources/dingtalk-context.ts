@@ -9,7 +9,7 @@ const message = z.object({ conversationId: nativeId, messageId: nativeId, create
 const request = z.object({ conversationId: nativeId, messageId: nativeId, quotedMessageId: nativeId.optional(),
   at: z.iso.datetime({ offset: true }) })
 const page = z.object({ messages: z.array(z.unknown()) })
-const limit = 12
+export const DINGTALK_CONTEXT_LIMIT = 12
 type ContextMessage = { message_id: string; sender: string; at: string; text: string }
 type RoutingContext = {
   quoted_message?: ContextMessage
@@ -39,7 +39,7 @@ export function dingTalkRoutingContext(command: PilotCommand, config: DingTalkCl
     }
     const quoteId = origin.quotedMessageId !== origin.messageId ? origin.quotedMessageId : undefined
     const [nearby, quote] = await Promise.allSettled([
-      read(['+messages-list', '--conversation-id', conversationId, '--time', clock, '--forward=false', '--limit', String(limit)]),
+      read(['+messages-list', '--conversation-id', conversationId, '--time', clock, '--forward=false', '--limit', String(DINGTALK_CONTEXT_LIMIT)]),
       quoteId ? read(['+messages-mget', '--msg-ids', quoteId]) : Promise.resolve([]),
     ])
     signal.throwIfAborted()
@@ -57,7 +57,7 @@ export function dingTalkRoutingContext(command: PilotCommand, config: DingTalkCl
     return {
       ...(quoted ? { quoted_message: view(quoted, 4000) } : quoteId ? { quoted_message_unavailable: true } : {}),
       preceding_messages: [...preceding.values()].sort((a, b) => a.createTime.localeCompare(b.createTime))
-        .slice(-limit).map(row => view(row, 1000)),
+        .slice(-DINGTALK_CONTEXT_LIMIT).map(row => view(row, 1000)),
       ...(nearby.status === 'rejected' ? { preceding_messages_unavailable: true } : {}),
     }
   }

@@ -67,7 +67,7 @@ The concepts above and their rules are reusable. The Source implementations, the
 | --- | --- |
 | Source | Feishu live events, history recovery and subscribed topics; DingTalk group messages, direct messages and mentions |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
-| Executor | A Codex Desktop thread in a verified local workspace, reached through the Codex Bridge |
+| Executor | A Codex Desktop thread in a verified local workspace, reached through the built-in Codex Desktop client |
 | Channel | Feishu topic replies; DingTalk replies are off in the standard profile |
 
 ## Glossary

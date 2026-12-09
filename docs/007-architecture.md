@@ -172,7 +172,8 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the Codex Bridge and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
+| `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the built-in Codex Desktop client, or a configured external Bridge, and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
+| `codex-relay-check` | CodexConnection | Asks Codex Desktop through its relay whether it answers and keeps the result for the overview | 1 | Every five minutes |
 | `codex-acceptance` | CodexExecutor | Checks a finished turn against its own native evidence and records the acceptance result | 1, none while paused | Retries transient failures with backoff |
 | `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
 | `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
@@ -198,7 +199,7 @@ Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself 
 That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
 
 ### CodexExecutor
-`CodexExecutor` (`src/executor/codex-executor.ts`) is the only ticket executor. The Engine calls the Executor interface directly: `start` and `deliver` enqueue one durable `codex-executor` effect per Ticket, and `stop` cancels it. The executor binds each Ticket to one Codex thread in a verified workspace, saves the dispatch intent before calling the Codex Bridge, and reconciles a lost receipt against the thread's own turns instead of sending again.
+`CodexExecutor` (`src/executor/codex-executor.ts`) is the only ticket executor. The Engine calls the Executor interface directly: `start` and `deliver` enqueue one durable `codex-executor` effect per Ticket, and `stop` cancels it. The executor binds each Ticket to one Codex thread in a verified workspace, saves the dispatch intent before calling Codex Desktop, and reconciles a lost receipt against the thread's own turns instead of sending again.
 
 When the dispatched turn ends, a `codex-acceptance` effect reads that turn's native evidence and decides whether the Ticket is completed, failed or waits for a person's review. A Ticket accepted under a retired executor keeps its history but has no execution target; startup removes the retired HiFox executor's state.
 
@@ -355,7 +356,9 @@ The app still has a few channel-specific integrations:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/ticket-context.ts` | Trigger and input formatting, plus references for historical ticket sessions |
-| `src/executor/codex-bridge.ts` | Local stdio MCP client and exact Codex continuation turn matching |
+| `src/executor/codex-bridge.ts` | The ticket bridge over the built-in Codex Desktop client or a legacy external stdio MCP Bridge, and exact Codex continuation turn matching |
+| `src/executor/codex-desktop-client.ts` | Loads the Codex Bridge vendored in `vendor/codex-bridge` at runtime and performs its project, create, read, send and status operations in process |
+| `src/app/codex-connection.ts` | The Connections settings view: the relay's registration in Codex's `config.toml` and its last check, the account, the dispatch roots and the chats bound to open Tickets; and pointing the relay at the vendored supervisor |
 | `src/executor/codex-executor.ts` | Direct Codex ticket dispatch, durable execution binding and turn verification |
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
 | `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
@@ -388,6 +391,7 @@ The app still has a few channel-specific integrations:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/dingtalk.tsx` | DingTalk listener status and start action, shown only when the listener is not listening |
+| `src/client/connections.tsx` | The Connections settings with the Codex Desktop card, and the overview line shown while its relay does not answer |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -414,6 +418,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | --- | --- |
 | `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
+| `tests/codex-connection.spec.ts` | Reading and rewriting the relay's entry in Codex's `config.toml`, and the built-in client's calls, workspace limit and timeout |
 | `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
@@ -459,6 +464,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
+| `tests/panel-connections.spec.tsx` | The Connections settings: the Codex card, pointing the relay at DSH, editing the authorized directories, and the overview line while the relay does not answer |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |

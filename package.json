@@ -19,6 +19,7 @@
   },
   "files": [
     "lib",
+    "vendor",
     "cordis.patch.yml",
     "locale/*.json",
     "README.md",

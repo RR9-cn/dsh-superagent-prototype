@@ -7,6 +7,7 @@ import { setupPage, settingsRoute, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
 import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
+import { CodexRelaySection } from './connections.tsx'
 import { DingTalkListenerSection } from './dingtalk.tsx'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -74,6 +75,7 @@ export function OverviewPage() {
   return <>
     {error && <LoadState error={error} loading={false} />}
     <DingTalkListenerSection />
+    <CodexRelaySection />
     <Section title={t('pendingTickets')} count={data.person.length}>
       {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reload} />)}</ul>

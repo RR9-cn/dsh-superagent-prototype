@@ -17,8 +17,8 @@ export const Config = s.object({
   repositoryPath: absolute('Optional local Git worktree for read-only assessment context.'),
   memoryVaultPath: absolute('Dedicated Obsidian vault for SuperAgent short- and long-term memory.'),
   dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
-  codexBridgeNode: absolute('Node executable for the local Codex Bridge.'),
-  codexBridgeLauncher: absolute('Local Codex Bridge MCP launcher. Enables direct Codex ticket execution with registered project paths.'),
+  codexBridgeNode: absolute('Node executable for an external Codex Bridge; only read together with codexBridgeLauncher.'),
+  codexBridgeLauncher: absolute('Optional external Codex Bridge MCP launcher. Without it, direct Codex execution uses the built-in client.'),
   dreamingOpenVikingCli: absolute('Legacy Dreaming configuration. Move this value to dsh-dreaming.'),
   dreamingAutoMaintenance: s.boolean().default(false).description('Legacy Dreaming configuration. Move this value to dsh-dreaming.'),
   // Accept the retired single-project configuration when loading existing profiles.
@@ -56,7 +56,8 @@ export interface Machine {
   memoryVaultPath?: string
   dingTalkMemoryPull?: boolean
   codexProjectPaths?: string[]
-  codexExecutor?: { node: string; launcher: string; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
+  /** Direct Codex execution; `external` names an external Codex Bridge MCP server, otherwise the built-in client is used. */
+  codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>
@@ -79,8 +80,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
     ...(memoryVaultPath ? { memoryVaultPath } : {}),
-    ...(codexBridgeLauncher && codexBridgeNode && codexProjectPaths?.length && dingTalkProfile
-      ? { codexExecutor: { node: codexBridgeNode, launcher: codexBridgeLauncher, workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile } } : {}),
+    ...(codexProjectPaths?.length && dingTalkProfile ? { codexExecutor: { workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile,
+      ...(codexBridgeLauncher && codexBridgeNode ? { external: { node: codexBridgeNode, launcher: codexBridgeLauncher } } : {}) } } : {}),
     promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
