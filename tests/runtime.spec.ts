@@ -30,6 +30,8 @@ import { preview, readable } from '../src/app/views/text.ts'
 import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
 import * as codexActivity from '../src/executor/codex-activity.ts'
+import * as codexThreadLog from '../src/executor/codex-thread-log.ts'
+import { codexTicket } from '../src/executor/codex-executor.ts'
 
 let runtime: Runtime
 let directory: string
@@ -644,7 +646,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string): Prom
       result(id, { content: [], structuredContent: value })
     }
   `)
-  await restart({ ...machine, codexExecutor: { external: { node: process.execPath, launcher }, workspaces: [root],
+  await restart({ ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
   return workspace
@@ -768,7 +770,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
   const conversationNote = (conversationId: string) =>
     join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
-  const machine = { memoryVaultPath: vault, codexExecutor: { external: { node: process.execPath, launcher }, workspaces: [codingRoot],
+  const machine = { memoryVaultPath: vault, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [codingRoot],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:codex-executor' } }
   await restart(machine)
   await runtime.ready
@@ -1224,6 +1226,40 @@ describe('DingTalk with direct Codex execution', () => {
     expect((await api('POST', `mate/tickets/${ticketId}/wait-longer`, { updatedAtMs: 1 })).status).toBe(400)
   })
 
+  it('holds a note for the Codex chat while the operator works in it there, without sending it', async () => {
+    const workspace = await startDirect({}, '已核对测试日志。')
+    const ticketId = await acceptDirect(workspace)
+    await runtime.idle()
+    const turns = vi.spyOn(codexThreadLog, 'localCodexThreadTurns').mockResolvedValue([
+      { id: 'operator-turn', by: 'operator', startedAt: Date.now(), status: 'running', text: '再看一下日志', items: [] }])
+    const before = readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8').trim().split('\n').length
+    runtime.engine.note(ticketId, '同事补充：测试环境 MQ 地址已改回公网。')
+    await runtime.idle()
+    expect(turns).toHaveBeenCalled()
+    expect(readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(before)
+    expect(runtime.store.tickets.get(ticketId)?.undelivered).toHaveLength(1)
+    expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
+  })
+
+  it('completes a ticket from what the operator finished in its Codex chat once they stop working there', async () => {
+    const workspace = await startDirect({}, '已提交改动。')
+    const ticketId = await acceptDirect(workspace, dingTalkMessage('run-tests', { text: '运行 `pnpm test`' }))
+    await runtime.idle()
+    await runtime.effects.idle('codex-acceptance')
+    expect(runtime.store.tickets.get(ticketId)?.assignments.at(-1)?.report?.summary).toMatch(/^待人工验收/)
+    const minute = 60_000, now = Date.now()
+    vi.spyOn(codexHistory, 'localCodexTerminalTurn').mockResolvedValue({ status: 'completed', items: [] })
+    vi.spyOn(codexThreadLog, 'localCodexThreadTurns').mockResolvedValue([
+      { id: 'turn-0', by: 'dsh', startedAt: now - 20 * minute, endedAt: now - 19 * minute, status: 'completed', items: [] },
+      { id: 'operator-turn', by: 'operator', startedAt: now - 15 * minute, endedAt: now - 12 * minute, status: 'completed',
+        text: '跑一下测试', final: '测试通过。', items: [{ type: 'CommandExecution', id: 'cmd-1', command: 'pnpm test', status: 'completed',
+          exit_code: 0, aggregated_output: 'Tests  3 passed (3)' }] }])
+    await (runtime.executor as unknown as { watchOperator(): Promise<void> }).watchOperator()
+    await runtime.effects.idle('codex-acceptance')
+    expect(runtime.store.tickets.get(ticketId)?.ended).toMatchObject({ outcome: 'completed' })
+    expect(codexTicket(runtime.store, runtime.store.tickets.get(ticketId)!)?.state).toBe('completed')
+  })
+
   it('records a question for the requester as needing an answer, and drops it once a later turn reports', async () => {
     const final = '已读完文档，对照 Billing 代码有两个接入目标。\nDSH_QUESTION {"question":"本期只接上游账单对账，还是也接模型渠道？"}'
     const workspace = await startDirect({}, final)
@@ -1352,21 +1388,29 @@ describe('DingTalk with direct Codex execution', () => {
     expect(note && 'text' in note ? note.text : '').toContain('按月聚合，内层嵌套日佣金 list')
   })
 
-  it('refuses a ticket for what the operator wrote to someone else, and keeps manual decisions out of system problems', async () => {
-    const workspace = await startDirect()
+  it('filters the operator’s outbound direct messages before intake and preserves incoming and self-chat requests', async () => {
+    await startDirect()
     // The operator's self-chat is the one their notices land in; they are its only writer.
     const self = dingTalkMessage('self-request', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })
     expect(runtime.receiveDingTalk(self)).toBe('stored')
     runtime.store.set(sentNotice('notice-x'), { ticketId: 'none', conversationId: 'self-chat' })
     const elsewhere = dingTalkMessage('to-colleague', { addressed: 'direct', conversationId: 'colleague-chat', senderId: 'operator-me',
       text: '就类似回客那种吧，按月聚合，里面有个 list' })
-    expect(runtime.receiveDingTalk(elsewhere)).toBe('stored')
+    const reply = dingTalkMessage('from-colleague', { addressed: 'direct', conversationId: 'colleague-chat', senderId: 'colleague',
+      replyToMessageId: elsewhere.messageId })
+    const selfAfterNotice = dingTalkMessage('self-after-notice', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })
+    expect(runtime.receiveDingTalk(elsewhere)).toBe('filtered')
+    expect(runtime.receiveDingTalk(reply)).toBe('stored')
+    expect(runtime.receiveDingTalk(selfAfterNotice)).toBe('stored')
     await runtime.idle()
     const elsewhereId = key('dingtalk', 'colleague-chat', 'to-colleague')
-    expect(deliveries.mock.calls.some(([delivery]) => delivery.text.includes(elsewhereId) && delivery.text.includes('operator_wrote_to_someone_else'))).toBe(true)
-    await expect(route({ kind: 'accept', trigger_id: elsewhereId, codex_workspace: workspace, title: '佣金列表',
-      acknowledgement: '开始做。' })).rejects.toThrow('not a request to you')
-    await route({ kind: 'manual', trigger_id: elsewhereId, reason: '缺少服务归属' })
+    expect(runtime.store.triggers.get(elsewhereId)).toBeUndefined()
+    const cards = deliveries.mock.calls.map(([delivery]) => JSON.parse(delivery.text))
+    expect(cards).toEqual(expect.arrayContaining([reply, selfAfterNotice].map(event => expect.objectContaining({
+      trigger_id: key('dingtalk', event.conversationId, event.messageId),
+    }))))
+    expect(cards).not.toContainEqual(expect.objectContaining({ trigger_id: elsewhereId }))
+    await route({ kind: 'manual', trigger_id: key('dingtalk', reply.conversationId, reply.messageId), reason: '缺少服务归属' })
     const overview = (await api('GET', 'overview')).body as { problems: { kind: string }[] }
     expect(overview.problems.filter(problem => problem.kind === 'eval-unavailable')).toEqual([])
     expect(runtime.health.evals?.state).toBe('ready')

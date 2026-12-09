@@ -45,6 +45,11 @@ export function operatorChat(store: Pick<Store, 'db'>): { selfChat?: string; ope
     AND value ->> '$.meta.conversationId' = ? LIMIT 1`).get(selfChat)
   return { selfChat, ...(typeof writer?.id === 'string' ? { operator: writer.id } : {}) }
 }
+
+export function isOperatorDirectToOthers({ selfChat, operator }: ReturnType<typeof operatorChat>,
+  conversationId: string, senderId: string): boolean {
+  return !!selfChat && operator === senderId && conversationId !== selfChat
+}
 const noticeId = (ticketId: string, kind: NoticeKind, key: string) =>
   createHash('sha256').update(ticketId).update('\0').update(kind).update('\0').update(key).digest('hex').slice(0, 32)
 
@@ -143,6 +148,8 @@ export function dingTalkNotices(host: {
   authorized(ticket: Ticket): boolean
   paused(): boolean
   lifetime: AbortSignal
+  /** Whether the operator is working in the ticket's Codex chat right now, where they already see what needs them. */
+  operatorActive?(ticket: Ticket): boolean
 }): (ticket: Ticket, kind: NoticeKind) => void {
   const { store, effects, dws: config } = host
   const operator = config.profile.split(':')[1]
@@ -168,6 +175,7 @@ export function dingTalkNotices(host: {
     if (!ticket || !host.authorized(ticket) || keyOf(store, ticket, kind) !== key) { store.set(receipt(id), { state: 'skipped' }); return }
     if (!operator) { store.set(receipt(id), { state: 'skipped' }); return }
     if (host.paused() || host.lifetime.aborted) throw new Later('DingTalk notices are paused.')
+    if (!previous && kind === 'attention' && host.operatorActive?.(ticket)) { store.set(receipt(id), { state: 'skipped' }); return }
     let taskId = previous?.state === 'sending' ? previous.taskId : undefined
     if (!taskId) {
       const self = selfChat()

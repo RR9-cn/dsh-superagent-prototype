@@ -57,7 +57,9 @@ export interface Machine {
   dingTalkMemoryPull?: boolean
   codexProjectPaths?: string[]
   /** Direct Codex execution; `external` names an external Codex Bridge MCP server, otherwise the built-in client is used. */
-  codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string }
+  codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string
+    /** How long new inputs must stop arriving before they go to Codex together; not configurable, tests shorten it. */
+    inputQuietMs?: number }
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
   admissionContextTimeoutMs: Volatile<number>

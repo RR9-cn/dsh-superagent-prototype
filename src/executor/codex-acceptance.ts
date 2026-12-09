@@ -8,6 +8,8 @@ export interface AcceptanceRequest {
   requests: { id: string; text: string }[]
   result: string
   evidence: AcceptanceEvidence[]
+  /** What the operator typed in the ticket's Codex chat after it started, oldest first; later instructions refine the requests. */
+  operator?: { id: string; at: string; text: string }[]
 }
 
 const commandText = z.union([z.string(), z.array(z.string()).min(1)]).transform(value => {
@@ -22,7 +24,7 @@ const query = z.object({ id: z.string(), tool: z.string(), status: z.literal('co
   readOnlyHint: z.literal(true), result: z.object({ content: z.array(z.unknown()),
     isError: z.boolean().optional() }) })
 
-export function acceptanceEvidence(items: readonly unknown[]): AcceptanceEvidence[] {
+export function acceptanceEvidence(items: readonly unknown[], max = 16): AcceptanceEvidence[] {
   const results = new Map<string, AcceptanceEvidence>()
   for (const raw of items) {
     if (!raw || typeof raw !== 'object') continue
@@ -43,8 +45,32 @@ export function acceptanceEvidence(items: readonly unknown[]): AcceptanceEvidenc
       if (output) results.set(record.id, { id: record.id, tool: record.tool, output })
     }
   }
-  return [...results.values()].slice(-16)
+  return [...results.values()].slice(-max)
 }
+
+/**
+ * Up to `max` tool records from the turns of a whole chat, oldest first. Each turn gives its latest record in turn, newest
+ * turn first, so a long later turn cannot crowd out an earlier one's commit, push or deployment.
+ */
+export function chatEvidence(turns: readonly (readonly unknown[])[], max = 24): AcceptanceEvidence[] {
+  const lists = turns.map(items => acceptanceEvidence(items, 200))
+  // Within a turn, records that change or verify the delivered state come first, newest first, then the rest.
+  const order = lists.map(list => {
+    const newest = list.map((_, index) => index).reverse()
+    return [...newest.filter(index => MILESTONE.test(list[index]!.command ?? '')), ...newest.filter(index => !MILESTONE.test(list[index]!.command ?? ''))]
+  })
+  const chosen = lists.map(() => new Set<number>())
+  let total = 0
+  while (total < max && order.some((indexes, turn) => chosen[turn]!.size < indexes.length)) {
+    for (let turn = lists.length - 1; turn >= 0 && total < max; turn--) {
+      const next = order[turn]![chosen[turn]!.size]
+      if (next !== undefined) { chosen[turn]!.add(next); total++ }
+    }
+  }
+  return lists.flatMap((list, turn) => list.filter((_, index) => chosen[turn]!.has(index)))
+}
+/** Commands that change or verify what was delivered: commits and pushes, deployments, and test runners. */
+const MILESTONE = /\bgit\b[\s'",]+(?:push|commit|merge)\b|\bgit push\b|refs\/heads\/|jenkins|kubectl|\bdeploy|\b(?:pnpm|npm|yarn|gradlew|mvn|pytest|cargo test|go test)\b/i
 
 const citation = z.object({ requestId: z.string(), requirement: z.string().trim().min(2).max(240),
   evidenceId: z.string(), quote: z.string().trim().max(500) }).strict()

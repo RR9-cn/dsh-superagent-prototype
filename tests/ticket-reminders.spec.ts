@@ -80,6 +80,22 @@ it('reminds once after four unchanged hours, and again only after the waiting st
   await effects.drain()
 })
 
+it('counts the four hours from the operator\'s last turn in the ticket\'s Codex chat when it is later', async () => {
+  waiting()
+  const effects = new Effects(store, new HealthBoard(), () => clock)
+  const remind = vi.fn<(ticket: Ticket, key: string) => void>()
+  const operatorAt = Date.parse(at) + 2 * HOUR
+  ticketReminders({ store, effects, paused: () => false, remind, now: () => clock, operatorAt: () => operatorAt })
+  effects.start()
+  clock += REMINDER_AFTER_MS + 60_000
+  await effects.idle()
+  expect(remind).not.toHaveBeenCalled()
+  clock = operatorAt + REMINDER_AFTER_MS
+  await effects.idle()
+  expect(remind).toHaveBeenCalledTimes(1)
+  await effects.drain()
+})
+
 it('holds reminders overnight and while processing is paused', async () => {
   waiting('ticket-1', { updatedAt: '2026-12-07T10:00:00.000Z' })
   const { effects, remind } = start()

@@ -18,11 +18,13 @@ export const ticketReminder = family<{ key: string; at: string }>('ticket-remind
  * What a reminder would be about and when it falls due: a person stage left unchanged four hours, or the time an awaited
  * reply was promised by, a day after the wait began without one. Any change to the ticket or its due starts a new state.
  */
-export function reminderState(store: Pick<Store, 'get'>, ticket: Ticket): { key: string; due: number; overdue: boolean } | undefined {
+export function reminderState(store: Pick<Store, 'get'>, ticket: Ticket, operatorAt?: number): { key: string; due: number; overdue: boolean } | undefined {
   if (ticket.ended || ticket.executionTarget !== 'codex') return undefined
   const stage = ticketStage(ticket)
   if (stage.stage === 'person') {
-    return { key: `${stage.action}:${ticket.updatedAt}`, due: Date.parse(ticket.updatedAt) + REMINDER_AFTER_MS, overdue: false }
+    // The operator working in the ticket's Codex chat is attention too: the four hours count from their last turn there.
+    const since = Math.max(Date.parse(ticket.updatedAt), operatorAt ?? 0)
+    return { key: `${stage.action}:${ticket.updatedAt}`, due: since + REMINDER_AFTER_MS, overdue: false }
   }
   const waiting = stage.stage === 'idle' ? currentWaiting(store, ticket) : undefined
   if (!waiting) return undefined
@@ -58,6 +60,8 @@ export function ticketReminders(host: {
   paused(): boolean
   /** Called inside the transaction that records the reminder. */
   remind(ticket: Ticket, key: string): void
+  /** When the operator last worked in the ticket's Codex chat. */
+  operatorAt?(ticket: Ticket): number | undefined
   now?(): number
 }): void {
   const { store, effects } = host
@@ -70,7 +74,7 @@ export function ticketReminders(host: {
     let next = Infinity
     store.atomic(() => {
       for (const ticket of store.tickets.open()) {
-        const state = reminderState(store, ticket)
+        const state = reminderState(store, ticket, host.operatorAt?.(ticket))
         if (!state || store.get(ticketReminder(ticket.id))?.key === state.key) continue
         const { key, due } = state
         if (due > time) { next = Math.min(next, due); continue }

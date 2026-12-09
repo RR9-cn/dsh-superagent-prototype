@@ -174,7 +174,8 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
 | `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the built-in Codex Desktop client, or a configured external Bridge, and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
 | `codex-relay-check` | CodexConnection | Asks Codex Desktop through its relay whether it answers and keeps the result for the overview | 1 | Every five minutes |
-| `codex-acceptance` | CodexExecutor | Checks a finished turn against its own native evidence and records the acceptance result | 1, none while paused | Retries transient failures with backoff |
+| `codex-acceptance` | CodexExecutor | Checks a finished turn's result against the tool records of every turn of the ticket's chat since it started, with what the operator typed there, and records the acceptance result; a second check after the operator's own work only completes the ticket | 1, none while paused | Retries transient failures with backoff |
+| `codex-operator-watch` | CodexExecutor | Records when the operator last worked in each open ticket's chat, and queues a second acceptance once they stop for ten minutes on a ticket waiting for review | 1, none while paused | Every two minutes |
 | `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
 | `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
 | `ticket-reminders` | Ticket reminders | Records one reminder for a Codex Ticket that waited for a person four hours without a change, or whose awaited reply is overdue, and queues its Gmail reminder | 1, none while paused | Checks every five minutes from 09:00 to 21:00 Beijing time |
@@ -362,6 +363,7 @@ The app still has a few channel-specific integrations:
 | `src/executor/codex-executor.ts` | Direct Codex ticket dispatch, durable execution binding and turn verification |
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
 | `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
+| `src/executor/codex-thread-log.ts` | The turns of one Codex chat from its rollout: who started each (the operator's composer or an app tool such as DSH), what the operator typed, tool records and end state |
 | `src/infra/repository.ts` | Bounded assessment reads from the committed HEAD of the configured local Git worktree |
 | `src/infra/pilot-cli.ts` | Bounded DingTalk DWS CLI subprocess calls |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`, `lark` as the bot, and local `git`. `CliError` carries the code a command's output reports and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -418,6 +420,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | --- | --- |
 | `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
+| `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
 | `tests/codex-connection.spec.ts` | Reading and rewriting the relay's entry in Codex's `config.toml`, and the built-in client's calls, workspace limit and timeout |
 | `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |

@@ -42,6 +42,7 @@ const TEXT = {
   'health.codex-acceptance': ['工单自动验收', 'Automatic ticket acceptance'],
   'health.codex-executor': ['Codex 执行与对账', 'Codex execution and reconciliation'],
   'health.codex-relay-check': ['Codex 连接检查', 'Codex connection check'],
+  'health.codex-operator-watch': ['你在 Codex 里的操作', 'Your work in Codex'],
   codexWorkspace: ['项目工作区', 'Workspace'],
   codexThread: ['Codex 会话', 'Codex chat'],
   codexTurn: ['执行轮次', 'Turn'],

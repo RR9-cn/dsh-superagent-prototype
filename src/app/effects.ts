@@ -31,7 +31,9 @@ export interface EffectPayloads {
   'codex-memory-pull': Record<string, never>
   /** Send and verify the current assignment in the bound Codex Desktop chat. */
   'codex-executor': { ticketId: string }
-  'codex-acceptance': { ticketId: string; turnId: string }
+  'codex-acceptance': { ticketId: string; turnId: string; operatorTurn?: string }
+  /** Look at the Codex chats of open tickets for the operator's own turns. */
+  'codex-operator-watch': Record<string, never>
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */

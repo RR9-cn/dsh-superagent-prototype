@@ -52,7 +52,7 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
-import { dingTalkNotices, isOwnNotice, operatorChat, sentNotice, stopRequest, type NoticeKind } from './dingtalk-notify.ts'
+import { dingTalkNotices, isOperatorDirectToOthers, isOwnNotice, operatorChat, sentNotice, stopRequest, type NoticeKind } from './dingtalk-notify.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -307,11 +307,13 @@ export class Runtime extends Service implements SourceHost {
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
       if (direct) {
         notify = this.notifyDingTalk = dingTalkNotices({ store, effects, command: pilotCommand, authorized, lifetime: this.lifetime,
+          ...(codex ? { operatorActive: (ticket: Ticket) => codex.operatorActive(ticket.id) } : {}),
           dws: { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile },
           paused: () => this.paused() || this.closing() })
       }
       if (direct) ticketReminders({ store, effects, paused: () => this.paused() || this.closing(),
-        remind: ticket => { deliverGmail(ticket, 'reminder'); notify?.(ticket, 'reminder') } })
+        remind: ticket => { deliverGmail(ticket, 'reminder'); notify?.(ticket, 'reminder') },
+        ...(codex ? { operatorAt: (ticket: Ticket) => codex.operatorActiveAt(ticket.id) } : {}) })
       if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
         paused: () => this.paused() || this.closing(), continueTicket: (ticketId, trigger) => engine.continueFromResult(ticketId, trigger) })
       if (memory && direct && machine.dingTalkMemoryPull !== false) {
@@ -578,6 +580,8 @@ export class Runtime extends Service implements SourceHost {
     const event = message && typeof message === 'object' ? message as Record<string, unknown> : undefined
     // A notice SuperAgent sent from the operator's account is never a request.
     if (typeof event?.text === 'string' && isOwnNotice(event.text)) return 'duplicate'
+    if (event?.addressed === 'direct' && typeof event.conversationId === 'string' && typeof event.senderId === 'string'
+      && isOperatorDirectToOthers(operatorChat(this.store), event.conversationId, event.senderId)) return 'filtered'
     // A reply that quotes a notice in the operator's self-chat is the operator's, who directs every ticket.
     const quoted = typeof event?.replyToMessageId === 'string' ? this.store.get(sentNotice(event.replyToMessageId)) : undefined
     const ticket = quoted && quoted.conversationId === event?.conversationId ? this.store.tickets.get(quoted.ticketId) : undefined

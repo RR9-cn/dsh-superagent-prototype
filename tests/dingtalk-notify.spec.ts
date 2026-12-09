@@ -53,10 +53,10 @@ function dws(options: { status?: () => object } = {}) {
   return { command, calls }
 }
 
-function start(command: PilotCommand) {
+function start(command: PilotCommand, operatorActive?: (ticket: Ticket) => boolean) {
   const effects = new Effects(store, new HealthBoard(), () => clock)
   const notify = dingTalkNotices({ store, effects, command, dws: { cli: 'dws', profile: 'corp:operator-user' },
-    authorized: () => true, paused: () => false, lifetime: new AbortController().signal })
+    authorized: () => true, paused: () => false, lifetime: new AbortController().signal, ...(operatorActive ? { operatorActive } : {}) })
   effects.start()
   return { effects, notify }
 }
@@ -99,6 +99,15 @@ it('sends one notice per person stage to the operator, and maps the sent message
   expect(sends()).toHaveLength(2)
   // Once the self-chat is known, a later notice quotes the ticket's latest message there, keeping one chain.
   expect(sends()[1]).toEqual(expect.arrayContaining(['+messages-reply', '--group', self, '--message-id', 'msg-1', '--ref-sender', 'operator']))
+  await effects.drain()
+})
+
+it('sends no notice for a person stage while the operator works in the ticket\'s Codex chat', async () => {
+  ticket()
+  const { command, calls } = dws()
+  const { effects } = start(command, () => true)
+  await effects.idle()
+  expect(calls.filter(args => args.includes('+messages-send') || args.includes('+messages-reply'))).toHaveLength(0)
   await effects.drain()
 })
 

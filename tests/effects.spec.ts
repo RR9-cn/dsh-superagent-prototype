@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Effects, Later } from '../src/app/effects.ts'
 import { dingTalkMemoryPull } from '../src/app/dingtalk-memory-pull.ts'
+import { sentNotice } from '../src/app/dingtalk-notify.ts'
 import type { PilotCommand } from '../src/infra/pilot-cli.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -234,6 +235,35 @@ it('pulls DingTalk into conversation memory on a five-minute schedule without cr
   await effects.idle()
   expect(command).toHaveBeenCalledTimes(2)
   expect(review).toHaveBeenCalledTimes(1)
+})
+
+it('excludes outbound direct messages from DingTalk memory and ticket review', async () => {
+  clock = Date.parse('2026-11-29T01:30:00Z')
+  const at = '2026-11-29T01:29:45Z'
+  store.set(sentNotice('notice'), { ticketId: 'ticket', conversationId: 'self' })
+  store.triggers.save({ id: 'self-trigger', source: 'dingtalk', actor: { source: 'dingtalk', id: 'operator' },
+    human: true, addressed: 'direct', threads: [], at, text: '检查工单', meta: { conversationId: 'self' } })
+  const message = (room: string, id: string, sender: string) => ({ openConversationId: room, openMessageId: id,
+    senderOpenDingTalkId: sender, createTime: at, content: '已完成验证' })
+  const command = vi.fn<PilotCommand>(async () => ({ code: 0, stderr: '', stdout: JSON.stringify({
+    success: true, paging: { hasMore: false, truncated: false }, result: { conversationMessagesList: [
+      { singleChat: true, openConversationId: 'colleague', messages: [
+        message('colleague', 'sent', 'operator'), message('colleague', 'received', 'colleague'),
+      ] },
+      { singleChat: true, openConversationId: 'self', messages: [message('self', 'self-message', 'operator')] },
+      { singleChat: false, openConversationId: 'group', messages: [message('group', 'group-message', 'operator')] },
+    ] },
+  }) }))
+  const review = vi.fn()
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review,
+    enabled: () => true, signal: new AbortController().signal, now: () => clock })
+  await effects.idle()
+  expect(store.read.dingTalkConversation('colleague', 20)).toMatchObject([{ meta: { messageId: 'received' } }])
+  expect(store.read.dingTalkConversation('self', 20)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ meta: expect.objectContaining({ messageId: 'self-message' }) }),
+  ]))
+  expect(store.read.dingTalkConversation('group', 20)).toMatchObject([{ meta: { messageId: 'group-message' } }])
+  expect(review).toHaveBeenCalledTimes(3)
 })
 
 it('pauses proactive DingTalk memory reads from 21:00 to 09:00 Beijing time', async () => {

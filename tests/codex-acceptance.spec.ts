@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { acceptanceEvidence, checkRequestedTest, validatedAcceptance, type AcceptanceDecision } from '../src/executor/codex-acceptance.ts'
+import { acceptanceEvidence, chatEvidence, checkRequestedTest, validatedAcceptance, type AcceptanceDecision } from '../src/executor/codex-acceptance.ts'
 
 const items = [
   { type: 'AgentMessage', id: 'narrative', text: '测试通过' },
@@ -32,4 +32,14 @@ it('requires verbatim, cited evidence and coverage of each supplied request', ()
   expect(validatedAcceptance(input, { ...decision, checks: decision.checks.slice(0, 1) }).outcome).toBe('uncertain')
   expect(validatedAcceptance(input, { ...decision, checks: [{ ...decision.checks[0]!, quote: 'Task 42 contains 25 entries' }] }).outcome)
     .toBe('uncertain')
+})
+
+it('reads evidence from every turn of the chat, keeping an earlier turn\'s push and deployment next to a long later turn', () => {
+  const command = (id: string, text: string) => ({ type: 'CommandExecution', id, command: text, status: 'completed', exitCode: 0,
+    aggregatedOutput: `${id} ok` })
+  const push = [command('p1', 'rg -n happywan src'), command('p2', 'git push origin feature/x'), command('p3', 'sed -n 1,20p a.java')]
+  const later = Array.from({ length: 30 }, (_, index) => command(`l${index}`, `rg -n case${index} src`))
+  const evidence = chatEvidence([push, later], 6)
+  expect(evidence.map(item => item.id)).toEqual(['p1', 'p2', 'p3', 'l27', 'l28', 'l29'])
+  expect(chatEvidence([[], push], 2).map(item => item.id)).toEqual(['p2', 'p3'])
 })
