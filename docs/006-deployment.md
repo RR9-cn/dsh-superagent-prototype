@@ -23,6 +23,8 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 - Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
 - For repository-based workers, a local Git checkout which the prepare command can use to create worktrees. Install `git-lfs` when the checkout uses Git LFS.
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
+
+Direct Codex deployments evaluate explicit DingTalk candidates in isolated sessions. These use the configured Eval model, or the main Session's current model when the setting is empty. Set `dingTalkIsolatedRouting: false` and reload the deployment to route explicit DingTalk candidates through the main Session again.
 - For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
 
 ## Optional Obsidian memory

@@ -65,7 +65,7 @@ const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason:
  * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
  */
-const RouteItemSchema = z.object({
+export const RouteItemSchema = z.object({
   kind: z.enum(['accept', 'attach', 'ignore', 'stop', 'manual', 'matter']),
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
@@ -121,7 +121,7 @@ type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | und
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
-async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>): Promise<Routed | { refused: string; open_dingtalk_work?: ReturnType<typeof openDingTalkWork>
+async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>, expectedEval?: string): Promise<Routed | { refused: string; open_dingtalk_work?: ReturnType<typeof openDingTalkWork>
     completed_dingtalk_work?: ReturnType<typeof completedDingTalkWork> }> {
   const trigger = host.store.triggers.get(item.trigger_id)
   const memorySummary = { progress: item.memory_progress?.trim(), next: item.memory_next?.trim() }
@@ -174,6 +174,9 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       if (existingThread && (!trigger.text.includes(`codex://threads/${existingThread}`)
         || !await host.codexThread?.(project.path, existingThread))) {
         return { refused: 'Continuing an existing Codex thread requires its explicit link in the original request and the same workspace.' }
+      }
+      if (expectedEval && (host.engine.candidate(item.trigger_id)?.evalId !== expectedEval || host.store.settings().paused)) {
+        return { refused: 'The assessment is no longer active.' }
       }
       const openWork = openDingTalkWork(host.store, trigger)
       const completedWork = completedDingTalkWork(host.store, trigger)
@@ -252,6 +255,17 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       })
     }
   }
+}
+
+/** Applies an isolated routing result only to the evaluation that requested it. */
+export async function applyIntakeRoute(host: MainToolsHost, triggerId: string, evalId: string, decision: Omit<RouteItem, 'trigger_id'>) {
+  if (host.engine.candidate(triggerId)?.evalId !== evalId) return { refused: 'The assessment is no longer active.' }
+  const item = RouteItemSchema.parse({ ...decision, trigger_id: triggerId })
+  const problem = invalid(item)
+  if (problem) return { refused: problem }
+  const result = await route(host, item, new Map(), evalId)
+  host.requestPass()
+  return result
 }
 /**
  * `orchestrator_route`: routing decisions for several triggers in one call, in order. Each runs as its own Engine command; one

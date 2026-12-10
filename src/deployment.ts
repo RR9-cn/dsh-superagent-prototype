@@ -17,6 +17,7 @@ export const Config = s.object({
   repositoryPath: absolute('Optional local Git worktree for read-only assessment context.'),
   memoryVaultPath: absolute('Dedicated Obsidian vault for SuperAgent short- and long-term memory.'),
   dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
+  dingTalkIsolatedRouting: s.boolean().default(true).description('Route explicit DingTalk candidates in isolated sessions. Turn off to restore main-session routing.'),
   codexBridgeNode: absolute('Node executable for an external Codex Bridge; only read together with codexBridgeLauncher.'),
   codexBridgeLauncher: absolute('Optional external Codex Bridge MCP launcher. Without it, direct Codex execution uses the built-in client.'),
   dreamingOpenVikingCli: absolute('Legacy Dreaming configuration. Move this value to dsh-dreaming.'),
@@ -55,6 +56,7 @@ export interface Machine {
   repositoryPath?: string
   memoryVaultPath?: string
   dingTalkMemoryPull?: boolean
+  dingTalkIsolatedRouting?: boolean
   codexProjectPaths?: string[]
   /** Direct Codex execution; `external` names an external Codex Bridge MCP server, otherwise the built-in client is used. */
   codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string
@@ -74,12 +76,13 @@ const MOVED: Record<string, string> = {
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
-  const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+  const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, dingTalkIsolatedRouting, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
     codexProjectPaths, dingTalkCli, dingTalkProfile } = config
   if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
     throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
   }
   return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
+    ...(dingTalkIsolatedRouting === false ? { dingTalkIsolatedRouting } : {}),
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
     ...(memoryVaultPath ? { memoryVaultPath } : {}),
     ...(codexProjectPaths?.length && dingTalkProfile ? { codexExecutor: { workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile,

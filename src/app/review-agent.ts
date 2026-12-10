@@ -14,6 +14,7 @@ import { AcceptanceDecision, type AcceptanceRequest } from '../executor/codex-ac
 import { MatterReviewResult, type MatterReview } from './matter-memory.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { initializeRoleModel } from './role-models.ts'
+import { INTAKE_TOOL, IntakeReviewSchema, intakeInstructions, type IntakeReview } from './intake-review.ts'
 
 
 export const REVIEW_PRESET = 'dsh-superagent-review'
@@ -120,6 +121,7 @@ export class ReviewAgent {
 
   private toolFor(agent: Agent): string {
     if (agent.id.startsWith(`${this.prefix}acceptance-`)) return ACCEPTANCE_TOOL
+    if (agent.id.startsWith(`${this.prefix}intake-`)) return INTAKE_TOOL
     return MATTER_TOOL
   }
 
@@ -137,7 +139,8 @@ export class ReviewAgent {
     const tool = this.toolFor(agent)
     const matter = tool === MATTER_TOOL
     const acceptance = tool === ACCEPTANCE_TOOL
-    const schema = acceptance ? AcceptanceDecision : MatterReviewResult
+    const intake = tool === INTAKE_TOOL
+    const schema = intake ? z.object({ decision: IntakeReviewSchema }).strict() : acceptance ? AcceptanceDecision : MatterReviewResult
     try {
       binding.dispose.push(agent.ctx.tools.restrict({ allow: [] }))
       binding.dispose.push(agent.ctx.tools.guard(execution => execution.name === tool && execution.agent === agent
@@ -158,7 +161,7 @@ export class ReviewAgent {
           return { accepted: true }
         } }))
       binding.dispose.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-review', order: 9999, interpolate: false,
-        complete: true, text: () => acceptance ? acceptanceInstructions : matterInstructions }))
+        complete: true, text: () => intake ? intakeInstructions : acceptance ? acceptanceInstructions : matterInstructions }))
       binding.dispose.push(agent.ctx.on('agent/pre-step', async ({ turn, messages }, next) => {
         if (this.lifetime.aborted || !this.submissions.has(agent.id)) return { kind: 'reject' }
         const decision = await next()
@@ -167,7 +170,7 @@ export class ReviewAgent {
         // Only the plugin's frozen input enters the dedicated session.
         if (binding.turn === turn) {
           if (binding.submitted) return { kind: 'reject' }
-          if ((acceptance || matter) && (binding.steps ?? 1) >= (acceptance ? 1 : 3)) return { kind: 'reject' }
+          if ((binding.steps ?? 1) >= (matter ? 3 : 1)) return { kind: 'reject' }
           binding.steps = (binding.steps ?? 1) + 1
           return { ...decision, messages: [] }
         }
@@ -199,10 +202,14 @@ export class ReviewAgent {
     return this.decide('acceptance', model, input, '工单 · 自动验收', value => AcceptanceDecision.parse(value))
   }
 
-  private async decide<T>(kind: 'matters' | 'acceptance', model: RoleModel | null, input: object, title: string,
+  reviewIntake(model: RoleModel | null, input: object): Promise<IntakeReview> {
+    return this.decide('intake', model, input, '钉钉 · 接单研判', value => z.object({ decision: IntakeReviewSchema }).parse(value).decision)
+  }
+
+  private async decide<T>(kind: 'matters' | 'acceptance' | 'intake', model: RoleModel | null, input: object, title: string,
     parse: (value: unknown) => T): Promise<T> {
     const id = `${this.prefix}${kind}-${randomUUID()}`
-    const deadline = Date.now() + (kind === 'acceptance' ? 35_000 : 120_000)
+    const deadline = Date.now() + (kind === 'matters' ? 120_000 : 35_000)
     let result: T | undefined
     try {
       while (Date.now() < deadline) {
@@ -212,7 +219,8 @@ export class ReviewAgent {
         await wait(500, undefined, { signal: this.lifetime })
         if (result !== undefined) return result
       }
-      throw new Error(kind === 'acceptance' ? 'DSH did not return a ticket acceptance decision' : 'The independent matter session did not return a verified result')
+      throw new Error(kind === 'intake' ? 'DSH did not return a routing decision'
+        : kind === 'acceptance' ? 'DSH did not return a ticket acceptance decision' : 'The independent matter session did not return a verified result')
     } finally { this.cancel(id) }
   }
 

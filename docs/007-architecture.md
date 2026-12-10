@@ -171,7 +171,7 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
-| `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
+| `assessment` | MasterAssessor | Routes explicit DingTalk candidates through an isolated review by default. Delivers other candidate cards to the main Session. Reports delivery to the Engine to start the deadline | 4, none while paused | 2 s doubling to 60 s |
 | `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the built-in Codex Desktop client, or a configured external Bridge, and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
 | `codex-relay-check` | CodexConnection | Asks Codex Desktop through its relay whether it answers and keeps the result for the overview | 1 | Every five minutes |
 | `codex-acceptance` | CodexExecutor | Checks a finished turn's result against the tool records of every turn of the ticket's chat since it started, with what the operator typed there, and records the acceptance result; a second check after the operator's own work only completes the ticket | 1, none while paused | Retries transient failures with backoff |
@@ -334,7 +334,8 @@ The app still has a few channel-specific integrations:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
-| `src/app/review-agent.ts` | Runs isolated model sessions for matter review and Codex ticket acceptance |
+| `src/app/review-agent.ts` | Runs isolated model sessions for DingTalk routing, matter review and Codex ticket acceptance |
+| `src/app/intake-review.ts` | Defines the isolated DingTalk decision and searches bounded committed documentation in authorized workspaces |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |

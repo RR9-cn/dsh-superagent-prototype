@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, UserError, key, latestAssignment, ticketStage, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, UserError, key, latestAssignment, ticketStage, type Candidate, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { RoleModelSchema, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -36,11 +36,12 @@ import { CodexConnection } from './codex-connection.ts'
 import { Effects, PollAgain } from './effects.ts'
 import { pilotCommand } from '../infra/pilot-cli.ts'
 import { ReviewAgent } from './review-agent.ts'
+import { intakeWorkspaces } from './intake-review.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { publishMateEndpoint } from './mate.ts'
 import type { LinkTarget } from './views/records.ts'
-import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
+import { candidateCard, candidateTrigger, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { retireSources } from './retired-sources.ts'
 import { HealthBoard } from '../infra/health.ts'
@@ -60,7 +61,7 @@ import { Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
-import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { applyIntakeRoute, mainTools, type MainToolsHost } from './tools/main.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -201,8 +202,14 @@ export class Runtime extends Service implements SourceHost {
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'),
+        isolated: async (candidate, card) => {
+          if (machine.dingTalkIsolatedRouting === false || !machine.codexExecutor || candidate.strength !== 'explicit'
+            || candidateTrigger(candidate).source !== DINGTALK) return false
+          await this.routeDingTalkCandidate(candidate, card)
+          return true
+        },
         candidateCard: async candidate => {
-          const trigger = candidate.triggers.at(-1)!
+          const trigger = candidateTrigger(candidate)
           const meta = this.dingTalk && pilotTrigger(trigger, this.dingTalk.scope)
           const context = meta && await this.dingTalkConversationContext(trigger, meta, this.lifetime)
           return candidateCard(links, candidate, context)
@@ -619,6 +626,43 @@ export class Runtime extends Service implements SourceHost {
       throw new Error('DingTalk routing requires an active, admitted candidate in the configured conversation.')
     }
     return { trigger, meta }
+  }
+  private async routeDingTalkCandidate(candidate: Candidate, card: Record<string, unknown>) {
+    const { id } = candidateTrigger(candidate)
+    const { evalId } = candidate
+    const live = () => this.engine.candidate(id)?.evalId === evalId
+    if (this.paused() || this.closing() || !live()) return
+    this.engine.candidateDelivered(evalId)
+    const master = this.ctx.agents.get(this.masterId as SessionId)?.session.requestHeader()?.config
+    const inherited = RoleModelSchema.safeParse({ provider: master?.provider, model: master?.model,
+      reasoningEffort: master?.reasoningEffort }).data
+    const model = this.store.settings().eval.model ?? inherited ?? null
+    const { next_action: _mainSessionInstructions, ...evidence } = card
+    const input = { candidate: evidence, workspaces: null }
+    try {
+      let route = await this.reviewAgent.reviewIntake(model, input)
+      if (!live() || this.closing() || this.paused()) return
+      let workspaces: Awaited<ReturnType<typeof intakeWorkspaces>> = []
+      if (route.kind === 'find_workspace') {
+        const catalog = await this.toolHost.codexProjects!(id)
+        workspaces = await intakeWorkspaces(catalog, route.search_terms, this.lifetime)
+        if (!live() || this.closing() || this.paused()) return
+        route = await this.reviewAgent.reviewIntake(model, { ...input, workspaces })
+      }
+      if (!live() || this.closing() || this.paused()) return
+      const selected = route.kind === 'accept' ? route.codex_workspace : undefined
+      if (route.kind === 'find_workspace' || (route.kind === 'accept' && !workspaces.some(project => project.path === selected))) {
+        route = { kind: 'manual', reason: '未能从已授权且登记的项目中核实本次请求的工作区。' }
+      }
+      const result = await applyIntakeRoute(this.toolHost, id, evalId, route)
+      if ('refused' in result && live() && !this.paused()) {
+        this.engine.decide(id, { kind: 'unavailable', evalId, reason: result.refused, audit: { manual: true } })
+      }
+    } catch (error) {
+      if (live() && !this.paused() && !this.closing()) {
+        this.engine.decide(id, { kind: 'unavailable', evalId, reason: (error instanceof Error ? error.message : String(error)).slice(0, 400) })
+      }
+    } finally { this.passes.request() }
   }
   /** Read the conversation across issue threads before the candidate reaches the main Session. */
   private async dingTalkConversationContext(trigger: Trigger, room: DingTalkMeta, signal: AbortSignal) {

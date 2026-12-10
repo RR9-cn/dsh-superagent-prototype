@@ -66,7 +66,7 @@ function dingTalkDrafts(host: LinkHost, trigger: Trigger) {
 }
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate, conversationContext?: object) {
-  const primary = candidate.triggers.at(-1)!
+  const primary = candidateTrigger(candidate)
   const settings = host.store.settings()
   const delivered = host.store.triggers.disposition(primary.id)?.fanout ?? []
   const dingTalk = primary.source === DINGTALK
@@ -81,12 +81,17 @@ export async function candidateCard(host: LinkHost, candidate: Candidate, conver
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
-    ...(dingTalk ? { open_dingtalk_work: openDingTalkWork(host.store, primary),
+    ...(dingTalk ? { addressed: primary.addressed, open_dingtalk_work: openDingTalkWork(host.store, primary),
       completed_dingtalk_work: completedDingTalkWork(host.store, primary), ...dingTalkDrafts(host, primary) } : {}),
-    ...(conversationContext ? { dingtalk_context: conversationContext, addressed: primary.addressed } : {}),
+    ...(conversationContext ? { dingtalk_context: conversationContext } : {}),
     ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
     next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
       : dingTalk ? 'Use dingtalk_context to interpret the message before routing, especially short follow-ups. Check its verified quote and preceding messages for the same incident, then compare with open_dingtalk_work, completed_dingtalk_work and open_matters. Use orchestrator_dingtalk_context if you need to refresh the context. Attach a verified continuation. If it aligns a future task, use matter. If a plausible request remains unclear after reading context, use manual and name what is missing. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
+}
+
+/** Use the trigger that supplied this evaluation's authority, including when a weaker message arrived later. */
+export function candidateTrigger(candidate: Candidate): Trigger {
+  return candidate.triggers.find(trigger => trigger.id === candidate.thread.evaluating?.primary) ?? candidate.triggers.at(-1)!
 }

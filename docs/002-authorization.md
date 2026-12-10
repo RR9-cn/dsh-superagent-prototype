@@ -84,7 +84,9 @@ An automated reviewer using an ordinary account counts as a person to the host. 
 
 ## Routing candidates
 
-The main Session routes explicit candidates with `orchestrator_route`. One call can contain several accept, attach, stop or ignore decisions. Each item is processed independently: a refused item or a missing field does not prevent the others from running.
+Explicit DingTalk candidates on direct Codex deployments use isolated review sessions by default. The first review receives the source facts, message context and related work for that evaluation. If it needs a workspace, the host supplies the authorized project catalog and committed documentation matches for bounded search terms. The reviewer returns a structured route, which the host checks using the same routing rules as `orchestrator_route`. An evaluation that has expired or been replaced cannot apply a late result.
+
+The main Session can route explicit candidates with `orchestrator_route`. One call can contain several accept, attach, stop or ignore decisions. Each item is processed independently, so a refused item or a missing field does not prevent the others from running.
 
 An inferred candidate normally needs a full assessment. There is one shortcut: if its card clearly touches no enabled rule, such as plain chat or unrelated discussion, the main Session may ignore it directly. The Decision records `ignoredFromCard` to distinguish this from a rule assessment. The main Session reads the enabled rules in its Policy prompt section.
 
@@ -148,7 +150,7 @@ If revalidation fails, the Ticket stays ended and takes none of its waiting mess
 
 ## When Eval does not finish
 
-The time limit starts when the candidate reaches the main Session. Time spent waiting for delivery does not count, and an undelivered candidate never expires.
+The time limit starts when an isolated review begins or the candidate reaches the main Session. Time spent waiting for delivery does not count, and an undelivered candidate never expires.
 
 An expired Eval queues its Triggers for another attempt. After two consecutive retries, the third expiry records `unavailable`. An assessment failure also records `unavailable`; a later Trigger can start a new Eval. A Policy change or a decision made against an outdated Policy records `unavailable` and immediately queues the batch under the current version.
 

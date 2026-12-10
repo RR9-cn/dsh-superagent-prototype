@@ -61,6 +61,7 @@ export interface AssessorHost {
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
+  isolated?(candidate: Candidate, card: Record<string, unknown>): Promise<boolean>
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -98,6 +99,7 @@ export class MasterAssessor implements Assessor {
       if (candidate?.evalId !== evalId) return
       const card = await this.host.candidateCard(candidate)
       if (this.host.engine.candidate(triggerId)?.evalId !== evalId) return
+      if (await this.host.isolated?.(candidate, card)) return
       await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...card }))
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })

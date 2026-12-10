@@ -85,6 +85,6 @@
       config:
         id: dsh-superagent-review
         name: dsh-superagent 复核
-        description: 事项复核和工单验收专用。
+        description: 接单研判、事项复核和工单验收专用。
         order: 92
         plugins: []

@@ -646,7 +646,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string): Prom
       result(id, { content: [], structuredContent: value })
     }
   `)
-  await restart({ ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
+  await restart({ dingTalkIsolatedRouting: false, ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
   return workspace
@@ -770,7 +770,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
   const conversationNote = (conversationId: string) =>
     join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
-  const machine = { memoryVaultPath: vault, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [codingRoot],
+  const machine = { memoryVaultPath: vault, dingTalkIsolatedRouting: false, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [codingRoot],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:codex-executor' } }
   await restart(machine)
   await runtime.ready
@@ -1129,6 +1129,46 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
 })
 
 describe('DingTalk with direct Codex execution', () => {
+  it('routes each admitted request in isolation and checks the workspace before accepting it', async () => {
+    const workspace = await startDirect({ dingTalkIsolatedRouting: true })
+    const model = { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' }
+    vi.spyOn(agents.get(runtime.masterId)!.session, 'requestHeader').mockReturnValue({ config: { ...model, extraRequestField: true } })
+    const review = vi.spyOn(ReviewAgent.prototype, 'reviewIntake')
+      .mockResolvedValueOnce({ kind: 'ignore', reason: '仅告知维护时段。' })
+      .mockResolvedValueOnce({ kind: 'find_workspace', search_terms: ['导出'] })
+      .mockResolvedValueOnce({ kind: 'accept', title: '修复导出空白页', acknowledgement: '我会修复导出时出现的空白页。',
+        codex_workspace: workspace, reviewed_ticket_ids: [], reason: '这是一个独立的导出缺陷。' })
+    const notice = dingTalkMessage('isolated-notice', { text: '今晚八点维护，只是通知一下。' })
+    const request = dingTalkMessage('isolated-change', { text: '帮我修一下报表导出时出现的空白页。' })
+    expect(runtime.receiveDingTalk(notice)).toBe('stored')
+    await runtime.idle()
+    expect(runtime.receiveDingTalk(request)).toBe('stored')
+    await runtime.idle()
+
+    expect(review).toHaveBeenCalledTimes(3)
+    expect(review.mock.calls.map(([selected]) => selected)).toEqual([model, model, model])
+    expect(review.mock.calls[1]![1]).toMatchObject({ workspaces: null, candidate: { text: request.text, strength: 'explicit', addressed: 'mention' } })
+    expect(review.mock.calls[2]![1]).toMatchObject({ workspaces: [{ path: workspace }] })
+    expect(review.mock.calls[1]![1]).not.toHaveProperty('previous_decisions')
+    expect(deliveries.mock.calls.some(([delivery]) => delivery.text.startsWith('{"kind":"candidate"'))).toBe(false)
+    expect(runtime.store.tickets.open().map(ticket => ticket.origin.triggerId)).toEqual([key('dingtalk', request.conversationId, request.messageId)])
+  })
+
+  it('records a missing workspace without accepting an unverified model selection', async () => {
+    await startDirect({ dingTalkIsolatedRouting: true })
+    vi.spyOn(ReviewAgent.prototype, 'reviewIntake')
+      .mockResolvedValueOnce({ kind: 'find_workspace', search_terms: ['发票'] })
+      .mockResolvedValueOnce({ kind: 'accept', title: '核查发票状态', acknowledgement: '我会查询发票状态。',
+        codex_workspace: '/unregistered', reviewed_ticket_ids: [], reason: '这是新的查询。' })
+    const request = dingTalkMessage('isolated-missing-project', { text: '查一下 I1234 发票为什么没提交。' })
+    expect(runtime.receiveDingTalk(request)).toBe('stored')
+    await runtime.idle()
+    const triggerId = key('dingtalk', request.conversationId, request.messageId)
+    const decision = runtime.store.triggers.disposition(triggerId)?.decisionId
+    expect(decision && runtime.store.decisions.get(decision)).toMatchObject({ kind: 'unavailable', audit: { manual: true } })
+    expect(runtime.store.tickets.open()).toEqual([])
+  })
+
   it('delivers same-conversation context with a one-line DingTalk follow-up before routing', async () => {
     await startDirect()
     const finding = dingTalkMessage('voiceover-finding', { addressed: undefined, at: '2026-12-09T02:30:43.329Z',
