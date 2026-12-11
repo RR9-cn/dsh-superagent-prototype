@@ -210,7 +210,7 @@ struct WatchedMatter: Decodable, Identifiable, Equatable {
 
     struct Step: Decodable, Equatable {
         let id: String
-        let conversationId: String
+        let workId: String
         let text: String
         let quote: String
         let reason: String
@@ -370,8 +370,8 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
 
     func holdStep(_ step: WatchedMatter.Step) async throws {
         struct Held: Decodable { let held: Bool }
-        let body = try JSONEncoder().encode(["conversationId": step.conversationId, "stepId": step.id])
-        let result: Held = try await send("mate/followup-steps/hold", body: body)
+        let body = try JSONEncoder().encode(["workId": step.workId, "stepId": step.id])
+        let result: Held = try await send("mate/steps/hold", body: body)
         guard result.held else { throw URLError(.cannotParseResponse) }
     }
 

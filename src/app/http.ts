@@ -33,9 +33,8 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
-import { progressView, type ReplayStep } from './ticket-progress.ts'
-import { holdStep } from './ticket-steps.ts'
-import { holdChatStep } from './conversation-followup.ts'
+import { followView } from './work-followup.ts'
+import { holdStep } from './work-steps.ts'
 import type { EvalApi } from './evals/api.ts'
 
 export interface HttpHost {
@@ -60,11 +59,9 @@ export interface HttpHost {
   readonly setupProblem?: SetupProblem | undefined
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
   /** Judges a Codex ticket's past conversation evidence in order without saving or sending anything. */
-  replayProgress?(ticketId: string, limit: number): Promise<ReplayStep[]>
   /** Replay evaluation: the evaluation set, building a case, runs and their results. */
   evals?: EvalApi
   /** One follow-up look at a DingTalk conversation, judged but not applied. */
-  previewFollowup?(conversationId: string): Promise<unknown>
   readonly codexConnection?: Pick<CodexConnection, 'summary' | 'view' | 'install'>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
@@ -235,15 +232,11 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
-    'POST followups/preview': async ({ body }) => {
-      const { conversationId } = z.object({ conversationId: z.string().min(1).max(200) }).strict().parse(await body(1024))
-      if (!runtime.previewFollowup) throw new RouteError(400, 'Conversation follow-up needs direct Codex execution')
-      return { preview: await runtime.previewFollowup(conversationId) }
-    },
-    'POST mate/followup-steps/hold': async ({ body }) => {
-      const { conversationId, stepId } = z.object({ conversationId: z.string().min(1).max(200), stepId: z.string().min(1).max(200) })
+    'GET works/:id/followup': ({ params }) => followView(store, params.id),
+    'POST mate/steps/hold': async ({ body }) => {
+      const { workId, stepId } = z.object({ workId: z.string().min(1).max(200), stepId: z.string().min(1).max(200) })
         .strict().parse(await body(1024))
-      if (!holdChatStep(store, conversationId, stepId, 'Mate')) throw new RouteError(400, 'This step is no longer counting down')
+      if (!holdStep(store, workId, stepId, 'Mate')) throw new RouteError(400, 'This step is no longer counting down')
       return { held: true as const }
     },
     'POST mate/tickets/:id/hold-step': async ({ params, body }) => {
@@ -297,12 +290,6 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
-    'GET tickets/:id/progress': ({ params }) => progressView(store, store.tickets.get(ticket(params.id))!),
-    'POST tickets/:id/progress/replay': async ({ params, body }) => {
-      const { limit } = z.object({ limit: z.number().int().min(1).max(48).default(24) }).strict().parse(await body() ?? {})
-      if (!runtime.replayProgress) throw new RouteError(400, 'Ticket progress needs direct Codex execution')
-      return { steps: await runtime.replayProgress(ticket(params.id), limit) }
-    },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/confirm-completion': async ({ params, body }) => {
       const { triggerId } = z.object({ triggerId: z.string().min(1).max(160) }).strict().parse(await body())

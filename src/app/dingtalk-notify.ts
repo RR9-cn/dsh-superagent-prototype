@@ -11,7 +11,7 @@ import { Later, PollAgain, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince } from './ticket-waiting.ts'
-import { STEP_COUNTDOWN_MS, currentStep, stepQuote, ticketStep } from './ticket-steps.ts'
+import { STEP_COUNTDOWN_MS, currentStep, stepQuote, workStep } from './work-steps.ts'
 import { preview } from './views/text.ts'
 
 /** Every notice starts with this mark, so the listener and the memory pull never take one for a request. */
@@ -26,7 +26,7 @@ const sendStatus = z.object({ messageRef: z.object({ openConversationId: native,
 const receipt = family<{ state: 'sending'; taskId?: string } | { state: 'sent'; messageId: string; conversationId: string }
   | { state: 'skipped' }>('dingtalk-notice-receipt:')
 /** A sent notice by its DingTalk message ID, so a reply that quotes it can reach its ticket. */
-export const sentNotice = family<{ ticketId: string; conversationId: string; at?: string; followup?: string }>('dingtalk-notice:')
+export const sentNotice = family<{ ticketId: string; conversationId: string; at?: string; workId?: string }>('dingtalk-notice:')
 const STATUS: Record<string, string> = { answer: '需要你回答', review: '做完了，等你验收', acceptance_failed: '自动验收没通过',
   failed: '执行失败', blocked: '卡住了', delivery: '输入没送到 Codex' }
 
@@ -65,7 +65,7 @@ function keyOf(store: Pick<Store, 'get'>, ticket: Ticket, kind: NoticeKind): str
     case 'completed': return ticket.ended?.outcome === 'completed' ? ticket.ended.at : undefined
     case 'stopped': return ticket.ended?.outcome === 'stopped' && ticket.ended.by === 'human' ? ticket.ended.at : undefined
     case 'step': return currentStep(store, ticket.id)?.id
-    case 'held': { const step = store.get(ticketStep(ticket.id)); return step?.state === 'held' ? step.id : undefined }
+    case 'held': { const step = store.get(workStep(ticket.id)); return step?.state === 'held' ? step.id : undefined }
   }
 }
 
@@ -114,7 +114,7 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
       return `${NOTICE_MARK}${title}${stepQuote(step)}。${Math.round(STEP_COUNTDOWN_MS / 60_000)} 分钟后我让 Codex 接着做：${preview(step.step, 200)}\n不用回我，要拦就回复「等等」。`
     }
     case 'held': {
-      const step = store.get(ticketStep(ticket.id))
+      const step = store.get(workStep(ticket.id))
       return step?.state === 'held' ? `${NOTICE_MARK}好，${title}这一步先不做：${preview(step.step, 120)}` : ''
     }
   }
@@ -158,7 +158,7 @@ export function dingTalkNotices(host: {
   lifetime: AbortSignal
   /** Whether the operator is working in the ticket's Codex chat right now, where they already see what needs them. */
   operatorActive?(ticket: Ticket): boolean
-}): ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, followup: string): void } {
+}): ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, workId: string): void } {
   const { store, effects, dws: config } = host
   const operator = config.profile.split(':')[1]
   const dws = async (args: string[], action: string) => readPilotJson(await host.command(config.cli,
@@ -221,8 +221,8 @@ export function dingTalkNotices(host: {
     throw new PollAgain('Next check for tickets that need you', SCAN_MS)
   }, { limit: () => host.paused() ? 0 : 1 })
   if (!effects.pending('dingtalk-notify-scan', 'scan')) effects.enqueue('dingtalk-notify-scan', 'scan', {})
-  // A message about a conversation it follows rather than a ticket, such as a step it is about to take there.
-  effects.handle('dingtalk-say', async ({ text, followup }, id) => {
+  // A message about a piece of work rather than a ticket's notice chain, such as a step it is about to take in a matter's chat.
+  effects.handle('dingtalk-say', async ({ text, workId }, id) => {
     const previous = store.get(receipt(id))
     if (previous?.state === 'sent' || previous?.state === 'skipped') return
     if (!operator) { store.set(receipt(id), { state: 'skipped' }); return }
@@ -242,12 +242,12 @@ export function dingTalkNotices(host: {
     const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
     store.atomic(() => {
       store.set(receipt(id), { state: 'sent', messageId, conversationId })
-      store.set(sentNotice(messageId), { ticketId: '', conversationId, at: new Date().toISOString(), followup })
+      store.set(sentNotice(messageId), { ticketId: '', conversationId, at: new Date().toISOString(), workId })
     })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
-  const say = (id: string, text: string, followup: string) => {
+  const say = (id: string, text: string, workId: string) => {
     if (!operator || store.get(receipt(id)) || effects.pending('dingtalk-say', id)) return
-    effects.enqueue('dingtalk-say', id, { text, followup })
+    effects.enqueue('dingtalk-say', id, { text, workId })
   }
   return Object.assign(notify, { say })
 }

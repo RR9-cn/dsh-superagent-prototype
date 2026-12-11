@@ -10,8 +10,7 @@ import { preview } from './views/text.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince, waitingDue } from './ticket-waiting.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
-import { currentStep, stepQuote, type TicketStep } from './ticket-steps.ts'
-import { matterStep } from './conversation-followup.ts'
+import { currentStep, stepQuote, type WorkStep } from './work-steps.ts'
 
 /** At most this many matters and proposals reach the panel; the rest are counted. */
 const MATTER_LIMIT = 6
@@ -26,7 +25,7 @@ const RECENT_DECISIONS = 300
 
 type MateWaiting = { for: string; what: string; until?: string; due: string; overdue: boolean; newMessages: number; latestMessage?: string }
 
-function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string, waiting?: MateWaiting, step?: TicketStep) {
+function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string, waiting?: MateWaiting, step?: WorkStep) {
   const report = latestReport(ticket)
   const startedAt = latestAssignment(ticket)?.startedAt
   const stage = ticketStage(ticket)
@@ -71,7 +70,8 @@ function watchedMatters(store: Store, matters: readonly Matter[], now: number) {
       ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
       ...(matter.sources[0] ? { source: matter.sources[0].source } : {}),
       decisions: open('decision'), questions: open('question'), messages: matter.sources.length,
-      ...((step => step ? { step } : {})(matterStep(store, matter))) }
+      ...((step => step ? { step: { id: step.id, workId: matter.id, text: preview(step.step, 200), quote: stepQuote(step),
+        reason: preview(step.reason, 200), dueAt: step.dueAt, ...(step.chat ? { chat: step.chat.title } : {}) } } : {})(currentStep(store, matter.id))) }
   }
   return {
     matters: fresh.slice(0, MATTER_LIMIT).map(card),

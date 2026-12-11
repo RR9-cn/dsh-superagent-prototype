@@ -23,8 +23,7 @@ import { CliError, Commands } from '../src/infra/commands.ts'
 import { key, ticketStage, type Ticket, type Trigger } from '../src/core/index.ts'
 import { ticketWaiting } from '../src/app/ticket-waiting.ts'
 import { NOTICE_MARK, sentNotice } from '../src/app/dingtalk-notify.ts'
-import { currentStep, ticketStep } from '../src/app/ticket-steps.ts'
-import { chatStep } from '../src/app/conversation-followup.ts'
+import { currentStep, workStep } from '../src/app/work-steps.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
@@ -1187,22 +1186,22 @@ describe('DingTalk with direct Codex execution', () => {
     await startDirect()
     expect(runtime.receiveDingTalk(dingTalkMessage('self-chat-hold', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })))
       .toBe('stored')
-    runtime.store.set(sentNotice('chat-notice'), { ticketId: '', conversationId: 'self-chat', followup: 'zhaoyang' })
-    const announce = (id: string) => runtime.store.set(chatStep('zhaoyang'), { id, conversationId: 'zhaoyang', matterId: 'm', title: '中转站接入流水线',
-      chat: { threadId: 't', workspace: '/w', title: '中转站', linkedAt: new Date().toISOString(), by: 'x' }, step: '重试主机部署', reason: '',
+    runtime.store.set(sentNotice('chat-notice'), { ticketId: '', conversationId: 'self-chat', workId: 'm' })
+    const announce = (id: string) => runtime.store.set(workStep('m'), { id, workId: 'm', kind: 'matter', title: '中转站接入流水线',
+      chat: { threadId: 't', workspace: '/w', title: '中转站', owner: 'operator' }, step: '重试主机部署', reason: '',
       evidence: [], proposedAt: new Date().toISOString(), dueAt: new Date(Date.now() + 120_000).toISOString(), state: 'announced' })
     announce('chat-a')
     expect(runtime.receiveDingTalk(dingTalkMessage('chat-hold-quote', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me',
       replyToMessageId: 'chat-notice', text: '等等' }))).toBe('stored')
-    expect(runtime.store.get(chatStep('zhaoyang'))).toMatchObject({ id: 'chat-a', state: 'held', why: 'DingTalk' })
+    expect(runtime.store.get(workStep('m'))).toMatchObject({ id: 'chat-a', state: 'held', why: 'DingTalk' })
     announce('chat-b')
     expect(runtime.receiveDingTalk(dingTalkMessage('chat-hold-bare', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me',
       text: '等一下' }))).toBe('stored')
-    expect(runtime.store.get(chatStep('zhaoyang'))).toMatchObject({ id: 'chat-b', state: 'held' })
+    expect(runtime.store.get(workStep('m'))).toMatchObject({ id: 'chat-b', state: 'held' })
     announce('chat-c')
-    expect(await api('POST', 'mate/followup-steps/hold', { conversationId: 'zhaoyang', stepId: 'chat-x' })).toMatchObject({ status: 400 })
-    expect(await api('POST', 'mate/followup-steps/hold', { conversationId: 'zhaoyang', stepId: 'chat-c' })).toMatchObject({ status: 200 })
-    expect(runtime.store.get(chatStep('zhaoyang'))).toMatchObject({ id: 'chat-c', state: 'held', why: 'Mate' })
+    expect(await api('POST', 'mate/steps/hold', { workId: 'm', stepId: 'chat-x' })).toMatchObject({ status: 400 })
+    expect(await api('POST', 'mate/steps/hold', { workId: 'm', stepId: 'chat-c' })).toMatchObject({ status: 200 })
+    expect(runtime.store.get(workStep('m'))).toMatchObject({ id: 'chat-c', state: 'held', why: 'Mate' })
   })
 
   it('delivers same-conversation context with a one-line DingTalk follow-up before routing', async () => {
@@ -1210,7 +1209,7 @@ describe('DingTalk with direct Codex execution', () => {
     const finding = dingTalkMessage('voiceover-finding', { addressed: undefined, at: '2026-12-09T02:30:43.329Z',
       text: '预发已定位：手动口播的 speechId 格式错误，同时还缺少候选同步。' })
     const followup = dingTalkMessage('voiceover-followup', { at: '2026-12-09T02:31:08.777Z',
-      text: '@陈俊杰 手动先写口播后执行换一条分析' })
+      text: '@王工 手动先写口播后执行换一条分析' })
     const otherRoom = { ...finding, messageId: 'other-room-finding', conversationId: 'other-chat' }
     const later = { ...finding, messageId: 'later-finding', at: '2026-12-09T02:31:30.000Z' }
     for (const message of [finding, otherRoom, later, followup]) expect(runtime.receiveDingTalk(message)).toBe('stored')
@@ -1412,20 +1411,20 @@ describe('DingTalk with direct Codex execution', () => {
     await runtime.idle()
     await runtime.effects.idle('codex-acceptance')
     const before = readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')
-    runtime.store.set(ticketStep(ticketId), { id: 'step-go', step: '在预发复测「手动写口播 → 换一条」', reason: '对方说已发布预发',
-      evidence: [{ id: 'release', at: new Date().toISOString(), from: 'other', text: '@陈俊杰 已发布预发' }],
+    runtime.store.set(workStep(ticketId), { id: 'step-go', workId: ticketId, kind: 'ticket', title: '换一条', step: '在预发复测「手动写口播 → 换一条」', reason: '对方说已发布预发',
+      evidence: [{ id: 'release', at: new Date().toISOString(), from: 'other', text: '@王工 已发布预发' }],
       proposedAt: new Date(Date.now() - 180_000).toISOString(), dueAt: new Date(Date.now() - 60_000).toISOString(), state: 'announced' })
-    runtime.effects.enqueue('ticket-step', ticketId, { ticketId, stepId: 'step-go' })
+    runtime.effects.enqueue('work-step', ticketId, { workId: ticketId, stepId: 'step-go' })
     await runtime.idle()
-    await runtime.effects.idle('ticket-step')
+    await runtime.effects.idle('work-step')
     await runtime.idle()
-    expect(runtime.store.get(ticketStep(ticketId))).toMatchObject({ state: 'sent' })
+    expect(runtime.store.get(workStep(ticketId))).toMatchObject({ state: 'sent' })
     // The step reaches the Codex chat as a note, after the usual quiet period for new inputs.
     const ticket = runtime.store.tickets.get(ticketId)!
     const note = ticket.inputs.find(input => ticket.undelivered.includes(input.id))
     expect(note).toMatchObject({ kind: 'note' })
     expect(note?.kind === 'note' && note.text).toContain('在预发复测「手动写口播 → 换一条」')
-    expect(note?.kind === 'note' && note.text).toContain('对方：「@陈俊杰 已发布预发」')
+    expect(note?.kind === 'note' && note.text).toContain('对方：「@王工 已发布预发」')
     expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
     expect(readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')).toBe(before)
   })
@@ -1437,7 +1436,7 @@ describe('DingTalk with direct Codex execution', () => {
     await runtime.idle()
     const ticketId = await acceptDirect(workspace, dingTalkMessage('hold-request', { addressed: 'direct', conversationId: 'kiwi-chat', senderId: 'kiwi' }))
     runtime.store.set(sentNotice('hold-notice'), { ticketId, conversationId: 'self-chat' })
-    const announce = (id: string) => runtime.store.set(ticketStep(ticketId), { id, step: '在预发复测', reason: '已发布', evidence: [],
+    const announce = (id: string) => runtime.store.set(workStep(ticketId), { id, workId: ticketId, kind: 'ticket', title: '复测', step: '在预发复测', reason: '已发布', evidence: [],
       proposedAt: new Date().toISOString(), dueAt: new Date(Date.now() + 120_000).toISOString(), state: 'announced' })
     announce('step-a')
     // Someone else's 「等等」, or one in another chat, holds nothing.
@@ -1446,18 +1445,18 @@ describe('DingTalk with direct Codex execution', () => {
     expect(currentStep(runtime.store, ticketId)?.id).toBe('step-a')
     expect(runtime.receiveDingTalk(dingTalkMessage('hold-quote', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me',
       replyToMessageId: 'hold-notice', text: '等等' }))).toBe('stored')
-    expect(runtime.store.get(ticketStep(ticketId))).toMatchObject({ state: 'held', why: 'DingTalk' })
+    expect(runtime.store.get(workStep(ticketId))).toMatchObject({ state: 'held', why: 'DingTalk' })
     expect(runtime.store.triggers.get(key('dingtalk', 'self-chat', 'hold-quote'))).toBeUndefined()
     // A bare 「等等」 holds the only step counting down.
     announce('step-b')
     expect(runtime.receiveDingTalk(dingTalkMessage('hold-bare', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me',
       text: '先别' }))).toBe('stored')
-    expect(runtime.store.get(ticketStep(ticketId))).toMatchObject({ id: 'step-b', state: 'held' })
+    expect(runtime.store.get(workStep(ticketId))).toMatchObject({ id: 'step-b', state: 'held' })
     announce('step-c')
     expect(await api('POST', `mate/tickets/${ticketId}/hold-step`, { stepId: 'step-x' }))
       .toMatchObject({ status: 400 })
     expect(await api('POST', `mate/tickets/${ticketId}/hold-step`, { stepId: 'step-c' })).toMatchObject({ status: 200, body: { held: true } })
-    expect(runtime.store.get(ticketStep(ticketId))).toMatchObject({ id: 'step-c', state: 'held', why: 'Mate' })
+    expect(runtime.store.get(workStep(ticketId))).toMatchObject({ id: 'step-c', state: 'held', why: 'Mate' })
   })
 
   it('never takes its own notice for a request, and sends a reply that quotes a notice to its ticket', async () => {

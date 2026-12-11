@@ -9,7 +9,6 @@ import { key, ticketStage, type Ticket, type Trigger } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
-import { conversationFollowup, plain } from './conversation-followup.ts'
 import { operatorChat } from './dingtalk-notify.ts'
 import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
@@ -35,7 +34,10 @@ export interface Attribution { workId: string; kind: Work['kind']; ticketId?: st
 /** A message's attribution, by its Trigger ID. */
 export const attribution = family<Attribution>('attribution:')
 /** Codex chats a piece of work picked up from attribution, by work ID. */
-export const workChats = family<{ threadId: string; workspace: string; by: string; at: string }[]>('work-chats:')
+export const workChats = family<{ threadId: string; workspace: string; title?: string; by: string; at: string }[]>('work-chats:')
+
+/** Text as both DingTalk and Codex show it: without Markdown emphasis, code marks or spacing. */
+export const plain = (value: string) => value.replace(/\*\*|__|`/g, '').replace(/\s+/g, '')
 
 /** Recent Codex chats in authorized workspaces, with their latest turns, as attribution reads them. */
 export interface RecentChat { threadId: string; workspace: string; title: string; turns: readonly ThreadTurn[] }
@@ -77,12 +79,11 @@ export function openWorks(store: Store, now = Date.now()): Work[] {
   const matters = memory.list().filter(matter => !matter.ticketId && !matter.dismissed && matter.action !== 'none' && matter.at >= since)
     .map((matter: Matter): Work => {
       const dingtalk = matter.sources.filter(source => source.source === 'DingTalk')
-      const followed = [...new Set(dingtalk.map(source => source.group))].flatMap(group => (record => record?.chat ? [record.chat.threadId] : [])(store.get(conversationFollowup(group))))
       const extra = linked(matter.id)
       return { kind: 'matter', id: matter.id, title: matter.title, updatedAt: matter.at, next: matter.next,
         conversations: [...new Set([...dingtalk.map(source => source.group), ...extra.map(meta => meta.conversationId)])],
         messages: [...new Set([...dingtalk.map(source => source.reference), ...extra.map(meta => meta.messageId)])],
-        chats: [...new Set([...followed, ...picked(matter.id)])] }
+        chats: [...new Set(picked(matter.id))] }
     })
   return [...tickets, ...matters].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
@@ -152,7 +153,7 @@ export function recordAttribution(store: Pick<Store, 'get' | 'set'>, trigger: Tr
   if (result.chat) {
     const chats = store.get(workChats(work.id)) ?? []
     if (!chats.some(chat => chat.threadId === result.chat!.threadId)) {
-      store.set(workChats(work.id), [...chats, { threadId: result.chat.threadId, workspace: result.chat.workspace, by: via, at }])
+      store.set(workChats(work.id), [...chats, { threadId: result.chat.threadId, workspace: result.chat.workspace, title: result.chat.title, by: via, at }])
     }
   }
   return record

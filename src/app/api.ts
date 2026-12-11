@@ -30,8 +30,8 @@ export interface Api {
   'POST evals/runs': { body: { cases?: string[] }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }
-  'POST followups/preview': { body: { conversationId: string }; response: { preview: unknown } }
-  'POST mate/followup-steps/hold': { body: { conversationId: string; stepId: string }; response: { held: true } }
+  'GET works/:id/followup': { response: ReturnType<typeof import('./work-followup.ts').followView> }
+  'POST mate/steps/hold': { body: { workId: string; stepId: string }; response: { held: true } }
   'POST mate/tickets/:id/hold-step': { body: { stepId: string }; response: { held: true } }
   'POST mate/tickets/:id/wait-longer': { body: { updatedAtMs: number }; response: { until: string } }
   'POST mate/matters/dismiss': { body: { items: { id: string; at: string }[] }; response: { dismissed: string[] } }
@@ -55,8 +55,6 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
-  'GET tickets/:id/progress': { response: ReturnType<typeof import('./ticket-progress.ts').progressView> }
-  'POST tickets/:id/progress/replay': { body: { limit?: number }; response: { steps: import('./ticket-progress.ts').ReplayStep[] } }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/confirm-completion': { body: { triggerId: string }; response: { completed: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }

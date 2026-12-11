@@ -52,9 +52,8 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
-import { replayProgress, watchTicketProgress, type ProgressJudge, type ReplayStep } from './ticket-progress.ts'
-import { currentStep, holdRequest, holdStep, ticketSteps } from './ticket-steps.ts'
-import { announcedChatSteps, currentChatStep, holdChatStep, previewFollowup, type FollowedChat, type FollowupInput } from './conversation-followup.ts'
+import { followWork } from './work-followup.ts'
+import { announcedSteps, currentStep, holdRequest, holdStep, stepNotice, workSteps, type WorkChat } from './work-steps.ts'
 import { localCodexThreadTurns } from '../executor/codex-thread-log.ts'
 import { evalDirectory } from './evals/cases.ts'
 import { routeIntake } from './intake-route.ts'
@@ -90,8 +89,6 @@ export class Runtime extends Service implements SourceHost {
   readonly prompts: Prompts
   readonly effects: Effects
   private readonly reviewAgent: ReviewAgent
-  private replayTicketProgress?: (ticketId: string, limit: number) => Promise<ReplayStep[]>
-  private previewConversation?: (conversationId: string) => Promise<unknown>
   private evals?: EvalApi
   readonly sources: SourceRegistry
   readonly commands: Commands
@@ -337,46 +334,36 @@ export class Runtime extends Service implements SourceHost {
         remind: ticket => { deliverGmail(ticket, 'reminder'); notify?.(ticket, 'reminder') },
         ...(codex ? { operatorAt: (ticket: Ticket) => codex.operatorActiveAt(ticket.id) } : {}) })
       if (direct && codex) {
-        const judge: ProgressJudge = input => {
-          const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-          const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
-          return this.reviewAgent.reviewProgress(store.settings().eval.model ?? inherited ?? null, input)
-        }
-        const propose = ticketSteps({ store, effects, engine, authorized, paused: () => this.paused() || this.closing(),
-          operatorActive: ticket => codex.operatorActive(ticket.id), announce: ticket => notify?.(ticket, 'step') })
-        const bindingOf = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
-        watchTicketProgress({ store, effects, judge, authorized, paused: () => this.paused() || this.closing(),
-          operatorActive: ticket => codex.operatorActive(ticket.id), propose,
-          turns: async ticket => {
-            const row = bindingOf.get(ticket.id) as { workspace?: unknown; thread?: unknown } | undefined
-            return typeof row?.workspace === 'string' && typeof row.thread === 'string'
-              ? localCodexThreadTurns(row.workspace, row.thread, this.lifetime, { tail: true }) : undefined
-          } })
-        const roots = machine.codexProjectPaths ?? []
-        const follow = { store, paused: () => this.paused() || this.closing(),
-          judge: (input: FollowupInput) => {
-            const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-            const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
-            return this.reviewAgent.reviewFollowup(store.settings().eval.model ?? inherited ?? null, input)
-          },
-          ...(roots.length ? {
-            activities: () => localCodexActivity(roots, this.lifetime, Date.now(), undefined, true),
-            turns: (chat: { workspace: string; threadId: string }) => localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true }),
-            send: (chat: FollowedChat, prompt: string) => codex.sendToChat(chat.workspace, chat.threadId, prompt),
-          } : {}) }
-        // The conversation follow-up runs only in replays and previews until the unified matter model replaces it live.
-        const directory = evalDirectory(machine.stateDir)
         const reviewModel = () => {
           const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
           return store.settings().eval.model ?? RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data ?? null
         }
+        const roots = machine.codexProjectPaths ?? []
+        const bindingOf = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
+        const turns = (chat: { workspace: string; threadId: string }) => localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true })
+        const propose = workSteps({ store, effects, engine, authorized, paused: () => this.paused() || this.closing(), turns,
+          operatorActive: ticket => codex.operatorActive(ticket.id),
+          send: (chat: WorkChat, prompt: string) => codex.sendToChat(chat.workspace, chat.threadId, prompt),
+          announce: step => {
+            const ticket = step.kind === 'ticket' ? store.tickets.get(step.workId) : undefined
+            if (ticket) notify?.(ticket, 'step')
+            else notify?.say(step.id, stepNotice(step), step.workId)
+          } })
+        followWork({ store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns,
+          judge: input => this.reviewAgent.reviewFollow(reviewModel(), input),
+          operatorActive: ticket => codex.operatorActive(ticket.id),
+          ticketChat: ticket => {
+            const row = bindingOf.get(ticket.id) as { workspace?: unknown; thread?: unknown } | undefined
+            return typeof row?.workspace === 'string' && typeof row.thread === 'string' ? { workspace: row.workspace, threadId: row.thread } : undefined
+          },
+          ...(roots.length ? { activities: () => localCodexActivity(roots, this.lifetime, Date.now(), undefined, true) } : {}) })
+        const directory = evalDirectory(machine.stateDir)
         const runner = new EvalRunner({ directory, lifetime: this.lifetime,
           version: () => ({ code: codeVersion(join(dirname(fileURLToPath(import.meta.url)), '..')), prompt: prompts.current().revision,
             model: (model => model ? `${model.provider}/${model.model}` : 'default')(reviewModel()) }),
           replay: (kase, signal) => replayCase({ sandboxRoot: directory, sources, settings: store.settings(), signal,
             intake: input => this.reviewAgent.reviewIntake(reviewModel(), input),
-            progress: input => this.reviewAgent.reviewProgress(reviewModel(), input),
-            followup: input => this.reviewAgent.reviewFollowup(reviewModel(), input),
+            follow: input => this.reviewAgent.reviewFollow(reviewModel(), input),
             projects: () => codex.projects() }, kase) })
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
         const liveTrigger = store.db.prepare("SELECT value FROM trigger WHERE value ->> '$.meta.conversationId' = ? AND value ->> '$.meta.messageId' = ?")
@@ -396,16 +383,6 @@ export class Runtime extends Service implements SourceHost {
           operator: () => operatorChat(store),
           turns: (workspace, threadId, since) => localCodexThreadTurns(workspace, threadId, this.lifetime, { since }),
         })
-        this.previewConversation = conversationId => {
-          if (this.paused() || this.closing()) throw new Error('DSH is paused')
-          return previewFollowup(follow, conversationId)
-        }
-        this.replayTicketProgress = async (ticketId, limit) => {
-          const ticket = store.tickets.get(ticketId)
-          if (!ticket || ticket.executionTarget !== 'codex') throw new Error('Only a Codex ticket can be replayed')
-          if (this.paused() || this.closing()) throw new Error('DSH is paused')
-          return replayProgress(store, ticket, judge, limit)
-        }
       }
       if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
         paused: () => this.paused() || this.closing(), continueTicket: (ticketId, trigger) => engine.continueFromResult(ticketId, trigger) })
@@ -680,19 +657,14 @@ export class Runtime extends Service implements SourceHost {
     if (typeof event?.text === 'string' && holdRequest(event.text)) {
       const chat = operatorChat(this.store)
       const own = !!chat.selfChat && event.conversationId === chat.selfChat && (!chat.operator || chat.operator === event.senderId)
-      // The step its notice names, or else the only step counting down anywhere: a ticket's or a followed conversation's.
-      const tickets = own ? this.store.tickets.open().flatMap(open => (step => step ? [{ ticket: open, step }] : [])(currentStep(this.store, open.id))) : []
-      const chats = own ? announcedChatSteps(this.store) : []
-      const lone = !quoted && tickets.length + chats.length === 1
-      const followed = own ? quoted?.followup ? currentChatStep(this.store, quoted.followup) : lone ? chats[0] : undefined : undefined
-      if (followed && holdChatStep(this.store, followed.conversationId, followed.id, 'DingTalk')) {
-        this.notifyDingTalk?.say(`${followed.id}:held`, `【SuperAgent】好，「${followed.title}」这一步先不做：${followed.step.slice(0, 120)}`,
-          followed.conversationId)
-        return 'stored'
-      }
-      const pending = own ? ticket ? tickets.find(item => item.ticket.id === ticket.id) : lone ? tickets[0] : undefined : undefined
-      if (pending && holdStep(this.store, pending.ticket.id, pending.step.id, 'DingTalk')) {
-        this.notifyDingTalk?.(pending.ticket, 'held')
+      // The step its notice names, or else the only step counting down anywhere.
+      const steps = own ? announcedSteps(this.store) : []
+      const named = quoted ? quoted.workId ?? quoted.ticketId : undefined
+      const step = named ? steps.find(item => item.workId === named) : steps.length === 1 ? steps[0] : undefined
+      if (step && holdStep(this.store, step.workId, step.id, 'DingTalk')) {
+        const held = step.kind === 'ticket' ? this.store.tickets.get(step.workId) : undefined
+        if (held) this.notifyDingTalk?.(held, 'held')
+        else this.notifyDingTalk?.say(`${step.id}:held`, `【SuperAgent】好，「${step.title}」这一步先不做：${step.step.slice(0, 120)}`, step.workId)
         return 'stored'
       }
     }
@@ -836,7 +808,7 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
-      replayProgress: this.replayTicketProgress, previewFollowup: this.previewConversation, evals: this.evals,
+      evals: this.evals,
       get deployment() { return setup.deployment },
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),

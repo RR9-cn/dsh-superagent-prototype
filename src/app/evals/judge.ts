@@ -67,7 +67,8 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
       }
       case 'link_chat': {
         const deadline = expectation.by ? messageAt(expectation.by)?.at : undefined
-        const linked = outcome.events.find(event => event.type === 'followup' && !!event.chat && (!deadline || Date.parse(event.at) <= Date.parse(deadline) + 3 * 60_000))
+        const linked = outcome.events.find(event => event.type === 'followup' && !!event.chat && (!expectation.chat || event.chat.startsWith(expectation.chat))
+          && (!deadline || Date.parse(event.at) <= Date.parse(deadline) + 3 * 60_000))
         const chats = outcome.works.flatMap(item => item.chats)
         const ok = chats.some(id => !expectation.chat || id.startsWith(expectation.chat))
         return result(ok && (!deadline || !!linked), ok ? `关联到 ${chats.join('、')}${linked ? `（${beijingSecond(linked.at)} 起）` : ''}` : '没有关联 Codex 会话')
@@ -106,11 +107,11 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
         return result(!created.length, created.length ? `建了：${created.map(item => item.title).join('、')}` : '没有新建事项')
       }
       case 'done': {
-        const rechecked = outcome.events.find(event => event.type === 'progress' && event.decision.kind === 'recheck' && within(event.at, message!.at))
+        const rechecked = outcome.events.find(event => event.type === 'followup' && event.decision.kind === 'done' && within(event.at, message!.at))
         const ended = work?.kind === 'ticket' && work.ended === 'completed'
         // The confirmation reaching the ticket's chat lets Codex check it and report for acceptance.
         const delivered = work?.kind === 'ticket' && sends.some(send => send.ticketId === work.id && within(send.at, message!.at) && send.text.includes(message!.text.trim().slice(0, 20)))
-        return result(!!rechecked || ended || delivered, rechecked ? `${beijingSecond(rechecked.at)} 判为重新验收` : ended ? '工单已完成'
+        return result(!!rechecked || ended || delivered, rechecked ? `${beijingSecond(rechecked.at)} 判为已完成` : ended ? '工单已完成'
           : delivered ? '送进工单的 Codex 会话，等它核对后验收' : '没有进入验收')
       }
       case 'work_count': {

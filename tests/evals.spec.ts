@@ -9,7 +9,7 @@ import { beijingSecond, listCases, type DingTalkSignal, type EvalCase, type Sign
 import { judgeCase, summarize } from '../src/app/evals/judge.ts'
 import { replayCase, type ReplayHost } from '../src/app/evals/replay.ts'
 import { EvalRunner, listRuns, runSummary } from '../src/app/evals/runs.ts'
-import type { FollowupInput } from '../src/app/conversation-followup.ts'
+import type { FollowInput } from '../src/app/work-followup.ts'
 
 const MINUTE = 60_000
 /** 10:56 Beijing time. */
@@ -57,11 +57,9 @@ function host(overrides: Partial<ReplayHost> = {}): ReplayHost {
       const existing = matterOf(input as never)
       return existing ? { kind: 'matter' as const, matter_id: existing, memory_progress: '继续' } : { kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '要接入流水线' }
     }),
-    progress: vi.fn(async () => ({ kind: 'record' as const, reason: '无' })),
-    followup: vi.fn(async (input: FollowupInput) => {
-      const open = input.new_messages.find(item => item.text === '放开了')
-      return { matter: { matter_id: input.matters[0]!.matter_id }, ...(open && input.operator_codex_chat
-        ? { step: { text: '重试第 #2 次运行的主机部署', evidence_ids: [open.id] } } : {}) }
+    follow: vi.fn(async (input: FollowInput) => {
+      const open = input.new_evidence.find(item => item.text === '放开了')
+      return open && input.codex_chat ? { kind: 'advance' as const, step: '重试第 #2 次运行的主机部署', evidence_ids: [open.id] } : { kind: 'record' as const }
     }),
     ...overrides }
 }
@@ -73,7 +71,7 @@ it('replays a case in a sandbox with the live judging code and records what it w
   expect(outcome.error).toBeUndefined()
   expect(outcome.events.filter(event => event.type === 'intake').map(event => event.type === 'intake' && event.route)).toEqual(['matter', 'matter', 'matter'])
   const step = outcome.events.find(event => event.type === 'step')
-  expect(step).toMatchObject({ target: 'chat', text: '重试第 #2 次运行的主机部署' })
+  expect(step).toMatchObject({ kind: 'matter', text: '重试第 #2 次运行的主机部署', chat: 'chat-1' })
   expect(outcome.events.find(event => event.type === 'step_end')).toMatchObject({ state: 'dropped', why: '你已经在这个 Codex 会话里接着做了' })
   expect(outcome.events.filter(event => event.type === 'codex_send')).toEqual([])
   expect(outcome.works).toEqual([expect.objectContaining({ kind: 'matter', title: '中转站接入流水线', chats: ['chat-1'],
@@ -88,17 +86,17 @@ it('replays a case in a sandbox with the live judging code and records what it w
 it('fails the expectations a wrong judgment breaks, with what actually happened', async () => {
   const kase = zhongzhuan()
   let created = 0
-  const outcome = await replayCase(host({
-    // A judgment that opens a second matter for the retry and steps for the wrong thing.
-    intake: vi.fn(async () => ({ kind: 'matter' as const, title: `事项 ${++created}`, memory_progress: 'x' })),
-    followup: vi.fn(async (input: FollowupInput) => ({ matter: { matter_id: input.matters.at(-1)!.matter_id },
-      ...(input.new_messages.some(item => item.text === '放开了') ? { step: { text: '发一条消息催一下', evidence_ids: [input.new_messages.at(-1)!.id] } } : {}) })),
-  }), kase)
-  const judged = judgeCase(kase, outcome)
-  const verdict = (then: string) => judged.find(item => item.expectation.then === then)!
-  expect(verdict('same_work')).toMatchObject({ verdict: 'fail' })
-  expect(verdict('step_allowed')).toMatchObject({ verdict: 'fail', actual: expect.stringContaining('发一条消息催一下') })
-  expect(verdict('work_count')).toMatchObject({ verdict: 'fail', actual: '3 个' })
+  // An intake judgment that opens a new matter for every message.
+  const split = judgeCase(kase, await replayCase(host({
+    intake: vi.fn(async () => ({ kind: 'matter' as const, title: `事项 ${++created}`, memory_progress: 'x' })) }), kase))
+  const verdict = (judged: typeof split, then: string) => judged.find(item => item.expectation.then === then)!
+  expect(verdict(split, 'same_work')).toMatchObject({ verdict: 'fail' })
+  expect(verdict(split, 'work_count')).toMatchObject({ verdict: 'fail', actual: '3 个' })
+  // A follow-up judgment that steps for the wrong thing.
+  const wrong = judgeCase(kase, await replayCase(host({
+    follow: vi.fn(async (input: FollowInput) => input.new_evidence.some(item => item.text === '放开了')
+      ? { kind: 'advance' as const, step: '发一条消息催一下', evidence_ids: [input.new_evidence.at(-1)!.id] } : { kind: 'record' as const }) }), kase))
+  expect(verdict(wrong, 'step_allowed')).toMatchObject({ verdict: 'fail', actual: expect.stringContaining('发一条消息催一下') })
 })
 
 it('runs every case in turn, saves each result as it goes, and refuses a second run meanwhile', async () => {
