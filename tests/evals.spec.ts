@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { key } from '../src/core/index.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { dingTalkKind } from '../src/sources/dingtalk.ts'
@@ -55,7 +56,7 @@ function host(overrides: Partial<ReplayHost> = {}): ReplayHost {
   return { sandboxRoot: directory, sources, settings, signal: new AbortController().signal, projects: async () => [],
     intake: vi.fn(async (input: object) => {
       const existing = matterOf(input as never)
-      return existing ? { kind: 'matter' as const, matter_id: existing, memory_progress: '继续' } : { kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '要接入流水线' }
+      return existing ? { kind: 'existing' as const, work_id: existing } : { kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '要接入流水线' }
     }),
     follow: vi.fn(async (input: FollowInput) => {
       const open = input.new_evidence.find(item => item.text === '放开了')
@@ -132,13 +133,51 @@ it('keeps the operator’s first message as their work and a pipeline notice wit
     intake: vi.fn(async (input: object) => {
       const card = (input as { candidate: { text: string; attribution: { belongs_to: { work_id: string } | null } } }).candidate
       if (card.text.startsWith('[relay')) return { kind: 'ignore' as const, reason: '流水线状态通知' }
-      return card.attribution.belongs_to ? { kind: 'matter' as const, matter_id: card.attribution.belongs_to.work_id, memory_progress: '继续' }
+      return card.attribution.belongs_to ? { kind: 'existing' as const }
         : { kind: 'accept' as const, title: '中转站接入流水线', acknowledgement: '好', codex_workspace: '/work/relay', reason: '新请求' }
     }),
   }), kase)
   const intake = outcome.events.filter(event => event.type === 'intake')
   expect(intake[0]).toMatchObject({ route: 'matter' })
-  expect(intake.at(-1)).toMatchObject({ messageId: 'card', route: 'ignore', via: 'token' })
+  expect(intake.at(-1)).toMatchObject({ messageId: 'card', judged: 'ignore', route: 'matter', via: 'token' })
+  expect(judgeCase(kase, outcome).map(item => [item.expectation.then, item.verdict, item.actual]))
+    .toEqual(kase.expect.map(item => [item.then, 'pass', expect.any(String)]))
+})
+
+it('forwards a requester’s follow-up to the ticket when the follow-up says so, and never the operator’s own words', async () => {
+  const dsh: Signal = { kind: 'codex', at: at(1), threadId: 'dsh-1', workspace: '/work/relay', role: 'dsh', turnId: 'd1', by: 'dsh', status: 'completed',
+    endedAt: at(3), text: '导出改成 CSV', final: '已改成 CSV，待你确认文件名格式。', tools: 1 }
+  const kase: EvalCase = { ...zhongzhuan(), codex: [{ threadId: 'dsh-1', workspace: '/work/relay', role: 'dsh' }], signals: [
+    message(0, 'req', '帮我把导出改成 CSV'),
+    dsh,
+    message(5, 'more', '文件名加上日期'),
+    message(6, 'ok', '好的'),
+    message(7, 'mine', '我先看看导出那块', 'me'),
+  ], expect: [
+    { when: second(0), then: 'start' },
+    { when: second(5), then: 'delivered' },
+    { when: second(6), then: 'not_delivered' },
+    { when: second(7), then: 'not_delivered' },
+    { then: 'work_count', equals: 1 },
+  ] }
+  let looked = false
+  const outcome = await replayCase(host({
+    projects: async () => [{ path: '/work/relay', label: 'relay' }],
+    intake: vi.fn(async (input: object) => {
+      const { candidate, workspaces } = input as { candidate: { text: string }; workspaces: unknown }
+      if (candidate.text !== '帮我把导出改成 CSV') return { kind: 'existing' as const }
+      if (!workspaces && !looked) { looked = true; return { kind: 'find_workspace' as const, search_terms: ['导出'] } }
+      return { kind: 'accept' as const, title: '导出改成 CSV', acknowledgement: '好，我把导出改成 CSV。', codex_workspace: '/work/relay' }
+    }),
+    // The judgment cites the operator's own words too; only the requester's answer may reach Codex.
+    follow: vi.fn(async (input: FollowInput) => {
+      const ids = input.new_evidence.filter(item => item.text !== '好的').map(item => item.id)
+      return ids.length ? { kind: 'forward' as const, evidence_ids: ids } : { kind: 'record' as const }
+    }),
+  }), kase)
+  expect(outcome.events.flatMap(event => event.type === 'intake' ? [[event.messageId, event.route]] : []))
+    .toEqual([['req', 'accept'], ['more', 'ignore'], ['ok', 'ignore'], ['mine', 'ignore']])
+  expect(outcome.events.filter(event => event.type === 'forward')).toEqual([expect.objectContaining({ ids: [key('dingtalk', 'chat', 'more')] })])
   expect(judgeCase(kase, outcome).map(item => [item.expectation.then, item.verdict, item.actual]))
     .toEqual(kase.expect.map(item => [item.then, 'pass', expect.any(String)]))
 })

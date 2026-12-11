@@ -3,20 +3,23 @@
  * route. The live runtime and replay evaluation both run this, so a replay judges exactly what runs live.
  *
  * Attribution places the message in an open piece of work from deterministic links before the model sees it, and the card
- * says so. Afterwards the host keeps the message with that work unless the judgment started separate work: a chatter message
- * still becomes the matter's evidence, and a message the judgment could not route is not lost. The host also repairs what a
- * model gets wrong in form rather than substance: an over-long note or reason is cut, and the operator's own message to a
- * colleague that was judged a request is kept as a matter, since it can never start a ticket.
+ * says so. The judgment only says whether the message is new work (a ticket to start or a matter to track); otherwise it is
+ * about existing work, which the judgment may name when the links found none. The host then keeps the message with that
+ * work: a message about an open ticket is evidence the follow-up judges with the rest of the conversation, and forwards to
+ * the ticket's Codex chat when it should get there (see work-followup.ts); one about a completed ticket resumes it. The host also
+ * repairs what a model gets wrong in form rather than substance: an over-long note or reason is cut, and the operator's own
+ * message to a colleague that was judged a request is kept with their work, since it can never start a ticket.
  */
 import { key, type Candidate, type Engine } from '../core/index.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
-import { attribute, attribution, attributionCard, recordAttribution, type RecentChat } from './attribution.ts'
+import { attribute, attribution, attributionCard, recordAttribution, type RecentChat, type Work } from './attribution.ts'
 import { operatorChat } from './dingtalk-notify.ts'
 import { intakeWorkspaces, type IntakeReview } from './intake-review.ts'
-import { candidateTrigger } from './links.ts'
+import { candidateTrigger, completedDingTalkWork, openDingTalkWork } from './links.ts'
 import { MatterMemory } from './matter-memory.ts'
 import type { Store } from './store.ts'
-import { applyIntakeRoute, type MainToolsHost } from './tools/main.ts'
+import { applyIntakeRoute, type MainToolsHost, type RouteItemSchema } from './tools/main.ts'
+import type { z } from 'zod'
 
 const NOTE_LIMIT = 30
 const REASON_LIMIT = 480
@@ -33,16 +36,17 @@ export interface IntakeRouteHost {
   live(): boolean
   now(): number
 }
-export interface IntakeRouted { messageId: string; route: string; ticketId?: string; matterId?: string; reason?: string; refused?: string
-  attributedTo?: string; via?: string }
+export interface IntakeRouted { messageId: string; route: string; judged: string; ticketId?: string; matterId?: string; reason?: string
+  refused?: string; attributedTo?: string; via?: string; delivered?: boolean }
+type Item = Omit<z.infer<typeof RouteItemSchema>, 'trigger_id'>
 
 /** Cuts a routing note to its word limit and a reason to its length limit, instead of refusing the route for it. */
 function trimmed(route: IntakeReview): IntakeReview {
   if (route.kind === 'find_workspace') return route
-  const note = route.note?.trim()
+  const note = route.kind === 'accept' ? route.note?.trim() : undefined
   const words = note ? note.match(/[\u4e00-\u9fff]|[^\s\u4e00-\u9fff]+/g) ?? [] : []
   return { ...route, ...(note && words.length > NOTE_LIMIT ? { note: words.slice(0, NOTE_LIMIT).join('').slice(0, 200) } : {}),
-    ...(route.reason && route.reason.length > REASON_LIMIT ? { reason: route.reason.slice(0, REASON_LIMIT) } : {}) }
+    ...(route.reason && route.reason.length > REASON_LIMIT ? { reason: route.reason.slice(0, REASON_LIMIT) } : {}) } as IntakeReview
 }
 
 export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, card: Record<string, unknown>): Promise<IntakeRouted | undefined> {
@@ -68,35 +72,70 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   if (!host.live()) return undefined
   if (route.kind === 'find_workspace') route = { kind: 'manual', reason: '未能从已授权且登记的项目中核实本次请求的工作区。' }
   const decided = trimmed(route) as Exclude<IntakeReview, { kind: 'find_workspace' }>
-  route = decided
   const { selfChat, operator } = operatorChat(host.store)
-  if (decided.kind === 'accept' && trigger.actor.id === operator && meta.conversationId !== selfChat) {
-    // The operator's own message to someone else is their work, never a request to DSH.
-    route = { kind: 'matter', ...(placed.work?.kind === 'matter' ? { matter_id: placed.work.id } : { title: decided.title ?? trigger.text.slice(0, 60) }),
-      memory_progress: trigger.text.replace(/\s+/g, ' ').slice(0, 350), reason: '操作者发给同事的消息，记为操作者自己在推的事' }
+  const now = new Date(host.now()).toISOString()
+  const text = trigger.text.replace(/\s+/g, ' ').trim()
+  let judged: Exclude<IntakeReview, { kind: 'find_workspace' }> = decided
+  // The operator's own message to someone else is their work, never a request to DSH.
+  if (judged.kind === 'accept' && trigger.actor.id === operator && meta.conversationId !== selfChat) {
+    judged = placed.work ? { kind: 'existing', reason: '操作者发给同事的消息，归到这件事' }
+      : { kind: 'matter', title: decided.kind === 'accept' ? decided.title : text.slice(0, 60), memory_progress: text.slice(0, 350),
+        reason: '操作者发给同事的消息，记为操作者自己在推的事' }
   }
-  const continued = route.kind === 'accept' && decided.codex_thread_id ? chats.find(chat => chat.threadId === decided.codex_thread_id) : undefined
-  // A new ticket needs a workspace the host offered: one the search found, or the one of the Codex chat it continues.
-  if (route.kind === 'accept' && !workspaces.some(project => project.path === decided.codex_workspace)
-    && !(continued && continued.workspace === decided.codex_workspace)) {
-    route = { kind: 'manual', reason: '未能从已授权且登记的项目中核实本次请求的工作区。' }
+  // Chatter that attribution placed still belongs to that work.
+  if (judged.kind === 'ignore' && placed.work) judged = { kind: 'existing', ...(judged.reason ? { reason: judged.reason } : {}) }
+  let item: Item
+  let delivered = false
+  switch (judged.kind) {
+    case 'accept': {
+      const continued = judged.codex_thread_id ? chats.find(chat => chat.threadId === judged.codex_thread_id) : undefined
+      // A new ticket needs a workspace the host offered: one the search found, or the one of the Codex chat it continues.
+      if (!workspaces.some(project => project.path === judged.codex_workspace) && !(continued && continued.workspace === judged.codex_workspace)) {
+        item = { kind: 'manual', reason: '未能从已授权且登记的项目中核实本次请求的工作区。' }
+        break
+      }
+      // Starting separate work is the judgment's answer; the tickets it was shown count as reviewed.
+      const prior = [...openDingTalkWork(host.store, trigger), ...completedDingTalkWork(host.store, trigger)].map(ticket => ticket.ticket_id)
+      item = { ...judged, reviewed_ticket_ids: prior, ...(prior.length && !judged.reason ? { reason: '入口判断为新的一件事' } : {}) }
+      break
+    }
+    case 'matter': item = { ...judged, memory_progress: judged.memory_progress || text.slice(0, 350) }; break
+    case 'stop': case 'manual': item = judged; break
+    case 'ignore': item = { kind: 'ignore', reason: judged.reason || '不是新的事，也不属于开着的事' }; break
+    case 'existing': {
+      const chosen = judged.work_id ? judged.work_id : placed.work?.id
+      const work: Work | undefined = [placed.work, ...placed.candidates].find(item => !!item && !!chosen && (item.id === chosen || item.ticketId === chosen))
+      if (work && work !== placed.work) {
+        recordAttribution(host.store, trigger, { work, via: 'judgment', detail: '由入口判断选定', candidates: [] }, now)
+      }
+      const completed = !work && chosen ? completedDingTalkWork(host.store, trigger).find(ticket => ticket.ticket_id === chosen) : undefined
+      if (completed && !(trigger.actor.id === operator && meta.conversationId !== selfChat)) {
+        // Asking again about a completed ticket resumes it under its Mandate.
+        delivered = true
+        item = { kind: 'attach', ticket_id: completed.ticket_id, note: '同一会话里对已完成工单的后续消息' }
+      } else if (work?.kind === 'ticket' && work.ticketId) {
+        // The follow-up judges it with the rest of the conversation, and forwards it to Codex when it should get there.
+        item = { kind: 'ignore', reason: `作为工单 ${work.ticketId} 的证据，交给跟进判断` }
+      } else if (work?.kind === 'matter') {
+        const matter = new MatterMemory(host.store).list().find(entry => entry.id === work.id)
+        item = { kind: 'matter', matter_id: work.id, memory_progress: (matter?.progress || text).slice(0, 350), ...(matter?.next ? { memory_next: matter.next.slice(0, 180) } : {}) }
+      } else {
+        item = { kind: 'ignore', reason: judged.reason || '判为已有的事，但没有找到这件事' }
+      }
+      break
+    }
   }
-  // With several open tickets in the conversation, the judgment chooses; its choice places the message in that one.
-  if (route.kind === 'attach' && route.ticket_id && !placed.work) {
-    const chosen = placed.candidates.find(work => work.ticketId === route.ticket_id && work.conversations.includes(meta.conversationId))
-    if (chosen) recordAttribution(host.store, trigger, { work: chosen, via: 'judgment', detail: '同一会话里有多件事，由判断选定', candidates: [] },
-      new Date(host.now()).toISOString())
-  }
+  route = item as IntakeReview
   const tools = Object.create(host.toolHost) as MainToolsHost & { continuableChat?: (threadId: string) => RecentChat | undefined }
   tools.continuableChat = threadId => chats.find(chat => chat.threadId === threadId)
-  const result = await applyIntakeRoute(tools, trigger.id, evalId, route as Exclude<IntakeReview, { kind: 'find_workspace' }>)
+  const result = await applyIntakeRoute(tools, trigger.id, evalId, item)
   const refused = 'refused' in result ? String(result.refused) : undefined
   if (refused && host.live()) host.engine.decide(trigger.id, { kind: 'unavailable', evalId, reason: refused.slice(0, 400), audit: { manual: true } })
   const decisionId = host.store.triggers.disposition(trigger.id)?.decisionId
   const decision = decisionId ? host.store.decisions.get(decisionId) : undefined
   const matterId = typeof decision?.audit?.matter === 'string' ? decision.audit.matter : undefined
   // Separate work it started, or a different matter, takes the message; otherwise it stays with the work attribution found.
-  const elsewhere = (route.kind === 'accept' && !!decision?.ticketId) || (matterId && matterId !== placed.work?.id)
+  const elsewhere = (item.kind === 'accept' && !!decision?.ticketId) || (matterId && matterId !== placed.work?.id)
   if (elsewhere) host.store.delete(attribution(trigger.id))
   else if (placed.work?.kind === 'matter' && !matterId) {
     const memory = new MatterMemory(host.store)
@@ -105,7 +144,8 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
       [{ evidenceId: key('matter-dingtalk', trigger.id), source: 'DingTalk', at: trigger.at, group: meta.conversationId, reference: meta.messageId,
         content: trigger.text.slice(0, 1000), triggerId: trigger.id, sender: trigger.actor.id, ...(trigger.addressed ? { addressed: trigger.addressed } : {}) }])
   }
-  return { messageId: meta.messageId, route: route.kind, ...(decision?.ticketId ? { ticketId: decision.ticketId } : {}),
-    ...(matterId ? { matterId } : {}), ...('reason' in route && route.reason ? { reason: String(route.reason).slice(0, 300) } : {}),
+  return { messageId: meta.messageId, route: item.kind, judged: decided.kind, ...(delivered && !refused ? { delivered: true } : {}),
+    ...(decision?.ticketId ? { ticketId: decision.ticketId } : {}),
+    ...(matterId ? { matterId } : {}), ...(item.reason ? { reason: String(item.reason).slice(0, 300) } : {}),
     ...(refused ? { refused } : {}), ...(placed.work && !elsewhere ? { attributedTo: placed.work.id, via: placed.via } : {}) }
 }

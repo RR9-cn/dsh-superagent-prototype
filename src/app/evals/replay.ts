@@ -21,7 +21,7 @@ import { attribution, workChats, type RecentChat } from '../attribution.ts'
 import { candidateCard, candidateTrigger } from '../links.ts'
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
-import { followWork, type FollowDecision, type FollowInput } from '../work-followup.ts'
+import { followWork, forwardTo, type FollowDecision, type FollowInput } from '../work-followup.ts'
 import { workStep, workSteps } from '../work-steps.ts'
 import type { MainToolsHost } from '../tools/main.ts'
 import type { CodexSignal, DingTalkSignal, EvalCase } from './cases.ts'
@@ -33,13 +33,14 @@ const OPERATOR_ACTIVE_MS = 10 * 60_000
 const CONTEXT_LIMIT = 12
 
 export type ReplayEvent = { at: string } & (
-  | { type: 'intake'; messageId: string; route: string; ticketId?: string; matterId?: string; reason?: string; refused?: string; attributedTo?: string; via?: string }
+  | { type: 'intake'; messageId: string; route: string; judged: string; ticketId?: string; matterId?: string; reason?: string; refused?: string; attributedTo?: string; via?: string; delivered?: boolean }
   | { type: 'ticket'; ticketId: string; title: string; messageId?: string; existingChat?: string }
   | { type: 'codex_start'; ticketId: string; chat: string | null; newChat: boolean }
   | { type: 'codex_send'; target: string; text: string; ticketId?: string; conversationId?: string }
   | { type: 'followup'; workId: string; kind: 'ticket' | 'matter'; decision: FollowDecision; evidence: string[]; chat?: string }
   | { type: 'step'; workId: string; kind: 'ticket' | 'matter'; id: string; text: string; evidence: string[]; chat?: string }
   | { type: 'step_end'; id: string; state: string; why?: string }
+  | { type: 'forward'; workId: string; ids: string[] }
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string })
 
@@ -169,6 +170,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       .map(threadId => { const turn = codex.find(item => item.threadId === threadId)!
         return { threadId, workspace: turn.workspace, title: threadId.slice(0, 8), state: 'finished' as const, at: turn.at } })
     followWork({ store, effects, now: () => clock, authorized: () => true, paused: () => false, propose, turns: turnsFor,
+      forward: (ticket, ids) => { const sent = forwardTo(engine)(ticket, ids); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
       ticketChat: ticket => (threadId => threadId ? { threadId, workspace: codex.find(turn => turn.threadId === threadId)?.workspace ?? '' } : undefined)(boundChat.get(ticket.id)),
       operatorActive: ticket => operatorActiveIn(boundChat.get(ticket.id)),
       activities: async () => activities(),

@@ -326,7 +326,7 @@ The app still has a few channel-specific integrations:
 | `src/app/work-followup.ts` | Follows each open piece of work in one place: its new messages, the judgment with its state and Codex chat, matter updates, and the step it proposes |
 | `src/app/work-steps.ts` | Says before it does: the step counting down on a piece of work, its hold by 「等等」 or Mate, and its delivery to the Ticket as a note or to the operator's own Codex chat |
 | `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
-| `src/app/intake-route.ts` | Routes an admitted DingTalk request: attribution, the isolated intake judgment and the host's route, for the live runtime and replays alike |
+| `src/app/intake-route.ts` | Routes an admitted DingTalk request: attribution, the isolated judgment of whether it is new work, and the host's route, including the rule for which messages about a ticket reach its Codex chat, for the live runtime and replays alike |
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
 | `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |
 | `src/app/evals/judge.ts` | Checks a replay's recorded behaviour against each expectation of its case |
@@ -348,7 +348,7 @@ The app still has a few channel-specific integrations:
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/review-agent.ts` | Runs isolated model sessions for DingTalk routing, matter review and Codex ticket acceptance |
-| `src/app/intake-review.ts` | Defines the isolated DingTalk decision and searches bounded committed documentation in authorized workspaces |
+| `src/app/intake-review.ts` | Defines the isolated DingTalk decision (new ticket, new matter, existing work, stop, manual or ignore) and searches bounded committed documentation in authorized workspaces |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |

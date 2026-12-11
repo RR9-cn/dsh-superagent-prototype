@@ -64,7 +64,7 @@ function matter(title: string, triggerId: string) {
   memory.save({ evidence_id: `matter-dingtalk-${triggerId}`, title, background: '', progress: trigger.text, next: '', action: 'wait', reason: '' })
   return memory.list().find(item => item.title === title)!
 }
-function start(judge: (input: FollowInput) => Promise<FollowDecision>, options: { activities?: CodexActivity[]; turns?: ThreadTurn[] } = {}) {
+function start(judge: (input: FollowInput) => Promise<FollowDecision>, options: { activities?: CodexActivity[]; turns?: ThreadTurn[]; forward?: (ticket: Ticket, ids: readonly string[]) => string[] } = {}) {
   const effects = new Effects(store, new HealthBoard(), () => clock)
   const announce = vi.fn<(step: WorkStep) => void>()
   const note = vi.fn()
@@ -73,7 +73,8 @@ function start(judge: (input: FollowInput) => Promise<FollowDecision>, options: 
   const propose = workSteps({ store, effects, engine: { note }, authorized: () => true, paused: () => false, turns, send, announce, now: () => clock })
   const judged = vi.fn(judge)
   followWork({ store, effects, judge: judged, authorized: () => true, paused: () => false, propose, turns, now: () => clock,
-    ticketChat: () => ({ threadId: 'dsh-chat', workspace: '/w' }), activities: async () => options.activities ?? [] })
+    ticketChat: () => ({ threadId: 'dsh-chat', workspace: '/w' }), activities: async () => options.activities ?? [],
+    ...(options.forward ? { forward: options.forward } : {}) })
   effects.start()
   return { effects, announce, judged, note, send }
 }
@@ -106,6 +107,11 @@ it('keeps only citations of the judged messages and drops malformed fields', () 
     .toEqual({ kind: 'advance', step: '在预发复测', evidence_ids: ['e1'], reason: '已发布' })
   expect(groundedDecision({ kind: 'done', evidence_ids: ['made-up'] }, evidence)).toMatchObject({ kind: 'record' })
   expect(groundedDecision({ kind: 'advance', evidence_ids: ['e1'] }, evidence)).toMatchObject({ kind: 'record' })
+  // Only a ticket takes forwarded messages, and never the operator's own.
+  const mixed = [...evidence, { id: 'e2', at, from: 'operator' as const, text: '我先看看' }]
+  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e1', 'e2'] }, mixed)).toEqual({ kind: 'forward', evidence_ids: ['e1'] })
+  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e2'] }, mixed)).toMatchObject({ kind: 'record' })
+  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e1'] }, mixed, 'matter')).toMatchObject({ kind: 'record' })
   expect(FollowDecision.parse({ kind: 'later', step: 5, state: { action: 'soon', next: '重试' }, extra: 1 }))
     .toEqual({ kind: 'record', state: { next: '重试' } })
   expect(Object.keys(z.toJSONSchema(z.object({ decision: FollowDecision }), { io: 'input' }))).toContain('properties')
@@ -134,6 +140,19 @@ it('judges a ticket once its conversation is quiet and turns an advance into an 
   clock += 10 * MINUTE
   await effects.idle()
   expect(judged).toHaveBeenCalledTimes(1)
+  await effects.drain()
+})
+
+it('sends the requester’s confirmation to the ticket when it is done, but not the operator’s own words', async () => {
+  clock = Date.parse(later(0))
+  ticket()
+  const forward = vi.fn((_ticket: Ticket, ids: readonly string[]) => [...ids])
+  const { effects } = start(async input => ({ kind: 'done', evidence_ids: input.new_evidence.map(item => item.id) }), { forward })
+  message('tested', 4, '测试了，可以', 'li')
+  message('mine', 4.5, 'okk 那我合了', 'me')
+  clock = Date.parse(later(10))
+  await effects.idle()
+  expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 'ticket-1' }), ['tested'])
   await effects.drain()
 })
 

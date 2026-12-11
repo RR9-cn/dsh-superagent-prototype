@@ -118,6 +118,16 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
         const touched = new Set(messages.flatMap(item => (id => id ? [id] : [])(identity(workOf(item.messageId)))))
         return result(touched.size === expectation.equals, `${touched.size} 个`)
       }
+      case 'delivered':
+      case 'not_delivered': {
+        // The message itself reaching a ticket, at intake or forwarded by the follow-up; Codex gets it with the ticket's next input.
+        const routed = intake(message!.messageId)
+        const forwarded = outcome.events.find(event => event.type === 'forward' && event.ids.includes(triggerId!))
+        const reached = !!routed?.delivered || !!forwarded
+        const actual = forwarded ? `${beijingSecond(forwarded.at)} 跟进判断转给了 Codex` : routed?.delivered ? '入口送进了工单'
+          : `没有送进 Codex${routed ? `（入口：${routed.route}）` : ''}`
+        return result(expectation.then === 'delivered' ? reached : !reached, actual)
+      }
       case 'confirm': return result(true, nearby.length ? nearby.map(describeStep).join('；') : '没有提出步骤')
     }
   })

@@ -2,8 +2,9 @@
  * Follows each open piece of work, an open Codex ticket or an open matter, in one place. Messages said in its DingTalk
  * conversations after the last look, other than ones attributed to other work, are judged once they have been quiet for
  * two minutes, together with the work's state and its Codex chat: DSH's own chat for a ticket, the operator's own chat for
- * a matter. The judgment records, advances one step, or says the work looks done. A step is announced first and sent two
- * minutes later unless the operator says 「等等」 (see work-steps.ts). A matter's state and duplicates in the same
+ * a matter. The judgment records, forwards a person's messages to a ticket's Codex chat, advances one step, or says the
+ * work looks done. A forwarded message is what someone asked or answered, so it goes at once; a step is DSH's own idea, so
+ * it is announced first and sent two minutes later unless the operator says 「等等」 (see work-steps.ts). A matter's state and duplicates in the same
  * conversation are updated from the judgment. The raw messages stay the source; a failed or wrong look is corrected by the
  * next one.
  */
@@ -39,11 +40,11 @@ const BEIJING = 8 * 3_600_000
 
 const text = (max: number) => z.string().trim().max(max)
 /**
- * One judgment. Only `kind` and, for an advance or done, the cited `evidence_ids` matter; every other field may be missing
+ * One judgment. Only `kind` and, for a forward, an advance or done, the cited `evidence_ids` matter; every other field may be missing
  * or malformed, in which case it is dropped and the host fills what it can.
  */
 export const FollowDecision = z.object({
-  kind: z.enum(['record', 'advance', 'done']).catch('record'),
+  kind: z.enum(['record', 'forward', 'advance', 'done']).catch('record'),
   step: text(300).nullish().catch(undefined),
   evidence_ids: z.array(z.string()).max(8).nullish().catch(undefined),
   state: z.object({
@@ -182,10 +183,13 @@ export function followInput(store: Pick<Store, 'triggers' | 'get'>, work: Work, 
 }
 export type FollowInput = ReturnType<typeof followInput>
 
-/** Keeps cited IDs that are in the judged evidence; an advance or done without any becomes a record. */
-export function groundedDecision(decision: FollowDecision, evidence: readonly WorkEvidence[]): FollowDecision {
+/**
+ * Keeps cited IDs that are in the judged evidence; a forward, advance or done without any becomes a record. Only a ticket
+ * takes forwarded messages, and only ones the operator did not write: their own words to others are their work.
+ */
+export function groundedDecision(decision: FollowDecision, evidence: readonly WorkEvidence[], kind: Work['kind'] = 'ticket'): FollowDecision {
   if (decision.kind === 'record') return decision
-  const ids = new Set(evidence.map(item => item.id))
+  const ids = new Set(evidence.filter(item => decision.kind !== 'forward' || (kind === 'ticket' && item.from !== 'operator')).map(item => item.id))
   const cited = (decision.evidence_ids ?? []).filter(id => ids.has(id))
   if (!cited.length || (decision.kind === 'advance' && !decision.step)) {
     return { ...decision, kind: 'record', reason: `未引用本次消息：${decision.reason ?? ''}`.slice(0, 300) }
@@ -207,6 +211,8 @@ export interface FollowHost {
   turns?(chat: Pick<WorkChat, 'workspace' | 'threadId'>): Promise<readonly ThreadTurn[] | undefined>
   /** Whether the operator works in a ticket's chat. */
   operatorActive?(ticket: Ticket): boolean
+  /** Sends a person's messages to a ticket's Codex chat as they were written; returns the IDs that reached it. */
+  forward?(ticket: Ticket, triggerIds: readonly string[]): string[]
   /** Announces a step; returns false when the work already counts one down. */
   propose?(step: Omit<WorkStep, 'proposedAt' | 'dueAt' | 'state'>): boolean
   now?(): number
@@ -276,7 +282,7 @@ export function followWork(host: FollowHost): void {
     const others = works.filter(other => other.id !== work.id && other.conversations.some(id => work.conversations.includes(id)))
     const record = store.get(workFollowup(workId))
     const decision = groundedDecision(await host.judge(followInput(store, work, { ...(ticket ? { ticket } : {}), ...(matter ? { matter } : {}) },
-      evidence, record, others, chat ? { chat, turns } : undefined)), evidence)
+      evidence, record, others, chat ? { chat, turns } : undefined)), evidence, work.kind)
     store.atomic(() => {
       const saved = store.get(workFollowup(workId))
       if (saved && saved.through > through) return
@@ -298,6 +304,12 @@ export function followWork(host: FollowHost): void {
           next: decision.state?.next ?? matter.next, action: decision.kind === 'done' ? 'none' : decision.state?.action ?? matter.action,
           ...(decision.reason ? { reason: decision.reason } : {}) }, filed, merges)
       }
+      // A forward, and a confirmation that the ticket is done, reach its Codex chat as written; never the operator's own words.
+      if ((decision.kind === 'forward' || decision.kind === 'done') && ticket && host.forward) {
+        const own = new Set(evidence.filter(item => item.from === 'operator').map(item => item.id))
+        const ids = decision.evidence_ids!.filter(id => !own.has(id))
+        if (ids.length) host.forward(ticket, ids)
+      }
       const step = decision.kind === 'advance' && decision.step && acted < FOLLOW_DAILY_STEPS && !currentStep(store, workId)
         && (ticket || chat) && host.propose ? decision.step : undefined
       const proposed = step ? host.propose!({ id: key('work-step', workId, last), workId, kind: work.kind, title: work.title,
@@ -312,6 +324,13 @@ export function followWork(host: FollowHost): void {
   }, { limit: () => host.paused() ? 0 : 1, retry: [30_000, 600_000] })
 
   if (!effects.pending('work-followup-scan', 'scan')) effects.enqueue('work-followup-scan', 'scan', {})
+}
+
+/** Attaches each message to the ticket without following its thread; one the ticket cannot take is skipped. */
+export function forwardTo(engine: { attach(ticketId: string, triggerId: string, note?: string, subscribe?: boolean): unknown }) {
+  return (ticket: Ticket, triggerIds: readonly string[]) => triggerIds.filter(id => {
+    try { engine.attach(ticket.id, id, undefined, false); return true } catch { return false }
+  })
 }
 
 /** The recorded judgments and latest step of a piece of work, newest last. */

@@ -52,7 +52,7 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
-import { followWork } from './work-followup.ts'
+import { followWork, forwardTo } from './work-followup.ts'
 import { announcedSteps, currentStep, holdRequest, holdStep, stepNotice, workSteps, type WorkChat } from './work-steps.ts'
 import { localCodexThreadTurns } from '../executor/codex-thread-log.ts'
 import { evalDirectory } from './evals/cases.ts'
@@ -349,7 +349,7 @@ export class Runtime extends Service implements SourceHost {
             if (ticket) notify?.(ticket, 'step')
             else notify?.say(step.id, stepNotice(step), step.workId)
           } })
-        followWork({ store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns,
+        followWork({ store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns, forward: forwardTo(engine),
           judge: input => this.reviewAgent.reviewFollow(reviewModel(), input),
           operatorActive: ticket => codex.operatorActive(ticket.id),
           ticketChat: ticket => {

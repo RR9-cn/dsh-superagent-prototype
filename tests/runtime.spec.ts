@@ -1138,7 +1138,7 @@ describe('DingTalk with direct Codex execution', () => {
       .mockResolvedValueOnce({ kind: 'ignore', reason: '仅告知维护时段。' })
       .mockResolvedValueOnce({ kind: 'find_workspace', search_terms: ['导出'] })
       .mockResolvedValueOnce({ kind: 'accept', title: '修复导出空白页', acknowledgement: '我会修复导出时出现的空白页。',
-        codex_workspace: workspace, reviewed_ticket_ids: [], reason: '这是一个独立的导出缺陷。' })
+        codex_workspace: workspace, reason: '这是一个独立的导出缺陷。' })
     const notice = dingTalkMessage('isolated-notice', { text: '今晚八点维护，只是通知一下。' })
     const request = dingTalkMessage('isolated-change', { text: '帮我修一下报表导出时出现的空白页。' })
     expect(runtime.receiveDingTalk(notice)).toBe('stored')
@@ -1160,7 +1160,7 @@ describe('DingTalk with direct Codex execution', () => {
     vi.spyOn(ReviewAgent.prototype, 'reviewIntake')
       .mockResolvedValueOnce({ kind: 'find_workspace', search_terms: ['发票'] })
       .mockResolvedValueOnce({ kind: 'accept', title: '核查发票状态', acknowledgement: '我会查询发票状态。',
-        codex_workspace: '/unregistered', reviewed_ticket_ids: [], reason: '这是新的查询。' })
+        codex_workspace: '/unregistered', reason: '这是新的查询。' })
     const request = dingTalkMessage('isolated-missing-project', { text: '查一下 I1234 发票为什么没提交。' })
     expect(runtime.receiveDingTalk(request)).toBe('stored')
     await runtime.idle()

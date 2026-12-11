@@ -16,7 +16,7 @@ export const Expectation = z.object({
   /** For link_chat: done at or before this message. */
   by: z.string().regex(/^\d{2}:\d{2}:\d{2}$/).optional(),
   then: z.enum(['new_work', 'start', 'same_work', 'link_chat', 'step', 'step_allowed', 'not_sent', 'record', 'no_step',
-    'no_new_chat', 'no_new_work', 'done', 'work_count', 'confirm']),
+    'no_new_chat', 'no_new_work', 'done', 'work_count', 'confirm', 'delivered', 'not_delivered']),
   /** A label naming one piece of work within the case, so expectations can say two messages belong together. */
   work: z.string().optional(),
   /** A Codex chat ID or its leading characters. */
