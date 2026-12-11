@@ -179,6 +179,13 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
 | `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
 | `ticket-reminders` | Ticket reminders | Records one reminder for a Codex Ticket that waited for a person four hours without a change, or whose awaited reply is overdue, and queues its Gmail reminder | 1, none while paused | Checks every five minutes from 09:00 to 21:00 Beijing time |
+| `ticket-progress-scan` | New ticket evidence | Finds open Codex Tickets whose DingTalk conversations have new messages that did not reach the Ticket and have been quiet for two minutes, while Codex is not running a turn for it and the operator is not working in its chat | 1, none while paused | Checks every minute
+| `ticket-progress` | Ticket progress judgments | Asks an isolated review whether that evidence moves the Ticket forward (record, advance one step, or recheck acceptance) and records the judgment on the Ticket; a step is announced through `ticket-step` | 1, none while paused | At most 12 steps or rechecks and 48 judgments per Ticket per Beijing day
+| `ticket-step` | Announced ticket steps | Waits out a step's two-minute countdown, then sends it to the Ticket's Codex chat as a note Input unless the operator held it with 「等等」, a person gave new direction, Codex started another turn, or six hours passed; waits while the operator works in the chat | 1, none while paused | Once per announced step
+| `conversation-followup-scan` | Conversation follow-up | Finds DingTalk conversations, other than the operator's self-chat, that hold an open matter updated within three days and have new messages quiet for two minutes | 1, none while paused | Checks every minute
+| `conversation-followup` | Conversation follow-up | Reads the conversation's new messages with its matters and the operator's own Codex chat about the work, files them with one matter and folds in duplicates, and may announce one step for that chat | 1, none while paused | At most 48 looks and 12 steps per conversation per Beijing day
+| `chat-step` | Conversation follow-up | Sends an announced step to the operator's own Codex chat once its two-minute countdown ends unheld, unless they continued there themselves or six hours passed; waits while they work in the chat or a turn runs | 1, none while paused | Once per announced step
+| `dingtalk-say` | DingTalk notices | Sends one message about a followed conversation, such as a step it is about to take, to the operator's self-chat | 1, none while paused | 5 s doubling to 5 min
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
@@ -319,6 +326,16 @@ The app still has a few channel-specific integrations:
 | `src/app/dingtalk-notify.ts` | Notices about Codex Tickets sent from the operator's DWS account to their DingTalk self-chat, the map from a sent notice to its Ticket, and the operator's self-chat identity |
 | `src/app/ticket-waiting.ts` | What a Codex Ticket waits for from someone else, when to look again, and the messages since in its conversation |
 | `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
+| `src/app/ticket-progress.ts` | Evidence quietly collected from a Codex Ticket's DingTalk conversations, the recorded progress judgments, and their replay over a Ticket's past |
+| `src/app/ticket-steps.ts` | Says before it does: the step counting down on a Codex Ticket, its hold by 「等等」 or Mate, and its delivery as a note |
+| `src/app/conversation-followup.ts` | Follows DingTalk conversations that hold open matters: their new messages, the operator's own Codex chat behind them, and steps announced before they are sent there |
+| `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
+| `src/app/intake-route.ts` | Routes an admitted DingTalk request: attribution, the isolated intake judgment and the host's route, for the live runtime and replays alike |
+| `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
+| `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |
+| `src/app/evals/judge.ts` | Checks a replay's recorded behaviour against each expectation of its case |
+| `src/app/evals/runs.ts` | Replay runs: one at a time, each case replayed and judged in turn, saved as it goes |
+| `src/app/evals/api.ts` | The evaluation set, case building, runs and results for the management API |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
@@ -442,6 +459,11 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/dingtalk-notify.spec.ts` | Notice wording, one notice per person stage, skipped stale notices and no resend after a lost status |
 | `tests/ticket-waiting.spec.ts` | Parsing a reported wait, its due and extension, messages since, the overdue reminder and its mail |
 | `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |
+| `tests/ticket-progress.spec.ts` | Which conversation messages count as new evidence, grounded citations, settled and limited judgments that change nothing, and replay in bursts |
+| `tests/ticket-steps.spec.ts` | Hold replies, the countdown and its note to Codex, holds, the reasons a step is dropped, waiting for the operator, and a judgment becoming a step |
+| `tests/conversation-followup.spec.ts` | Which conversations and messages are followed, finding the operator's Codex chat, forgiving answers, folding duplicate matters, and announcing, holding, dropping and sending a step |
+| `tests/evals.spec.ts` | A sandbox replay through the live judging code with stand-in model answers, judging right and wrong behaviour, and a saved run |
+| `tests/attribution.spec.ts` | Placing a message by a quote, its conversation, a pasted Codex reply or a shared pipeline name, and what the intake card says about it |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |

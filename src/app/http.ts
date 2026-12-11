@@ -33,6 +33,10 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
+import { progressView, type ReplayStep } from './ticket-progress.ts'
+import { holdStep } from './ticket-steps.ts'
+import { holdChatStep } from './conversation-followup.ts'
+import type { EvalApi } from './evals/api.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -55,6 +59,12 @@ export interface HttpHost {
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
+  /** Judges a Codex ticket's past conversation evidence in order without saving or sending anything. */
+  replayProgress?(ticketId: string, limit: number): Promise<ReplayStep[]>
+  /** Replay evaluation: the evaluation set, building a case, runs and their results. */
+  evals?: EvalApi
+  /** One follow-up look at a DingTalk conversation, judged but not applied. */
+  previewFollowup?(conversationId: string): Promise<unknown>
   readonly codexConnection?: Pick<CodexConnection, 'summary' | 'view' | 'install'>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
@@ -175,6 +185,7 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
+  const evals = () => { if (!runtime.evals) throw new RouteError(400, 'Replay evaluation needs direct Codex execution'); return runtime.evals }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'POST memory/codex/backfill': async ({ body }) => {
@@ -213,6 +224,32 @@ function routes(runtime: HttpHost): Routes {
         .min(1).max(200) }).strict().parse(await body(64_000))
       const memory = new MatterMemory(runtime.store)
       return runtime.store.atomic(() => ({ dismissed: items.filter(item => memory.dismiss(item.id, item.at)).map(item => item.id) }))
+    },
+    'GET evals': () => evals().overview(),
+    'GET evals/cases/:id': ({ params }) => evals().case(params.id) ?? (() => { throw new RouteError(404, 'Case not found') })(),
+    'POST evals/cases': async ({ body }) => evals().build(await body(64_000)),
+    'POST evals/cases/:id/delete': ({ params }) => { if (!evals().remove(params.id)) throw new RouteError(404, 'Case not found'); return { deleted: true as const } },
+    'POST evals/runs': async ({ body }) => {
+      const { cases } = z.object({ cases: z.array(z.string().max(80)).max(50).optional() }).strict().parse(await body(4096) ?? {})
+      try { return evals().start(cases) } catch (error) { throw new RouteError(400, error instanceof Error ? error.message : String(error)) }
+    },
+    'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
+    'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
+    'POST followups/preview': async ({ body }) => {
+      const { conversationId } = z.object({ conversationId: z.string().min(1).max(200) }).strict().parse(await body(1024))
+      if (!runtime.previewFollowup) throw new RouteError(400, 'Conversation follow-up needs direct Codex execution')
+      return { preview: await runtime.previewFollowup(conversationId) }
+    },
+    'POST mate/followup-steps/hold': async ({ body }) => {
+      const { conversationId, stepId } = z.object({ conversationId: z.string().min(1).max(200), stepId: z.string().min(1).max(200) })
+        .strict().parse(await body(1024))
+      if (!holdChatStep(store, conversationId, stepId, 'Mate')) throw new RouteError(400, 'This step is no longer counting down')
+      return { held: true as const }
+    },
+    'POST mate/tickets/:id/hold-step': async ({ params, body }) => {
+      const { stepId } = z.object({ stepId: z.string().min(1).max(200) }).strict().parse(await body(1024))
+      if (!holdStep(store, ticket(params.id), stepId, 'Mate')) throw new RouteError(400, 'This step is no longer counting down')
+      return { held: true as const }
     },
     'POST mate/tickets/:id/wait-longer': async ({ params, body }) => {
       const { updatedAtMs } = z.object({ updatedAtMs: z.number().int().nonnegative() }).strict().parse(await body(1024))
@@ -260,6 +297,12 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    'GET tickets/:id/progress': ({ params }) => progressView(store, store.tickets.get(ticket(params.id))!),
+    'POST tickets/:id/progress/replay': async ({ params, body }) => {
+      const { limit } = z.object({ limit: z.number().int().min(1).max(48).default(24) }).strict().parse(await body() ?? {})
+      if (!runtime.replayProgress) throw new RouteError(400, 'Ticket progress needs direct Codex execution')
+      return { steps: await runtime.replayProgress(ticket(params.id), limit) }
+    },
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/confirm-completion': async ({ params, body }) => {
       const { triggerId } = z.object({ triggerId: z.string().min(1).max(160) }).strict().parse(await body())

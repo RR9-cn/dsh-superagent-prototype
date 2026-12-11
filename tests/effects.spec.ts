@@ -237,7 +237,7 @@ it('pulls DingTalk into conversation memory on a five-minute schedule without cr
   expect(review).toHaveBeenCalledTimes(1)
 })
 
-it('excludes outbound direct messages from DingTalk memory and ticket review', async () => {
+it('keeps outbound direct messages in DingTalk memory alongside received ones', async () => {
   clock = Date.parse('2026-11-29T01:30:00Z')
   const at = '2026-11-29T01:29:45Z'
   store.set(sentNotice('notice'), { ticketId: 'ticket', conversationId: 'self' })
@@ -258,12 +258,12 @@ it('excludes outbound direct messages from DingTalk memory and ticket review', a
   dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review,
     enabled: () => true, signal: new AbortController().signal, now: () => clock })
   await effects.idle()
-  expect(store.read.dingTalkConversation('colleague', 20)).toMatchObject([{ meta: { messageId: 'received' } }])
+  expect(store.read.dingTalkConversation('colleague', 20).map(item => item.meta.messageId).sort()).toEqual(['received', 'sent'])
   expect(store.read.dingTalkConversation('self', 20)).toEqual(expect.arrayContaining([
     expect.objectContaining({ meta: expect.objectContaining({ messageId: 'self-message' }) }),
   ]))
   expect(store.read.dingTalkConversation('group', 20)).toMatchObject([{ meta: { messageId: 'group-message' } }])
-  expect(review).toHaveBeenCalledTimes(3)
+  expect(review).toHaveBeenCalledTimes(4)
 })
 
 it('pauses proactive DingTalk memory reads from 21:00 to 09:00 Beijing time', async () => {

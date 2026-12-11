@@ -11,11 +11,12 @@ import { Later, PollAgain, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince } from './ticket-waiting.ts'
+import { STEP_COUNTDOWN_MS, currentStep, stepQuote, ticketStep } from './ticket-steps.ts'
 import { preview } from './views/text.ts'
 
 /** Every notice starts with this mark, so the listener and the memory pull never take one for a request. */
 export const NOTICE_MARK = '【SuperAgent】'
-export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed' | 'stopped'
+export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed' | 'stopped' | 'step' | 'held'
 const SCAN_MS = 30_000
 const native = z.string().regex(/^[\w:@.+=/-]{1,160}$/)
 const sendResult = z.object({ result: z.object({ result: z.object({ openTaskId: native }) }) })
@@ -25,7 +26,7 @@ const sendStatus = z.object({ messageRef: z.object({ openConversationId: native,
 const receipt = family<{ state: 'sending'; taskId?: string } | { state: 'sent'; messageId: string; conversationId: string }
   | { state: 'skipped' }>('dingtalk-notice-receipt:')
 /** A sent notice by its DingTalk message ID, so a reply that quotes it can reach its ticket. */
-export const sentNotice = family<{ ticketId: string; conversationId: string; at?: string }>('dingtalk-notice:')
+export const sentNotice = family<{ ticketId: string; conversationId: string; at?: string; followup?: string }>('dingtalk-notice:')
 const STATUS: Record<string, string> = { answer: '需要你回答', review: '做完了，等你验收', acceptance_failed: '自动验收没通过',
   failed: '执行失败', blocked: '卡住了', delivery: '输入没送到 Codex' }
 
@@ -42,14 +43,10 @@ export function operatorChat(store: Pick<Store, 'db'>): { selfChat?: string; ope
   const selfChat = typeof chat?.id === 'string' ? chat.id : undefined
   if (!selfChat) return {}
   const writer = store.db.prepare(`SELECT value ->> '$.actor.id' AS id FROM trigger WHERE value ->> '$.source' = 'dingtalk'
-    AND value ->> '$.meta.conversationId' = ? LIMIT 1`).get(selfChat)
+    AND value ->> '$.meta.conversationId' = ? ORDER BY rowid LIMIT 1`).get(selfChat)
   return { selfChat, ...(typeof writer?.id === 'string' ? { operator: writer.id } : {}) }
 }
 
-export function isOperatorDirectToOthers({ selfChat, operator }: ReturnType<typeof operatorChat>,
-  conversationId: string, senderId: string): boolean {
-  return !!selfChat && operator === senderId && conversationId !== selfChat
-}
 const noticeId = (ticketId: string, kind: NoticeKind, key: string) =>
   createHash('sha256').update(ticketId).update('\0').update(kind).update('\0').update(key).digest('hex').slice(0, 32)
 
@@ -67,6 +64,8 @@ function keyOf(store: Pick<Store, 'get'>, ticket: Ticket, kind: NoticeKind): str
     case 'reminder': return currentReminder(store, ticket)?.key
     case 'completed': return ticket.ended?.outcome === 'completed' ? ticket.ended.at : undefined
     case 'stopped': return ticket.ended?.outcome === 'stopped' && ticket.ended.by === 'human' ? ticket.ended.at : undefined
+    case 'step': return currentStep(store, ticket.id)?.id
+    case 'held': { const step = store.get(ticketStep(ticket.id)); return step?.state === 'held' ? step.id : undefined }
   }
 }
 
@@ -109,6 +108,15 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
       return `${NOTICE_MARK}${title}完成了（${how}）。${summary && ticket.ended?.by !== 'human' ? `\n${summary}` : ''}`
     }
     case 'stopped': return `${NOTICE_MARK}好，${title}我停了，不再做。`
+    case 'step': {
+      const step = currentStep(store, ticket.id)
+      if (!step) return ''
+      return `${NOTICE_MARK}${title}${stepQuote(step)}。${Math.round(STEP_COUNTDOWN_MS / 60_000)} 分钟后我让 Codex 接着做：${preview(step.step, 200)}\n不用回我，要拦就回复「等等」。`
+    }
+    case 'held': {
+      const step = store.get(ticketStep(ticket.id))
+      return step?.state === 'held' ? `${NOTICE_MARK}好，${title}这一步先不做：${preview(step.step, 120)}` : ''
+    }
   }
 }
 
@@ -150,7 +158,7 @@ export function dingTalkNotices(host: {
   lifetime: AbortSignal
   /** Whether the operator is working in the ticket's Codex chat right now, where they already see what needs them. */
   operatorActive?(ticket: Ticket): boolean
-}): (ticket: Ticket, kind: NoticeKind) => void {
+}): ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, followup: string): void } {
   const { store, effects, dws: config } = host
   const operator = config.profile.split(':')[1]
   const dws = async (args: string[], action: string) => readPilotJson(await host.command(config.cli,
@@ -213,5 +221,33 @@ export function dingTalkNotices(host: {
     throw new PollAgain('Next check for tickets that need you', SCAN_MS)
   }, { limit: () => host.paused() ? 0 : 1 })
   if (!effects.pending('dingtalk-notify-scan', 'scan')) effects.enqueue('dingtalk-notify-scan', 'scan', {})
-  return notify
+  // A message about a conversation it follows rather than a ticket, such as a step it is about to take there.
+  effects.handle('dingtalk-say', async ({ text, followup }, id) => {
+    const previous = store.get(receipt(id))
+    if (previous?.state === 'sent' || previous?.state === 'skipped') return
+    if (!operator) { store.set(receipt(id), { state: 'skipped' }); return }
+    if (host.paused() || host.lifetime.aborted) throw new Later('DingTalk notices are paused.')
+    let taskId = previous?.state === 'sending' ? previous.taskId : undefined
+    if (!taskId) {
+      store.set(receipt(id), { state: 'sending' })
+      const sent = sendResult.safeParse(await dws(['chat', '+messages-send', '--as', 'user', '--user', operator, '--text', text,
+        '--idempotency-key', id, '--yes'], 'DWS notice send')).data
+      if (!sent) throw new Error('DWS did not return a send task for the notice.')
+      taskId = sent.result.result.openTaskId
+      store.set(receipt(id), { state: 'sending', taskId })
+    }
+    const status = sendStatus.safeParse(await dws(['chat', '+messages-query-send-status', '--open-task-id', taskId],
+      'DWS notice status')).data
+    if (!status) throw new Later('Waiting for DingTalk to deliver the notice.', 3000)
+    const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
+    store.atomic(() => {
+      store.set(receipt(id), { state: 'sent', messageId, conversationId })
+      store.set(sentNotice(messageId), { ticketId: '', conversationId, at: new Date().toISOString(), followup })
+    })
+  }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
+  const say = (id: string, text: string, followup: string) => {
+    if (!operator || store.get(receipt(id)) || effects.pending('dingtalk-say', id)) return
+    effects.enqueue('dingtalk-say', id, { text, followup })
+  }
+  return Object.assign(notify, { say })
 }

@@ -158,6 +158,24 @@ export class CodexExecutor implements Executor {
     return observed.thread.id === threadId && realpathSync(observed.thread.cwd) === workspace
   }
 
+  /**
+   * Sends one prompt to a Codex chat no open ticket is bound to, such as the operator's own chat that DSH follows for a matter.
+   * `busy` while a turn runs there; the caller tries again later.
+   */
+  async sendToChat(workspace: string, threadId: string, prompt: string): Promise<'sent' | 'busy'> {
+    const bridge = this.clientFor(workspace)
+    if (!bridge) throw new Error('This Codex workspace is not authorized')
+    const bound = this.store.db.prepare(`SELECT b.ticket FROM codex_ticket_binding b JOIN ticket t ON t.id = b.ticket
+      WHERE json_extract(b.value, '$.threadId') = ? AND t.open = 1 LIMIT 1`).get(threadId)
+    if (bound) throw new Error('An open ticket owns this Codex chat')
+    const history = await bridge.read(threadId)
+    if (history.thread.id !== threadId || realpathSync(history.thread.cwd) !== workspace) throw new Error('Codex chat workspace changed')
+    if (history.thread.status.type !== 'idle') return 'busy'
+    const receipt = await bridge.send(threadId, prompt)
+    if (receipt.threadId !== threadId) throw new Error('Codex receipt belongs to another chat')
+    return 'sent'
+  }
+
   accepts(workspace: string): boolean {
     if (!this.roots.some(root => within(root, workspace))) return false
     try { return realpathSync(workspace) === workspace && statSync(workspace).isDirectory() } catch { return false }
@@ -401,6 +419,14 @@ export class CodexExecutor implements Executor {
       }
       const held = binding.threadId ? await this.inputHold(ticket, binding) : undefined
       if (held) throw new PollAgain(held.reason, held.after)
+      // A ticket continuing a chat the operator already uses does not interrupt them: its first turn waits until they stop.
+      if (binding.threadId && !binding.turnId) {
+        const turns = await this.readTurns(binding, { tail: true }).catch(() => undefined)
+        const at = turns && operatorActivity(turns)
+        if (at !== undefined && Date.now() - at < OPERATOR_ACTIVE_MS) {
+          throw new PollAgain('Waiting for the operator to stop working in this Codex chat', Math.max(30_000, OPERATOR_ACTIVE_MS - (Date.now() - at)))
+        }
+      }
       if (binding.threadId) {
         const other = this.store.db.prepare(`SELECT ticket FROM codex_ticket_binding
           WHERE ticket <> ? AND json_extract(value, '$.threadId') = ? AND json_extract(value, '$.current') IS NOT NULL LIMIT 1`)

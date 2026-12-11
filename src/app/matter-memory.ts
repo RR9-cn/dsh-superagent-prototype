@@ -331,6 +331,8 @@ export class MatterMemory {
   }
 
   pending(id: string): MatterEvidence | undefined { return this.store.get(evidence(id)) }
+  /** The matter a piece of evidence was filed with, once it was reviewed. */
+  handledBy(id: string): string | undefined { return this.store.get(handled(id)) }
 
   read(ids: readonly string[], matterId?: string) {
     const requested = ids.length || matterId ? ids : this.store.keys(evidence).slice(0, 30).map(id => id.slice(evidence.prefix.length))
@@ -452,6 +454,39 @@ export class MatterMemory {
         same_conversation: here(matter),
         decisions: (matter.entries ?? []).filter(entry => entry.type === 'decision' && !entry.versions[0].resolution).length,
         open_questions: (matter.entries ?? []).filter(entry => entry.type === 'question' && !entry.versions[0].resolution).length }))
+  }
+
+  /**
+   * Applies a conversation follow-up to one open matter: its current fields, the messages it read and the duplicates it
+   * found, which are folded in and removed. A new matter is created when `id` is absent. Messages that were not yet linked to
+   * any matter are marked as handled here, so the per-message intake does not file them again. Returns the matter ID.
+   */
+  applyFollowup(id: string | undefined, fields: Pick<Matter, 'title' | 'progress' | 'next' | 'action'> & { reason?: string },
+    messages: readonly (MatterEvidence & { evidenceId: string })[], mergeIds: readonly string[] = []): string | undefined {
+    return this.store.atomic(() => {
+      const prior = id ? this.store.get(items(id)) : undefined
+      if (id && (!prior || prior.closed || prior.ticketId)) return undefined
+      const merged = mergeIds.flatMap(other => {
+        const matter = other !== prior?.id ? this.store.get(items(other)) : undefined
+        return matter && !matter.closed && !matter.ticketId ? [matter] : []
+      })
+      const first = messages[0]
+      if (!prior && !first) return undefined
+      const matterId = prior?.id ?? key('matter', 'followup', first!.group, first!.reference)
+      const fresh = messages.filter(message => this.store.get(handled(message.evidenceId)) === undefined)
+      const sources = uniqueSources([...prior?.sources ?? [], ...merged.flatMap(matter => matter.sources),
+        ...fresh.map(({ evidenceId: _id, content, context: _context, ...reference }) => ({ ...reference,
+          content: content.replace(/\s+/g, ' ').slice(0, 200) }))]).slice(0, 16)
+      const entries = [...prior?.entries ?? [], ...merged.flatMap(matter => matter.entries ?? [])]
+      const at = [prior?.at, ...merged.map(matter => matter.at), ...messages.map(message => message.at)]
+        .filter((value): value is string => !!value).sort().at(-1)!
+      this.store.set(items(matterId), { ...prior ?? { background: '' }, ...fields, reason: fields.reason ?? prior?.reason ?? '',
+        id: matterId, at, sources, entries: entries.length ? compactEntries(entries) : entries })
+      for (const matter of merged) this.remove(matter.id)
+      for (const message of fresh) this.store.set(handled(message.evidenceId), matterId)
+      for (const message of messages) this.store.delete(evidence(message.evidenceId))
+      return matterId
+    })
   }
 
   /** Binds an open draft to the ticket it was started as, so it is not watched any more and retires with that ticket. */

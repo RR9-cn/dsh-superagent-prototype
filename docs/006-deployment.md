@@ -47,7 +47,7 @@ DSH reaches Codex Desktop with the Codex Bridge client vendored in `vendor/codex
 
 Codex results require a correlated turn and a structured completion report with evidence. Uncertain writes stay in reconciliation. The normal read/write loop uses Codex Desktop through its native relay. Ending the DSH ticket stops further dispatch; use Codex Desktop if a running turn also needs interruption. This profile leaves automatic DingTalk replies disabled.
 
-The DingTalk listener sends group messages, incoming direct messages, operator self-chat messages, and verified mentions through the same intake. Once DSH knows the operator's self-chat and sender ID, it discards direct messages the operator sent to other people before intake and during scheduled memory readback. A reply from another person can still use its quoted message and nearby conversation history. An unaddressed group message is evaluated using the configured admission policy. A verified mention can strengthen the same message's admission even if the group copy arrived first.
+The DingTalk listener sends group messages, incoming direct messages, operator self-chat messages, and verified mentions through the same intake. Direct messages the operator sends to other people go through intake too. Once DSH knows the operator's self-chat and sender ID, their card, and their entry in another message's batch, carry `operator_wrote_to_someone_else`, so the evaluation keeps them as a matter or ignores them and never takes them as a request. They also count as evidence for an open ticket's conversation. An unaddressed group message is evaluated using the configured admission policy. A verified mention can strengthen the same message's admission even if the group copy arrived first.
 
 ## Draft tickets
 

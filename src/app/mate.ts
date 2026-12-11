@@ -10,6 +10,8 @@ import { preview } from './views/text.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince, waitingDue } from './ticket-waiting.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
+import { currentStep, stepQuote, type TicketStep } from './ticket-steps.ts'
+import { matterStep } from './conversation-followup.ts'
 
 /** At most this many matters and proposals reach the panel; the rest are counted. */
 const MATTER_LIMIT = 6
@@ -24,7 +26,7 @@ const RECENT_DECISIONS = 300
 
 type MateWaiting = { for: string; what: string; until?: string; due: string; overdue: boolean; newMessages: number; latestMessage?: string }
 
-function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string, waiting?: MateWaiting) {
+function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string, next?: string, waiting?: MateWaiting, step?: TicketStep) {
   const report = latestReport(ticket)
   const startedAt = latestAssignment(ticket)?.startedAt
   const stage = ticketStage(ticket)
@@ -35,7 +37,8 @@ function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string,
     summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
     ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}),
-    ...(next ? { next: preview(next, 160) } : {}), ...(startedAt ? { startedAt } : {}), ...(waiting ? { waiting } : {}) }
+    ...(next ? { next: preview(next, 160) } : {}), ...(startedAt ? { startedAt } : {}), ...(waiting ? { waiting } : {}),
+    ...(step ? { step: { id: step.id, text: preview(step.step, 200), quote: stepQuote(step), reason: preview(step.reason, 200), dueAt: step.dueAt } } : {}) }
 }
 
 /** What an idle ticket waits for from someone else, and whether its reminder already says it is overdue. */
@@ -54,7 +57,7 @@ function waitingOf(store: Store, ticket: Ticket): MateWaiting | undefined {
  * Matters it noticed that are not tickets yet: ready to move first, then the ones waiting on a change, newest first.
  * Ones not updated for three days are listed apart, so they can be cleared up without crowding the current ones.
  */
-function watchedMatters(matters: readonly Matter[], now: number) {
+function watchedMatters(store: Store, matters: readonly Matter[], now: number) {
   const open = matters.filter(matter => !matter.ticketId && (matter.action === 'act' || matter.action === 'wait'))
     .sort((a, b) => (a.action === b.action ? 0 : a.action === 'act' ? -1 : 1) || b.at.localeCompare(a.at))
   const since = new Date(now - STALE_AFTER_MS).toISOString()
@@ -67,7 +70,8 @@ function watchedMatters(matters: readonly Matter[], now: number) {
       next: preview(matter.next || matter.progress, 160), at: matter.at,
       ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
       ...(matter.sources[0] ? { source: matter.sources[0].source } : {}),
-      decisions: open('decision'), questions: open('question'), messages: matter.sources.length }
+      decisions: open('decision'), questions: open('question'), messages: matter.sources.length,
+      ...((step => step ? { step } : {})(matterStep(store, matter))) }
   }
   return {
     matters: fresh.slice(0, MATTER_LIMIT).map(card),
@@ -103,12 +107,12 @@ export function mateSnapshot(store: Store, now = Date.now()) {
   const present = (ticket: Ticket) => {
     const row = ticket.executionTarget === 'codex' ? boundThread.get(ticket.id) as { threadId?: unknown } | undefined : undefined
     return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined, currentReminder(store, ticket)?.at,
-      notes.get(ticket.id)?.next, waitingOf(store, ticket))
+      notes.get(ticket.id)?.next, waitingOf(store, ticket), currentStep(store, ticket.id))
   }
   return {
     tickets: store.tickets.open().sort(newestFirst).map(present),
     results: store.tickets.recentCompleted(8).map(present),
-    ...watchedMatters(memory.list(), now),
+    ...watchedMatters(store, memory.list(), now),
     proposals: proposals(store, now),
   }
 }

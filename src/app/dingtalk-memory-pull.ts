@@ -1,5 +1,5 @@
 /** Scheduled readback of DingTalk messages for short-term memory and open-ticket review. */
-import { isOperatorDirectToOthers, isOwnNotice, operatorChat } from './dingtalk-notify.ts'
+import { isOwnNotice } from './dingtalk-notify.ts'
 import { z } from 'zod'
 import { key } from '../core/index.ts'
 import { family } from '../kv.ts'
@@ -83,7 +83,6 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
     }
     if (!enabled() || signal.aborted) throw new PollAgain('DingTalk memory pull is paused', interval)
     store.atomic(() => {
-      const account = operatorChat(store)
       const insert = store.db.prepare('INSERT OR IGNORE INTO dingtalk_memory_pull (id, conversation, at, value) VALUES (?, ?, ?, ?)')
       const prune = store.db.prepare(`DELETE FROM dingtalk_memory_pull WHERE conversation = ? AND id NOT IN
         (SELECT id FROM dingtalk_memory_pull WHERE conversation = ? ORDER BY at DESC, id DESC LIMIT 20)`)
@@ -94,7 +93,6 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
           const item = message.safeParse(value).data
           // SuperAgent's own notices in the self-chat are never evidence of progress.
           if (!item || item.openConversationId !== id || isOwnNotice(item.content)
-            || (conversation.singleChat && isOperatorDirectToOthers(account, id, item.senderOpenDingTalkId))
             || !(memorySignal(item.content) || retain?.(id, conversation.singleChat, item.content))) continue
           const timestamp = dateOf(item.createTime)
           if (!Number.isFinite(timestamp) || timestamp < start || timestamp >= end) continue

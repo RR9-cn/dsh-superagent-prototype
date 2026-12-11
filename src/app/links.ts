@@ -77,8 +77,13 @@ export async function candidateCard(host: LinkHost, candidate: Candidate, conver
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   // Format the primary trigger like a worker input (including the message it replies to) and summarize earlier batch triggers as cards.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
+  // Earlier messages in the batch that the operator wrote to someone else carry the same mark as a primary one.
+  const outbound = dingTalk && host.store instanceof Store ? operatorChat(host.store) : {}
+  const wroteElsewhere = (trigger: Trigger) => !!outbound.operator && trigger.actor.id === outbound.operator
+    && dingTalkMeta(trigger.meta)?.conversationId !== outbound.selfChat
   return { ...triggerMessage(primary, sourceLink(primary), undefined, repliedTo(host, primary)), strength: candidate.strength,
-    mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
+    mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => ({ ...triggerCard(trigger),
+      ...(wroteElsewhere(trigger) ? { operator_wrote_to_someone_else: true } : {}) })) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     ...(dingTalk ? { addressed: primary.addressed, open_dingtalk_work: openDingTalkWork(host.store, primary),

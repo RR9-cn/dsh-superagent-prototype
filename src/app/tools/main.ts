@@ -18,6 +18,7 @@ import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { DINGTALK, dingTalkMeta } from '../../sources/dingtalk.ts'
 import { operatorChat } from '../dingtalk-notify.ts'
+import { attribution } from '../attribution.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -26,7 +27,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'db'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'db' | 'get'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -40,6 +41,8 @@ export interface MainToolsHost {
   decideMemory?(ticketId: string, evidenceId: string, action: 'continue' | 'close'): string
   codexProjects?(triggerId: string): Promise<{ path: string; label: string }[]>
   codexThread?(workspace: string, threadId: string): Promise<boolean>
+  /** A recent Codex chat of the operator's that this route may continue, as attribution offered it. */
+  continuableChat?(threadId: string): { workspace: string } | undefined
   dingTalkContext?(triggerId: string, signal: AbortSignal): Promise<Record<string, unknown>>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
@@ -140,7 +143,9 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
         && !!conversation && dingTalkMeta(original.meta)?.conversationId === conversation
         && host.engine.candidate(trigger.id)?.strength === 'explicit'
         && (!ticket.ended || completedDingTalkWork(host.store, trigger, ticket.id).length > 0)
-      if (!dingTalk || ticket.executionTarget !== 'codex' || (!sameThread && !directFollowup)) {
+      // Attribution placed this message in the ticket's work, whichever thread it is in.
+      const attributed = item.kind === 'attach' && host.store.get(attribution(trigger.id))?.ticketId === ticket.id && !ticket.ended
+      if (!dingTalk || ticket.executionTarget !== 'codex' || (!sameThread && !directFollowup && !attributed)) {
         return { refused: 'Use the verified message thread. A different thread requires an explicit direct message from the original requester in the same conversation, with a routing note. An ended ticket must have been completed by the executor and retain its Codex binding.' }
       }
       subscribe = !!sameThread
@@ -171,9 +176,12 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       const project = (await host.codexProjects(item.trigger_id)).find(project => project.path === item.codex_workspace)
       if (!project) return { refused: 'Choose an available Codex workspace from orchestrator_codex_projects.' }
       const existingThread = item.codex_thread_id
-      if (existingThread && (!trigger.text.includes(`codex://threads/${existingThread}`)
-        || !await host.codexThread?.(project.path, existingThread))) {
-        return { refused: 'Continuing an existing Codex thread requires its explicit link in the original request and the same workspace.' }
+      const offered = existingThread ? host.continuableChat?.(existingThread) : undefined
+      const owned = existingThread ? host.store.db.prepare(`SELECT 1 FROM codex_ticket_binding b JOIN ticket t ON t.id = b.ticket
+        WHERE json_extract(b.value, '$.threadId') = ? AND t.open = 1 LIMIT 1`).get(existingThread) : undefined
+      if (existingThread && (owned || !(offered ? offered.workspace === project.path
+        : trigger.text.includes(`codex://threads/${existingThread}`) && await host.codexThread?.(project.path, existingThread)))) {
+        return { refused: 'Continue only an unowned Codex chat in the same workspace: one listed in recent_codex_chats, or one the request links explicitly.' }
       }
       if (expectedEval && (host.engine.candidate(item.trigger_id)?.evalId !== expectedEval || host.store.settings().paused)) {
         return { refused: 'The assessment is no longer active.' }
@@ -238,7 +246,15 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
         host.matters!.observe(evidenceId, { source: 'DingTalk', at: trigger.at, group: meta.conversationId, reference: meta.messageId,
           content: trigger.text.slice(0, 1000), triggerId: trigger.id, sender: trigger.actor.id,
           ...(trigger.addressed ? { addressed: trigger.addressed } : {}) })
-        if (!host.matters!.pending(evidenceId)) return { refused: 'This message was already applied to a matter.' }
+        if (!host.matters!.pending(evidenceId)) {
+          // The conversation follow-up may have filed it first; the message is kept, so it needs no other decision.
+          const filed = host.matters!.handledBy(evidenceId)
+          if (!filed) return { refused: 'This message was already applied to a matter.' }
+          const decision = host.quietly(() => host.engine.decide(item.trigger_id, { kind: 'ignore',
+            reason: `Kept with matter ${filed}`, audit: { matter: filed } }))
+          return { decision: decision.kind, reason: `Kept with matter ${filed}`, matter_id: filed, created: false,
+            triggerIds: decision.triggerIds } as Routed & { matter_id: string; created: boolean }
+        }
         const changes = [
           ...(item.matter_decision?.trim() ? [{ op: 'add' as const, type: 'decision' as const, text: item.matter_decision.trim() }] : []),
           ...(item.matter_question?.trim() ? [{ op: 'ask' as const, text: item.matter_question.trim() }] : []),
@@ -260,7 +276,10 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
 /** Applies an isolated routing result only to the evaluation that requested it. */
 export async function applyIntakeRoute(host: MainToolsHost, triggerId: string, evalId: string, decision: Omit<RouteItem, 'trigger_id'>) {
   if (host.engine.candidate(triggerId)?.evalId !== evalId) return { refused: 'The assessment is no longer active.' }
-  const item = RouteItemSchema.parse({ ...decision, trigger_id: triggerId })
+  const parsed = RouteItemSchema.parse({ ...decision, trigger_id: triggerId })
+  // A matter's current state is descriptive; when the review left it out, the message itself stands in for it.
+  const text = parsed.kind === 'matter' && !parsed.memory_progress?.trim() ? host.store.triggers.get(triggerId)?.text.trim() : undefined
+  const item = text ? { ...parsed, memory_progress: text.replace(/\s+/g, ' ').slice(0, 350) } : parsed
   const problem = invalid(item)
   if (problem) return { refused: problem }
   const result = await route(host, item, new Map(), evalId)

@@ -306,6 +306,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST mate/matters/dismiss': { body: true, answer: () => ({ dismissed: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
   'POST mate/tickets/:id/answer': { body: true, answer: () => ({ answered: true }) },
+  'POST mate/tickets/:id/hold-step': { body: true, answer: () => ({ held: true as const }) },
+  'POST mate/followup-steps/hold': { body: true, answer: () => ({ held: true as const }) },
+  'POST followups/preview': { body: true, answer: () => ({ preview: null }) },
+  'GET evals': { answer: () => ({ cases: [], runs: [], running: null }) },
+  'GET evals/cases/:id': { answer: () => refuse(404, 'Case not found') },
+  'POST evals/cases': { body: true, answer: () => refuse(400, 'Not in the fixture') },
+  'POST evals/cases/:id/delete': { answer: () => refuse(404, 'Case not found') },
+  'POST evals/runs': { body: true, answer: () => refuse(400, 'Not in the fixture') },
+  'GET evals/runs/:id': { answer: () => refuse(404, 'Run not found') },
+  'POST evals/runs/stop': { answer: () => ({ stopped: false }) },
   'POST mate/tickets/:id/wait-longer': { body: true, answer: () => ({ until: '2026-12-09T10:00:00.000Z' }) },
   'GET dingtalk/listener': { answer: () => server.dingTalk.listener },
   'POST dingtalk/listener/start': { answer: () => server.listenerStartProblem
@@ -353,6 +363,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
+  'GET tickets/:id/progress': { answer: () => ({ step: null, through: null, judgedToday: 0, actedToday: 0, decisions: [] }) },
+  'POST tickets/:id/progress/replay': { body: true, answer: () => ({ steps: [] }) },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
     if (!ticket) return refuse(404, 'Ticket not found')

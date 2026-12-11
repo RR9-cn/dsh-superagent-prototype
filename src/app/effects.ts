@@ -45,8 +45,22 @@ export interface EffectPayloads {
   'gmail-delivery': { ticketId: string; recipient: string } & ({ createdAt: string } | { reviewAt: string } | { reminderKey: string } | { endedAt: string })
   /** Checks open Codex tickets for one that has waited for a person too long, and reminds once per waiting state. */
   'ticket-reminders': Record<string, never>
+  /** Looks for open Codex tickets whose DingTalk conversations have new, settled evidence. */
+  'ticket-progress-scan': Record<string, never>
+  /** Judges and records whether a ticket's new evidence moves it forward; the key is the Ticket ID. */
+  'ticket-progress': { ticketId: string; through: string }
+  /** Sends an announced step to the ticket's Codex chat once its countdown ends unheld; the key is the Ticket ID. */
+  'ticket-step': { ticketId: string; stepId: string }
+  /** Looks for followed DingTalk conversations with new, settled messages. */
+  'conversation-followup-scan': Record<string, never>
+  /** Reads a followed conversation's new messages and files them with its matters; the key is the conversation ID. */
+  'conversation-followup': { conversationId: string; through: string }
+  /** Sends an announced step to the operator's own Codex chat once its countdown ends unheld; the key is the conversation ID. */
+  'chat-step': { conversationId: string; stepId: string }
   /** Sends one notice about a Codex ticket to the operator's DingTalk self-chat; the key is the notice ID. */
-  'dingtalk-notify': { ticketId: string; kind: 'created' | 'attention' | 'reminder' | 'completed' | 'stopped'; key: string }
+  'dingtalk-notify': { ticketId: string; kind: 'created' | 'attention' | 'reminder' | 'completed' | 'stopped' | 'step' | 'held'; key: string }
+  /** Sends one message about a followed conversation to the operator's self-chat; the key is the message ID. */
+  'dingtalk-say': { text: string; followup: string }
   /** Checks open Codex tickets for a new person stage that has no notice yet. */
   'dingtalk-notify-scan': Record<string, never>
 }
