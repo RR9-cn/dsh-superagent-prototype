@@ -21,6 +21,8 @@ final class MateState {
     var heldTickets: [Ticket] = []
     /// Matters dismissed on the panel, hidden until the next snapshot drops them.
     var dismissing: Set<String> = []
+    /// Steps whose 「等等」 is on its way.
+    var holdingSteps: Set<String> = []
     var panelOpen = false
     /// Set for about two seconds after a ticket ends, so it shows that something just finished.
     var finishedAt: Date?
@@ -31,6 +33,10 @@ final class MateState {
     var watching: [Ticket] { feed.tickets.filter { $0.stage == .idle && !$0.overdue } }
     var reviews: [Ticket] { feed.tickets.filter(\.awaitsReview) }
     var blocked: Ticket? { attention.first(where: \.isBlocked) }
+    /// A ticket with a step counting down, which it wants to tell you about.
+    var countingDown: Ticket? { feed.tickets.first { $0.step != nil } }
+    /// A matter whose own Codex chat it is about to continue.
+    var countingMatter: WatchedMatter? { feed.matters.first { $0.step != nil } }
 
     /// What it is doing, without the panel being open. While quiet it holds everything back.
     var baseMood: Face.Mood {
@@ -38,7 +44,7 @@ final class MateState {
         if quiet { return .holding }
         if finishedAt != nil { return .done }
         if blocked != nil { return .blocked }
-        if !attention.isEmpty { return .wants }
+        if !attention.isEmpty || countingDown != nil || countingMatter != nil { return .wants }
         return working.contains(where: { $0.action != "queued" }) ? .working : .idle
     }
     var mood: Face.Mood { panelOpen && connected ? .listening : baseMood }
@@ -51,7 +57,10 @@ final class MateState {
         case .holding: return heldTickets.isEmpty ? "勿扰中" : "勿扰中，攒着 \(heldTickets.count) 件"
         case .done: return "刚做完一件"
         case .blocked: return "卡住了：\(short(blocked?.title ?? ""))"
-        case .wants: return attention.count == 1 ? "要你：\(short(attention[0].title))" : "\(attention.count) 件要你"
+        case .wants:
+            if attention.isEmpty, let ticket = countingDown { return "先说后做：\(short(ticket.title))" }
+            if attention.isEmpty, let matter = countingMatter { return "先说后做：\(short(matter.title))" }
+            return attention.count == 1 ? "要你：\(short(attention[0].title))" : "\(attention.count) 件要你"
         case .working:
             let running = working.filter { $0.action != "queued" }
             return "在做：\(short(running.first?.title ?? ""))" + (running.count > 1 ? " 等 \(running.count) 件" : "")
@@ -79,6 +88,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var detailWindow: NSPanel?
     private var panelWindow: NSPanel?
     private var bubble: NSPanel?
+    /// The step whose countdown bubble is up, and the steps seen in the last snapshot.
+    private var presentedStep: String?
+    private var previousSteps: Set<String>?
     private var noteWindows: [String: NSPanel] = [:]
     private var polling: Task<Void, Never>?
     private var detailRequest: Task<Void, Never>?
@@ -135,7 +147,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.title = "Mate"
             panel.contentView = NSHostingView(rootView: PanelView(model: model,
                 open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) },
-                waitLonger: { [weak self] in self?.waitLonger($0) }, dismiss: { [weak self] in self?.dismiss($0) },
+                waitLonger: { [weak self] in self?.waitLonger($0) }, hold: { [weak self] in self?.holdStep($0) },
+                holdMatter: { [weak self] in self?.holdMatterStep($0) },
+                dismiss: { [weak self] in self?.dismiss($0) },
                 close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
                 toggleCompanion: { [weak self] in self?.toggleCompanion() }, toggleNotes: { [weak self] in self?.toggleNotes() },
                 quit: { NSApp.terminate(nil) }))
@@ -236,6 +250,15 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let previousResults, !finished.subtracting(previousResults).isEmpty { flashDone() }
             previousResults = finished
             model.feed = feed
+            let steps = Set(feed.tickets.compactMap(\.step?.id) + feed.matters.compactMap(\.step?.id))
+            model.holdingSteps.formIntersection(steps)
+            if let previousSteps, let fresh = feed.tickets.first(where: { $0.step.map { !previousSteps.contains($0.id) } ?? false }) {
+                presentStep(fresh)
+            } else if let previousSteps, let fresh = feed.matters.first(where: { $0.step.map { !previousSteps.contains($0.id) } ?? false }) {
+                presentMatterStep(fresh)
+            }
+            if let presentedStep, !steps.contains(presentedStep) { clearNotice() }
+            previousSteps = steps
             let reviews = Dictionary(uniqueKeysWithValues: model.reviews.map { ($0.id, $0.updatedAt) })
             model.acceptingReviews.formIntersection(reviews.keys)
             model.failedReviews = model.failedReviews.filter { reviews[$0.key] == $0.value }
@@ -406,6 +429,51 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func holdStep(_ ticket: Ticket) {
+        guard let step = ticket.step, model.holdingSteps.insert(step.id).inserted else { return }
+        Task {
+            try? await client.holdStep(ticket, step: step)
+            await refresh()
+        }
+    }
+
+    private func holdMatterStep(_ matter: WatchedMatter) {
+        guard let step = matter.step, model.holdingSteps.insert(step.id).inserted else { return }
+        Task {
+            try? await client.holdStep(step)
+            await refresh()
+        }
+    }
+
+    /// Shows a step about to be taken at once, ahead of any other notice: it only has its countdown to be held.
+    private func presentStep(_ ticket: Ticket) {
+        guard let step = ticket.step else { return }
+        present(step: step.id, StepNoticeView(title: ticket.title, quote: step.quote, action: "我让 Codex 接着做：\(step.text)",
+            dueAt: step.dueAt, hold: { [weak self] in self?.holdStep(ticket); self?.clearNotice() },
+            open: { [weak self] in self?.open(ticket) }, dismiss: { [weak self] in self?.clearNotice() }))
+    }
+
+    private func presentMatterStep(_ matter: WatchedMatter) {
+        guard let step = matter.step else { return }
+        present(step: step.id, StepNoticeView(title: matter.title, quote: step.quote,
+            action: "我在你的 Codex 会话「\(step.chat)」里接着做：\(step.text)", dueAt: step.dueAt,
+            hold: { [weak self] in self?.holdMatterStep(matter); self?.clearNotice() },
+            open: { [weak self] in self?.togglePanel() }, dismiss: { [weak self] in self?.clearNotice() }))
+    }
+
+    private func present(step id: String, _ notice: StepNoticeView) {
+        guard model.connected, !model.quiet else { return }
+        clearNotice()
+        let view = NSHostingView(rootView: notice)
+        let panel = floating(size: view.fittingSize, interactive: false)
+        panel.title = "Mate 先说后做"
+        panel.contentView = view
+        presentedStep = id
+        bubble = panel
+        placeWindows()
+        panel.orderFrontRegardless()
+    }
+
     private func waitLonger(_ ticket: Ticket) {
         Task {
             try? await client.waitLonger(ticket)
@@ -538,11 +606,13 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         bubble = nil
         presented = nil
+        presentedStep = nil
         presentedReminder = false
     }
 
     private func showNextNotice() {
         guard model.connected, !model.quiet, detailWindow?.isVisible != true, panelWindow?.isVisible != true, presented == nil,
+              presentedStep == nil,
               let ticket = pending.values.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         pending.removeValue(forKey: ticket.id)
         let reminder = reminders.remove(ticket.id) != nil

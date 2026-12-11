@@ -396,3 +396,107 @@ struct TicketDetailView: View {
         }
     }
 }
+
+/// Seconds left as 1:42, for a step counting down.
+func countdown(to date: Date, now: Date) -> String {
+    let left = max(0, Int(date.timeIntervalSince(now).rounded(.up)))
+    return "\(left / 60):" + String(format: "%02d", left % 60)
+}
+
+/// 「先说后做」 inside a ticket row: what unlocked the step, what it will do, how long you have, and 「等等」.
+struct StepLine: View {
+    let quote: String
+    let text: String
+    let dueAt: Date
+    let holding: Bool
+    let hold: () -> Void
+
+    init(step: Ticket.Step, holding: Bool, hold: @escaping () -> Void) {
+        self.init(quote: step.quote, text: "我让 Codex 接着做：\(step.text)", dueAt: step.dueAt, holding: holding, hold: hold)
+    }
+    init(step: WatchedMatter.Step, holding: Bool, hold: @escaping () -> Void) {
+        self.init(quote: step.quote, text: "我在你的 Codex 会话「\(step.chat)」里接着做：\(step.text)", dueAt: step.dueAt, holding: holding, hold: hold)
+    }
+    init(quote: String, text: String, dueAt: Date, holding: Bool, hold: @escaping () -> Void) {
+        self.quote = quote; self.text = text; self.dueAt = dueAt; self.holding = holding; self.hold = hold
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(quote)。").font(.system(size: 11)).foregroundStyle(Palette.n600).lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(countdown(to: dueAt, now: context.date)).font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.attnInk)
+                    Text("后\(text)").font(.system(size: 12)).foregroundStyle(Palette.n900).lineLimit(3)
+                    Spacer(minLength: 0)
+                    Button(holding ? "正在拦…" : "等等", action: hold).buttonStyle(MateButtonStyle()).disabled(holding)
+                        .help("先不做这一步")
+                }
+            }
+            .padding(.leading, 8)
+            .overlay(alignment: .leading) { Rectangle().fill(Palette.attn).frame(width: 2) }
+        }
+    }
+}
+
+/// The bubble for a step it is about to take. It waits out the countdown with a line, and 「等等」 holds the step.
+struct StepNoticeView: View {
+    let title: String
+    let quote: String
+    let action: String
+    let dueAt: Date
+    let hold: () -> Void
+    let open: () -> Void
+    let dismiss: () -> Void
+    @State private var shown = false
+    @State private var left: CGFloat = 1
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 14, bottomLeadingRadius: 14, bottomTrailingRadius: 4, topTrailingRadius: 14)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Mate").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.n900)
+                Text("先说后做").font(.system(size: 11))
+                Spacer()
+                LevelTag(level: .medium)
+            }
+            .font(.system(size: 11)).foregroundStyle(Palette.n500)
+            .padding(.bottom, 6)
+            Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("\(quote)。\(countdown(to: dueAt, now: context.date)) 后\(action)")
+                    .font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(4)
+            }
+            .padding(.top, 3)
+            Text("不用回我，要拦就点等等。").font(.system(size: 11)).foregroundStyle(Palette.n500).padding(.top, 4)
+            HStack(spacing: 6) {
+                Button("等等", action: hold).buttonStyle(MateButtonStyle(kind: .go))
+                Button("查看工单", action: open).buttonStyle(MateButtonStyle())
+                Button("知道了", action: dismiss).buttonStyle(MateButtonStyle(kind: .plain)).help("关掉气泡，倒计时照常")
+            }
+            .padding(.top, 10)
+        }
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 14)
+        .frame(width: NoticeView.width, alignment: .leading)
+        .background(Palette.n0)
+        .overlay(alignment: .bottomLeading) {
+            Rectangle().fill(Palette.attn).frame(height: 2).scaleEffect(x: left, anchor: .leading)
+        }
+        .clipShape(shape)
+        .background { shape.fill(Palette.n0).shadow(color: .black.opacity(0.3), radius: 10, y: 8) }
+        .foregroundStyle(Palette.n900)
+        .scaleEffect(shown || reduceMotion ? 1 : 0.96, anchor: .bottomTrailing)
+        .offset(x: shown || reduceMotion ? 0 : 12, y: shown || reduceMotion ? 0 : 8)
+        .opacity(shown || reduceMotion ? 1 : 0)
+        .padding(.horizontal, 11).padding(.top, 8).padding(.bottom, 16)
+        .fixedSize(horizontal: false, vertical: true)
+        .environment(\.colorScheme, .light)
+        .onAppear {
+            withAnimation(Motion.ease(0.35)) { shown = true }
+            let remaining = max(0, dueAt.timeIntervalSinceNow)
+            if !reduceMotion { withAnimation(.linear(duration: remaining)) { left = 0 } }
+        }
+    }
+}

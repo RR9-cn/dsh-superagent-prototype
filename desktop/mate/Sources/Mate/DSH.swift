@@ -26,6 +26,17 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let startedAt: Date?
     /// What the ticket waits for from someone else, while its latest report says it is waiting.
     let waiting: Waiting?
+    /// A step it announced and will send to Codex when `dueAt` passes, unless you hold it.
+    let step: Step?
+
+    struct Step: Decodable, Equatable {
+        let id: String
+        let text: String
+        /// What was said that unlocked it, such as 原会话里对方说「已发布预发」.
+        let quote: String
+        let reason: String
+        let dueAt: Date
+    }
 
     struct Waiting: Decodable, Equatable {
         let party: String
@@ -192,11 +203,24 @@ struct WatchedMatter: Decodable, Identifiable, Equatable {
     let at: Date
     let waitingFor: String?
     let source: String?
+    /// A step it announced for your own Codex chat about this matter, sent when `dueAt` passes unless you hold it.
+    let step: Step?
     /// The version the server compares before dismissing, exactly as it sent it.
     let atText: String
+
+    struct Step: Decodable, Equatable {
+        let id: String
+        let conversationId: String
+        let text: String
+        let quote: String
+        let reason: String
+        let dueAt: Date
+        /// The title of your Codex chat it will continue.
+        let chat: String
+    }
     var label: String { judgement == .ready ? "可推进" : "等变化" }
 
-    private enum CodingKeys: String, CodingKey { case id, title, judgement, next, at, waitingFor, source }
+    private enum CodingKeys: String, CodingKey { case id, title, judgement, next, at, waitingFor, source, step }
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
@@ -207,6 +231,7 @@ struct WatchedMatter: Decodable, Identifiable, Equatable {
         atText = try container.decode(String.self, forKey: .at)
         waitingFor = try container.decodeIfPresent(String.self, forKey: .waitingFor)
         source = try container.decodeIfPresent(String.self, forKey: .source)
+        step = try container.decodeIfPresent(Step.self, forKey: .step)
     }
 }
 
@@ -334,6 +359,20 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
         let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
         let _: Extended = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/wait-longer", body: body)
+    }
+
+    func holdStep(_ ticket: Ticket, step: Ticket.Step) async throws {
+        struct Held: Decodable { let held: Bool }
+        let body = try JSONEncoder().encode(["stepId": step.id])
+        let result: Held = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/hold-step", body: body)
+        guard result.held else { throw URLError(.cannotParseResponse) }
+    }
+
+    func holdStep(_ step: WatchedMatter.Step) async throws {
+        struct Held: Decodable { let held: Bool }
+        let body = try JSONEncoder().encode(["conversationId": step.conversationId, "stepId": step.id])
+        let result: Held = try await send("mate/followup-steps/hold", body: body)
+        guard result.held else { throw URLError(.cannotParseResponse) }
     }
 
     func answer(_ ticket: Ticket, text: String) async throws {

@@ -7,6 +7,8 @@ struct PanelView: View {
     let open: (Ticket) -> Void
     let accept: (Ticket) -> Void
     let waitLonger: (Ticket) -> Void
+    let hold: (Ticket) -> Void
+    let holdMatter: (WatchedMatter) -> Void
     let dismiss: ([WatchedMatter]) -> Void
     let close: () -> Void
     let toggleQuiet: () -> Void
@@ -156,6 +158,7 @@ struct PanelView: View {
             } else if !ticket.summary.isEmpty {
                 detail(ticket.summary)
             }
+            stepLine(ticket)
             HStack(spacing: 6) {
                 if model.failedReviews[ticket.id] == ticket.updatedAt {
                     Text("验收没提交成功，再点一次").font(.system(size: 11)).foregroundStyle(Palette.failInk)
@@ -190,6 +193,13 @@ struct PanelView: View {
                 }
             }
             if let next = ticket.next, !next.isEmpty { detail("下一步：\(next)") }
+            stepLine(ticket)
+        }
+    }
+
+    @ViewBuilder private func stepLine(_ ticket: Ticket) -> some View {
+        if let step = ticket.step {
+            StepLine(step: step, holding: model.holdingSteps.contains(step.id)) { hold(ticket) }.padding(.top, 2)
         }
     }
 
@@ -223,6 +233,7 @@ struct PanelView: View {
             } else if !ticket.summary.isEmpty {
                 detail(ticket.summary)
             }
+            stepLine(ticket)
         }
     }
 
@@ -289,6 +300,9 @@ struct PanelView: View {
                 ago(matter.at)
             }
             if !matter.next.isEmpty { detail(matter.next) }
+            if let step = matter.step {
+                StepLine(step: step, holding: model.holdingSteps.contains(step.id)) { holdMatter(matter) }.padding(.top, 2)
+            }
             HStack {
                 Spacer()
                 Button("不用跟了") { dismiss([matter]) }.buttonStyle(MateButtonStyle(kind: .plain)).help("关掉这件事，不再留意")
