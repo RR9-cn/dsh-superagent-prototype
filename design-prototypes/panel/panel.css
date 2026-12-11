@@ -1,0 +1,44 @@
+/* 面板重排原型:在回放评估原型的组件之上,补事项列表、时间线里的 DSH 动作和首页的要你区。 */
+.section { margin-top: 20px; }
+.section > .spread { margin-bottom: 8px; align-items: center; }
+.section h2 { margin: 0; }
+.count { color: var(--dsw-alias-label-tertiary); font-weight: 400; margin-left: 6px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.item { padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2); display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; }
+.item:last-child { border-bottom: 0; }
+.item .title { font-weight: 500; cursor: pointer; }
+.item .title:hover { color: var(--dsw-alias-link); }
+.item .meta { color: var(--dsw-alias-label-tertiary); font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.item .next { font-size: 13px; color: var(--dsw-alias-label-secondary); grid-column: 1; }
+.item .actions { grid-column: 2; grid-row: 1 / span 3; display: flex; gap: 6px; align-items: flex-start; }
+.item.attn { box-shadow: inset 3px 0 0 var(--dsw-alias-state-warn-primary); }
+.item.fail { box-shadow: inset 3px 0 0 var(--dsw-alias-state-error-primary); }
+.step { margin-top: 6px; padding: 8px 10px; border-radius: 6px; font-size: 13px; grid-column: 1;
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent); }
+.step .clock { font-family: var(--ds-font-family-code); font-weight: 600; color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 80%, black); margin-right: 6px; }
+.quiet-line { font-size: 13px; color: var(--dsw-alias-label-tertiary); padding: 10px 16px; }
+.quiet-line a { color: var(--dsw-alias-link); cursor: pointer; }
+.stat-line { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; padding: 12px 16px; }
+.stat-line b { font-weight: 600; margin-left: 4px; }
+.stat-line a { color: var(--dsw-alias-link); cursor: pointer; }
+.filters { display: flex; gap: 6px; margin: 12px 0; flex-wrap: wrap; }
+
+/* 事项详情的时间线:钉钉消息、Codex 轮次和 DSH 当时做了什么排在一起。 */
+.flow { font-size: 13px; }
+.flow .ev { display: grid; grid-template-columns: 76px 1fr; gap: 0 10px; padding: 10px 16px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.flow .ev:last-child { border-bottom: 0; }
+.flow .ev.codex { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 4%, transparent); }
+.flow .who { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
+.flow .reply { margin-top: 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; padding-left: 8px; border-left: 2px solid var(--dsw-alias-border-l3); }
+.flow .dsh { margin-top: 6px; display: flex; gap: 6px; align-items: baseline; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.flow .dsh .end { color: var(--dsw-alias-label-tertiary); }
+.side { display: grid; grid-template-columns: 1fr 300px; gap: 16px; align-items: start; }
+.facts dt { margin-top: 10px; }
+.why-box { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.settings-grid { display: grid; grid-template-columns: 180px 1fr; gap: 16px; }
+.settings-nav a { display: block; padding: 6px 10px; border-radius: 6px; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.settings-nav a.on { background: var(--dsw-alias-interactive-bg-active); color: var(--dsw-alias-label-primary); font-weight: 500; }
+
+.flow .wrong { opacity: 0; height: 0; overflow: visible; }
+.flow .ev:hover .wrong, .flow .wrong:focus-within { opacity: 1; height: auto; }
+.facts { grid-template-columns: 84px 1fr; }

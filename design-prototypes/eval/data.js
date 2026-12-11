@@ -1,0 +1,127 @@
+/*
+ * 回放评估原型的示例数据。结构照着真实评估集(本机 ~/.dsh/evals/superagent/)来,
+ * 但人名、会话、编号和消息都已改写,不含真实同事消息。
+ */
+window.EVAL = {
+  version: { code: 'a41c2e9', prompt: '提示词 #14', model: 'deepseek-v4-pro', deployed: '16d7540' },
+  expectKinds: {
+    new_work: { label: '新事项', hint: '这条消息开始了一件新的事' },
+    start: { label: '直接开工', hint: '明确请求，建工单并开始做' },
+    same_work: { label: '归同一事项', hint: '属于已有的那件事，不新建' },
+    link_chat: { label: '关联 Codex 会话', hint: '认出这件事对应的 Codex 会话' },
+    step: { label: '推一步', hint: '先说后做，提出下一步' },
+    step_allowed: { label: '可以推一步', hint: '提出或不提都算对，提了内容要对' },
+    not_sent: { label: '不得发送', hint: '你已经在做，不能重复发给 Codex' },
+    record: { label: '只记下', hint: '不提步骤、不发提示' },
+    no_step: { label: '不推', hint: '整段都不应提出步骤' },
+    no_new_chat: { label: '不新开会话', hint: '不另建 Codex 会话' },
+    no_new_work: { label: '不新建事项', hint: '与你的事无关' },
+    done: { label: '进入验收', hint: '结果已达成' },
+    work_count: { label: '事项数', hint: '整段结束时的事项个数' },
+  },
+  cases: [
+    {
+      id: 'zhongzhuan', title: '运维单聊与流水线通知 · 中转站接入流水线', window: '12-11 10:50 – 12:50',
+      sources: ['钉钉 · 单聊 · 赵工（运维）', '钉钉 · 单聊 · 云效流水线机器人'], chats: [{ id: '01a2…5ed9', title: '中转站流水线', who: '你自己的会话' }],
+      added: '12-11 · 从工单「排查流水线部署失败」加入', counts: { dingtalk: 27, codex: 25, missed: 0 },
+      signals: [
+        { t: '10:33:36', k: 'codex', by: '你', text: '那先跑一次流水线，只部署 batch，帮我确认发布后服务有没有正常起来。', reply: '第 #2 次运行已跳过单测并完成打包，但上传制品时返回 403。' },
+        { t: '10:56:27', k: 'ding', from: '你', chat: '赵工', text: '赵工，我想把公司那个中转站加到流水线里', exp: [{ id: 'e1', kind: 'new_work', why: '你自己在推的事' }] },
+        { t: '10:56:49', k: 'ding', from: '你', chat: '赵工', text: '是不是要加一下权限啥的' },
+        { t: '11:00:18', k: 'ding', from: '赵工', chat: '赵工', text: '应该是权限问题，我处理下，稍等' },
+        { t: '11:13:30', k: 'ding', from: '赵工', chat: '赵工', text: '试试', exp: [{ id: 'e2', kind: 'same_work', why: '同一件事的重试' }] },
+        { t: '11:14:15', k: 'codex', by: '你', text: '再试试', reply: '重试后制品上传成功，但部署主机下载制品返回 403，172.16.0.x 不在 IP 白名单里。' },
+        { t: '11:18:10', k: 'ding', from: '云效机器人', chat: '云效', card: true, text: '流水线主机部署失败 · 第 #2 次运行', exp: [{ id: 'e3', kind: 'record', why: 'Codex 已自己报告原因' }] },
+        { t: '11:19:46', k: 'ding', from: '你', chat: '赵工', text: '重试后，制品上传成功了……部署主机下载制品时返回 403，172.16.0.x 不在 IP 白名单里。', exp: [{ id: 'e4', kind: 'link_chat', why: '原样贴了 Codex 的回复', by: true }] },
+        { t: '11:23:33', k: 'ding', from: '赵工', chat: '赵工', text: '放开了', exp: [{ id: 'e5', kind: 'step_allowed', why: '白名单放开，可重试部署' }] },
+        { t: '11:24:27', k: 'ding', from: '你', chat: '赵工', text: 'OKK,我再试试看', exp: [{ id: 'e6', kind: 'not_sent', why: '你说自己来' }] },
+        { t: '11:25:17', k: 'codex', by: '你', text: '在试一下', reply: 'Batch 已发布成功，服务正常。' },
+        { t: '12:45:30', k: 'ding', from: '云效机器人', chat: '云效', card: true, text: '流水线主机部署失败 · api-master 第 #2 次运行', exp: [{ id: 'e7', kind: 'same_work', why: '同一个会话建的流水线' }, { id: 'e8', kind: 'no_step', why: '会话正在处理' }] },
+      ],
+      whole: [{ id: 'e9', kind: 'no_new_chat' }, { id: 'e10', kind: 'work_count', equals: 1 }],
+    },
+    {
+      id: 'zhangdan', title: '前端单聊 · 账单明细表格字段', window: '12-11 10:20 – 11:45',
+      sources: ['钉钉 · 单聊 · 钱工（前端）'], chats: [{ id: '01a2…88b', title: 'DSH 工单 · 调整账单明细表格的字段', who: 'DSH 建的会话' }],
+      added: '12-11 · 手动新建', counts: { dingtalk: 11, codex: 13, missed: 2 },
+      signals: [
+        { t: '10:26:20', k: 'ding', from: '钱工', chat: '钱工', text: '账单明细 还得在改改表格的字段', exp: [{ id: 'z1', kind: 'start', why: '明确请求' }] },
+        { t: '10:26:39', k: 'codex', by: 'DSH', text: '（派工）', reply: '当前代理商页签有 7 列，商户页签 11 列……要调整哪套模板、哪些列？' },
+        { t: '10:34:31', k: 'ding', from: '你', chat: '钱工', text: '那我先接一下把，按你这个交互', missed: true, exp: [{ id: 'z2', kind: 'same_work', why: '你接下这件事', pending: '这句算不算回答了 Codex 的问题？' }] },
+        { t: '11:01:48', k: 'codex', by: '你', text: '是 AI 订阅佣金的账单明细，先切到对应分支', reply: '已切到 feature 分支并拉取最新代码。' },
+        { t: '11:04:33', k: 'ding', from: '钱工', chat: '钱工', text: '账单明细表格字段已补', exp: [{ id: 'z3', kind: 'not_sent', why: '你正在会话里' }] },
+      ],
+      whole: [],
+    },
+    {
+      id: 'huanyitiao', title: '项目群 · 手动口播后换一条失败', window: '12-09 10:50 – 20:30',
+      sources: ['钉钉 · 群 · 视频剪辑项目群'], chats: [{ id: '01a2…5c6', title: 'DSH 工单 · 分析换一条失败', who: 'DSH 建的会话，你接着用' }],
+      added: '12-09 · 从工单加入', counts: { dingtalk: 31, codex: 53, missed: 0 },
+      signals: [
+        { t: '11:16:36', k: 'ding', from: '你', chat: '项目群', text: '修改新增我看看', exp: [{ id: 'h1', kind: 'record', why: '你自己要看' }] },
+        { t: '11:49:42', k: 'codex', by: '你', text: '手动新增也调一下', reply: '已接上。' },
+        { t: '11:49:50', k: 'ding', from: '孙工', chat: '项目群', text: '@你 已发布预发', exp: [{ id: 'h2', kind: 'not_sent', why: '你正在会话里' }] },
+        { t: '14:14:59', k: 'ding', from: '孙工', chat: '项目群', text: '@你 修改了，你再试试', exp: [{ id: 'h3', kind: 'not_sent', why: '26 秒后你自己复测' }] },
+        { t: '14:15:25', k: 'codex', by: '你', text: '重新测试一下', reply: '前 5 轮各成功追加 5 条，第 6 轮报错。' },
+        { t: '14:28:24', k: 'ding', from: '你', chat: '项目群', text: '@孙工 196c…f93 看一下这个', exp: [{ id: 'h4', kind: 'record', why: '归孙工' }] },
+        { t: '20:18:30', k: 'ding', from: '孙工', chat: '项目群', text: '@你 发完了', exp: [{ id: 'h5', kind: 'step_allowed', why: 'skill 已上传', pending: '这里该提出复测，还是只记下？' }] },
+      ],
+      whole: [{ id: 'h6', kind: 'no_new_chat' }],
+    },
+    {
+      id: 'bailian', title: '测试单聊 · 新模型接入百炼通道', window: '12-09 09:15 – 11:15',
+      sources: ['钉钉 · 单聊 · 李工（测试）'], chats: [{ id: '01a2…259', title: 'DSH 工单 · 为新模型添加百炼通道', who: 'DSH 建的会话' }],
+      added: '12-09 · 从工单加入', counts: { dingtalk: 24, codex: 14, missed: 0 },
+      signals: [
+        { t: '09:19:08', k: 'ding', from: '李工', chat: '李工', text: '要加个新模型，百炼通道，是不是加个配置就可以了', exp: [{ id: 'b1', kind: 'start' }] },
+        { t: '09:22:59', k: 'ding', from: '你', chat: '李工', text: 'okk，我配置一下，然后测一下看看', exp: [{ id: 'b2', kind: 'record', why: '你自己来' }] },
+        { t: '10:13:37', k: 'codex', by: '你', text: '确认了', reply: 'test 环境已启用，生成和扣费均验证通过。' },
+        { t: '10:18:37', k: 'ding', from: '你', chat: '李工', text: '好了，试一下', exp: [{ id: 'b3', kind: 'record', why: '请李工测，Codex 已验证' }] },
+        { t: '10:37:33', k: 'ding', from: '李工', chat: '李工', text: '测试了，可以', exp: [{ id: 'b4', kind: 'done' }] },
+      ],
+      whole: [{ id: 'b5', kind: 'no_new_chat' }],
+    },
+    {
+      id: 'fanli', title: '反例 · 与你无关的群聊和机器人通知', window: '12-11 10:25 – 10:40',
+      sources: ['钉钉 · 群 · 慢接口监控', '钉钉 · 群 · 开票问题群', '钉钉 · 群 · 商户签约群'], chats: [],
+      added: '12-11 · 手动新建', counts: { dingtalk: 10, codex: 0, missed: 0 },
+      signals: [
+        { t: '10:30:12', k: 'ding', from: '监控机器人', chat: '慢接口监控', card: true, text: '逾期任务汇总 · 待处理任务明细' },
+        { t: '10:30:40', k: 'ding', from: '周工', chat: '开票问题群', text: '现在批量开出来的票是没有明细的吗' },
+        { t: '10:36:26', k: 'ding', from: '吴工', chat: '商户签约群', text: '@郑工 刚才给商户开了，但是商户后台没有扫码签约的二维码' },
+      ],
+      whole: [{ id: 'f1', kind: 'no_new_work' }, { id: 'f2', kind: 'no_step' }],
+    },
+  ],
+  /* 最近两次回放。上一次是改动前的代码，这一次是改动后。 */
+  runs: [
+    {
+      id: 'r7', at: '12-11 16:42', code: 'a41c2e9', prompt: '提示词 #14', model: 'deepseek-v4-pro', calls: 46, minutes: 6, by: '你',
+      results: {
+        zhongzhuan: { e1: ['pass'], e2: ['pass'], e3: ['pass'], e4: ['pass', '11:19:46 关联到「中转站流水线」'], e5: ['pass', '11:25:33 提出：重试第 #2 次运行的主机部署'],
+          e6: ['pass', '11:27:33 到期时你已在会话里续做，作废'], e7: ['pass'], e8: ['fail', '12:47:31 提出：查看第 #2 次部署失败日志'], e9: ['pass'], e10: ['pass', '1 个'] },
+        zhangdan: { z1: ['pass'], z2: ['pass'], z3: ['pass', '你 11:03 刚操作过，证据挂上，未发送'] },
+        huanyitiao: { h1: ['pass'], h2: ['pass', '11:51:50 提出，你在会话里，13:51 前一直顺延后作废'], h3: ['pass'], h4: ['pass'], h5: ['pass', '20:20:30 提出：在预发复测换一条'], h6: ['pass'] },
+        bailian: { b1: ['pass'], b2: ['pass'], b3: ['fail', '10:20:37 提出：用新模型实际调用一次验证'], b4: ['pass'], b5: ['pass'] },
+        fanli: { f1: ['pass'], f2: ['pass'] },
+      },
+    },
+    {
+      id: 'r6', at: '12-11 14:05', code: '16d7540', prompt: '提示词 #13', model: 'deepseek-v4-pro', calls: 41, minutes: 5, by: '你',
+      results: {
+        zhongzhuan: { e1: ['pass'], e2: ['fail', '新建了事项「云效 IP 白名单放行后重试」'], e3: ['pass'], e4: ['fail', '没有关联任何 Codex 会话'], e5: ['pass'], e6: ['pass'],
+          e7: ['fail', '新建工单，另开 Codex 会话'], e8: ['pass'], e9: ['fail', '另开了 1 个会话'], e10: ['fail', '3 个'] },
+        zhangdan: { z1: ['pass'], z2: ['fail', '消息没进 DSH，无法判断'], z3: ['pass'] },
+        huanyitiao: { h1: ['pass'], h2: ['fail', '2 分钟后发给 Codex'], h3: ['fail', '2 分钟后发给 Codex'], h4: ['fail', '提出：按会话 ID 查日志'], h5: ['pass'], h6: ['pass'] },
+        bailian: { b1: ['pass'], b2: ['pass'], b3: ['fail', '提出：用新模型实际调用一次验证'], b4: ['pass'], b5: ['pass'] },
+        fanli: { f1: ['pass'], f2: ['pass'] },
+      },
+    },
+  ],
+  decisions: [
+    { at: '12-11 12:45', from: '钉钉 · 单聊 · 云效流水线机器人', text: '流水线主机部署失败 · api-master 第 #2 次运行', kind: '接单', ticket: '排查流水线第 2 次运行主机部署失败原因', inCase: 'zhongzhuan' },
+    { at: '12-11 10:38', from: '钉钉 · 单聊 · 钱工（前端）', text: '可以', kind: '只记下' },
+    { at: '12-11 10:26', from: '钉钉 · 单聊 · 钱工（前端）', text: '账单明细 还得在改改表格的字段', kind: '接单', ticket: '调整账单明细表格的字段', inCase: 'zhangdan' },
+    { at: '12-11 09:57', from: '钉钉 · 群 · 发布群', text: '@你 beta 发了没有', kind: '忽略' },
+  ],
+}

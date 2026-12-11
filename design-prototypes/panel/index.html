@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 面板重排原型</title>
+<link rel="stylesheet" href="../current/host-tokens.css">
+<link rel="stylesheet" href="../eval/eval.css">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<div class="frame">
+  <header class="top">
+    <div class="brand">Superagent</div>
+    <nav class="tabs" aria-label="面板">
+      <a data-tab="home">首页</a><a data-tab="works">事项</a><a data-tab="messages">消息</a><a href="../eval/index.html">回放评估</a><a data-tab="settings">设置</a>
+    </nav>
+    <input class="search" placeholder="搜索事项、消息" aria-label="搜索">
+    <button class="btn sm">打开主会话</button>
+  </header>
+  <main id="view"></main>
+</div>
+<div id="layer"></div>
+<script src="data.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>
