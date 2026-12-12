@@ -110,6 +110,9 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  /** Replay evaluation: the overview, cases with their latest run, and runs by ID; replays started are recorded. */
+  evals: { overview: ApiResponse<'GET evals'>; cases: Record<string, ApiResponse<'GET evals/cases/:id'>>
+    runs: Record<string, ApiResponse<'GET evals/runs/:id'>>; started: (string[] | undefined)[] }
 }
 export let server: PanelServer
 
@@ -251,6 +254,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    evals: { overview: { cases: [], runs: [], running: null }, cases: {}, runs: {}, started: [] },
     dingTalk: { listener: { state: 'unavailable' } },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repositoryPath: '/srv/src/widgets', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -309,12 +313,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST mate/tickets/:id/hold-step': { body: true, answer: () => ({ held: true as const }) },
   'POST mate/steps/hold': { body: true, answer: () => ({ held: true as const }) },
   'GET works/:id/followup': { answer: () => ({ step: null, through: null, judgedToday: 0, actedToday: 0, decisions: [] }) },
-  'GET evals': { answer: () => ({ cases: [], runs: [], running: null }) },
-  'GET evals/cases/:id': { answer: () => refuse(404, 'Case not found') },
+  'GET evals': { answer: () => server.evals.overview },
+  'GET evals/cases/:id': { answer: ({ params }) => server.evals.cases[params.id] ?? refuse(404, 'Case not found') },
   'POST evals/cases': { body: true, answer: () => refuse(400, 'Not in the fixture') },
   'POST evals/cases/:id/delete': { answer: () => refuse(404, 'Case not found') },
-  'POST evals/runs': { body: true, answer: () => refuse(400, 'Not in the fixture') },
-  'GET evals/runs/:id': { answer: () => refuse(404, 'Run not found') },
+  'POST evals/runs': { body: true, answer: ({ body }) => {
+    server.evals.started.push((body as { cases?: string[] }).cases)
+    return { id: 'run-new' }
+  } },
+  'GET evals/runs/:id': { answer: ({ params }) => server.evals.runs[params.id] ?? refuse(404, 'Run not found') },
   'POST evals/runs/stop': { answer: () => ({ stopped: false }) },
   'POST mate/tickets/:id/wait-longer': { body: true, answer: () => ({ until: '2026-12-09T10:00:00.000Z' }) },
   'GET dingtalk/listener': { answer: () => server.dingTalk.listener },

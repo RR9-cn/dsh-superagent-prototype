@@ -10,6 +10,7 @@ import { beijingSecond, listCases, type DingTalkSignal, type EvalCase, type Sign
 import { judgeCase, summarize } from '../src/app/evals/judge.ts'
 import { replayCase, type ReplayHost } from '../src/app/evals/replay.ts'
 import { EvalRunner, listRuns, runSummary } from '../src/app/evals/runs.ts'
+import { evalApi } from '../src/app/evals/api.ts'
 import type { FollowInput } from '../src/app/work-followup.ts'
 
 const MINUTE = 60_000
@@ -116,6 +117,12 @@ it('runs every case in turn, saves each result as it goes, and refuses a second 
   const saved = listRuns(directory)[0]!
   expect(saved).toMatchObject({ id: run.id, code: 'abc123', prompt: 14, model: 'test/model', cases: { zhongzhuan: { status: 'done' } } })
   expect(runSummary(saved)).toMatchObject({ pass: 7, fail: 0, pending: 1, releasable: true })
+  // Correcting an expectation re-judges the saved run as it is read; what the replay did stays as recorded.
+  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify({ ...spec, expect: [...spec.expect.slice(0, -1), { then: 'no_step' }] }))
+  const api = evalApi(directory, runner, {} as never)
+  expect(api.run(run.id)!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'no_step' }, verdict: 'fail' })
+  expect(api.overview().runs[0]).toMatchObject({ pass: 7, fail: 1, pending: 0, releasable: false })
+  expect(listRuns(directory)[0]!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'confirm' } })
 })
 
 it('keeps the operator’s first message as their work and a pipeline notice with it, even when the judgment errs', async () => {

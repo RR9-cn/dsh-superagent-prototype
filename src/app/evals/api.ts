@@ -1,6 +1,11 @@
-/** What the management API offers for replay evaluation; the runtime supplies it when direct Codex execution is configured. */
+/**
+ * What the management API offers for replay evaluation; the runtime supplies it when direct Codex execution is configured.
+ * A saved run is judged again against the case's current expectations whenever it is read, so a corrected expectation shows
+ * at once and every run compares under the same set; what the replay did is kept as recorded.
+ */
 import { buildCase, deleteCase, listCases, readCase, CaseSpec, type CaseReads, type EvalCase } from './cases.ts'
-import { listRuns, readRun, runSummary, type EvalRunner } from './runs.ts'
+import { judgeCase } from './judge.ts'
+import { listRuns, readRun, runSummary, type EvalRun, type EvalRunner } from './runs.ts'
 
 export interface EvalApi {
   overview(): { cases: ReturnType<typeof caseCard>[]; runs: ReturnType<typeof runCard>[]; running: string | null }
@@ -26,20 +31,32 @@ function runCard(run: NonNullable<ReturnType<typeof readRun>>) {
       pending: entry.judged.filter(item => item.verdict === 'pending').length, ...(entry.error ? { error: entry.error } : {}) }])) }
 }
 
+/** The run with each finished case judged against `cases`, the current evaluation set. */
+function rejudged(run: EvalRun, cases: ReadonlyMap<string, EvalCase>): EvalRun {
+  return { ...run, cases: Object.fromEntries(Object.entries(run.cases).map(([id, entry]) => {
+    const kase = cases.get(id)
+    return [id, kase && entry.status === 'done' ? { ...entry, judged: judgeCase(kase, entry) } : entry]
+  })) }
+}
+
 export function evalApi(directory: string, runner: EvalRunner, reads: CaseReads): EvalApi {
+  const current = () => new Map(listCases(directory).map(kase => [kase.id, kase]))
   return {
-    overview: () => ({ cases: listCases(directory).map(caseCard), runs: listRuns(directory).slice(0, 30).map(runCard),
-      running: runner.running()?.id ?? null }),
+    overview: () => {
+      const cases = current()
+      return { cases: [...cases.values()].map(caseCard), runs: listRuns(directory).slice(0, 30).map(run => runCard(rejudged(run, cases))),
+        running: runner.running()?.id ?? null }
+    },
     case: id => {
       const kase = readCase(directory, id)
       if (!kase) return undefined
       const latest = listRuns(directory).find(run => run.cases[id])
-      return { case: kase, latest }
+      return { case: kase, latest: latest && rejudged(latest, new Map([[id, kase]])) }
     },
     build: async spec => caseCard(await buildCase(directory, CaseSpec.parse(spec), reads)),
     remove: id => { if (!readCase(directory, id)) return false; deleteCase(directory, id); return true },
     start: cases => ({ id: runner.start(cases).id }),
-    run: id => readRun(directory, id),
+    run: id => (run => run && rejudged(run, current()))(readRun(directory, id)),
     stop: () => runner.stop(),
   }
 }

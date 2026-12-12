@@ -378,3 +378,11 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
+.dt-hint-inline { color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.dt-replay-counts { display: inline-flex; gap: 4px; flex-wrap: wrap; vertical-align: middle; }
+.dt-replay-expect { padding: 6px 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; line-height: 20px; }
+.dt-replay-expect-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dt-replay-why, .dt-replay-actual { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.dt-replay-expect[data-verdict='fail'] .dt-replay-actual { color: var(--dsw-alias-label-secondary); }
+.dt-replay-reply { padding-left: 10px; border-left: 2px solid var(--dsw-alias-border-l2); }
+.dt-event .dt-plain-list { margin: 2px 0 0; padding: 4px 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover); }
