@@ -2,6 +2,7 @@
  * Typed fake management API server for panel tests. Implements every route in `src/app/api.ts` and records any
  * undeclared query parameter or body mismatch in `server.misuse`, which `usePanelServer` asserts is empty after each test.
  */
+import { WORK_GROUPS } from '../../src/app/api.ts'
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -88,6 +89,8 @@ export interface PanelServer {
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
+  /** Matters listed under Work beside the tickets, and the course of each piece of work by ID. */
+  matters: Extract<ApiResponse<'GET works'>['items'][number], { kind: 'matter' }>[]; works: Record<string, ApiResponse<'GET works/:id'>>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
@@ -264,7 +267,7 @@ function initial(): PanelServer {
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
-    tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() },
+    tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() }, matters: [], works: {},
     threads: [threadSummary()], threadPages: threadPage,
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
       { stage: 'person', action: 'answer' }),
@@ -369,6 +372,21 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
+  'GET works': { query: ['group', 'offset', 'limit'], answer: ({ query }) => {
+    const group = (row: TicketRow) => row.stage === 'person' ? 'you' as const : row.stage === 'working' ? 'working' as const
+      : row.stage === 'idle' ? 'waiting' as const : 'done' as const
+    // The person list repeats open tickets with their stage; each ticket is listed once, as the host does.
+    const tickets = [...server.person, ...server.tickets.open, ...server.tickets.ended].filter((ticket, index, list) =>
+      list.findIndex(item => item.id === ticket.id) === index)
+    const all = [...tickets.map(ticket => ({ kind: 'ticket' as const, id: ticket.id, ticket, group: group(ticket) })), ...server.matters]
+    const counts = Object.fromEntries(WORK_GROUPS.map(name => [name, all.filter(item => name === 'active' ? item.group !== 'done'
+      : item.group === name).length])) as Record<typeof WORK_GROUPS[number], number>
+    const wanted = query.group ?? 'active'
+    return { ...page(all.filter(item => wanted === 'active' ? item.group !== 'done' : item.group === wanted)), counts }
+  } },
+  'GET works/:id': { answer: ({ params }) => server.works[params.id] ?? (server.ticketDetails[params.id]
+    ? { id: params.id, kind: 'ticket' as const, title: server.ticketDetails[params.id]!.title, group: 'working' as const, chats: [], events: [] }
+    : refuse(404, 'Work not found')) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

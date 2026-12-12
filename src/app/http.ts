@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -34,6 +34,8 @@ import { decisionList, search, threadDetail, threadList } from './views/threads.
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { followView } from './work-followup.ts'
+import { chatsOf, workDetail, workList } from './views/works.ts'
+import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { holdStep } from './work-steps.ts'
 import type { EvalApi } from './evals/api.ts'
 
@@ -58,10 +60,10 @@ export interface HttpHost {
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
-  /** Judges a Codex ticket's past conversation evidence in order without saving or sending anything. */
   /** Replay evaluation: the evaluation set, building a case, runs and their results. */
   evals?: EvalApi
-  /** One follow-up look at a DingTalk conversation, judged but not applied. */
+  /** The latest turns of a Codex chat from local history, when direct Codex execution is configured. */
+  codexTurns?(workspace: string, threadId: string): Promise<readonly ThreadTurn[] | undefined>
   readonly codexConnection?: Pick<CodexConnection, 'summary' | 'view' | 'install'>
   listenerStatus?(): DingTalkListenerStatus
   listenerStart?(): DingTalkListenerStatus
@@ -169,6 +171,7 @@ type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
+const WorksQuery = z.object({ group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
@@ -232,6 +235,24 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
+    'GET works': ({ query }) => {
+      const { group, offset, limit } = WorksQuery.parse(query)
+      return workList(views(runtime), group, offset, limit)
+    },
+    'GET works/:id': async ({ params }) => {
+      const chats = chatsOf(store, params.id)
+      const turns = Object.fromEntries(await Promise.all(chats.map(async chat =>
+        [chat.threadId, await runtime.codexTurns?.(chat.workspace, chat.threadId).catch(() => undefined) ?? []] as const)))
+      const detail = workDetail(views(runtime), params.id, turns)
+      if (!detail) throw new RouteError(404, 'Work not found')
+      // One lookup per sender, by one of their messages, names everyone in the course.
+      const first = new Map<string, { conversationId: string; messageId: string; senderId: string }>()
+      for (const event of detail.events) if (event.kind === 'message' && event.origin && !first.has(event.origin.senderId)) first.set(event.origin.senderId, event.origin)
+      const names = new Map(await Promise.all([...first.values()].slice(0, 12).map(async origin =>
+        [origin.senderId, (await runtime.dingTalkOriginLabels?.(origin).catch((): DingTalkOriginLabels => ({})))?.senderName] as const)))
+      return { ...detail, events: detail.events.map(event => event.kind === 'message' && event.origin && names.get(event.origin.senderId)
+        ? { ...event, senderName: names.get(event.origin.senderId)! } : event) }
+    },
     'GET works/:id/followup': ({ params }) => followView(store, params.id),
     'POST mate/steps/hold': async ({ body }) => {
       const { workId, stepId } = z.object({ workId: z.string().min(1).max(200), stepId: z.string().min(1).max(200) })

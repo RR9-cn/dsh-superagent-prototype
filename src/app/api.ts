@@ -12,6 +12,9 @@ import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import type { CodexConnectionView, RelayRegistration } from './codex-connection.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
+/** Mutually exclusive groups covering every piece of work, by whom it waits on; `active` is all but `done`. */
+export const WORK_GROUPS = ['active', 'you', 'working', 'waiting', 'watch', 'done'] as const
+export type WorkGroup = typeof WORK_GROUPS[number]
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
@@ -30,6 +33,8 @@ export interface Api {
   'POST evals/runs': { body: { cases?: string[] }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }
+  'GET works': { query?: Paged & { group?: WorkGroup }; response: import('./views/works.ts').WorkListView }
+  'GET works/:id': { response: import('./views/works.ts').WorkDetailView }
   'GET works/:id/followup': { response: ReturnType<typeof import('./work-followup.ts').followView> }
   'POST mate/steps/hold': { body: { workId: string; stepId: string }; response: { held: true } }
   'POST mate/tickets/:id/hold-step': { body: { stepId: string }; response: { held: true } }

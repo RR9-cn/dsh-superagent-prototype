@@ -4,7 +4,6 @@ import type { SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
 import { EvalStatus } from './eval.tsx'
-import { ExecutionStatus } from './execution.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
 import { OverviewPage } from './overview.tsx'
@@ -16,8 +15,8 @@ import { SettingsPage } from './settings.tsx'
 import { SourceStatus } from './source.tsx'
 import { actorName, errorText, reasonLabel, valueLabel, type T, readableMarkers } from './text.ts'
 import { ThreadPage } from './thread.tsx'
-import { TicketPage } from './ticket.tsx'
 import { TriggerStatus } from './trigger.tsx'
+import { WorkPage, WorksStatus } from './works.tsx'
 import { When } from './widgets.tsx'
 
 export interface AppProps {
@@ -152,8 +151,8 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
         : <TriggerStatus filter={route.query?.filter ?? 'subscribed'} />
       case 'eval': return <EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
         paused={!!state?.paused} />
-      case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
-        : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
+      case 'execution': return route.id !== undefined ? <WorkPage key={route.id} id={route.id} />
+        : state ? <WorksStatus group={route.query?.filter ?? 'active'} state={state} reload={reload} /> : waiting
       case 'replay': return <ReplayPage id={route.id} run={route.query?.run} />
       case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
         deploymentForm={deploymentForm} /> : waiting

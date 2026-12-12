@@ -809,6 +809,7 @@ export class Runtime extends Service implements SourceHost {
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
       evals: this.evals,
+      ...(machine.codexExecutor ? { codexTurns: (workspace: string, threadId: string) => localCodexThreadTurns(workspace, threadId, this.lifetime, { tail: true }) } : {}),
       get deployment() { return setup.deployment },
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),

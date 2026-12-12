@@ -7,20 +7,25 @@ import { usePanel, mount, remount, all, find, tab, click, type, text, field, at 
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
-it('lists Tickets under Execution by who they wait on, with the Executor state and its pause as an action', async () => {
+const pill = (label: string) => all('.dt-pill').find(item => item.textContent?.startsWith(label))!
+it('lists Tickets and matters under Work by whom they wait on, with the Executor state and its pause as an action', async () => {
   server.tickets.open = [ticketSummary(), ticketSummary({ id: 't2', title: '执行中的工单', threads: [{ key: 'github:7',
     source: 'github', title: '#7 x', facts: { number: { value: '#7' }, autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' },
       value: { zh: '已开启', en: 'on' } } } }] })]
+  server.matters = [{ kind: 'matter', id: 'm1', title: '中转站接入流水线', at: '2026-09-22T00:00:00Z', action: 'wait', next: '等赵工放开白名单',
+    messages: 3, people: 1, chats: ['中转站流水线'], group: 'waiting' }]
   await mount()
   await click(zh['tab.execution'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
-  expect(server.requests.some(request => request.path === 'tickets?state=open&limit=20')).toBe(true)
+  expect(server.requests.some(request => request.path === 'works?group=active&limit=30')).toBe(true)
   expect(text()).toContain(zh.executorRunning)
   expect(all('.dt-chip').map(chip => chip.textContent)).toContain('GitHub#7自动合并已开启')
-  await click(zh.idleLabel)
-  expect(server.requests.some(request => request.path === 'tickets?state=idle&limit=20')).toBe(true)
-  expect(text()).toContain('执行器结束了当前回合')
-  await click(zh['ticket.ended'])
+  expect(text()).toContain('中转站接入流水线')
+  expect(text()).toContain('等赵工放开白名单')
+  await click(pill(zh['work.group.waiting']))
+  expect(server.requests.some(request => request.path === 'works?group=waiting&limit=30')).toBe(true)
+  expect(text()).toContain(zh['work.matter.waiting'])
+  await click(pill(zh['work.group.done']))
   expect(text()).toContain('旧工单')
   expect(text()).toContain(zh['outcome.stopped'])
   expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual(['执行中 2 / 3', '排队 0'])
@@ -55,7 +60,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['来源', '授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['经过', '来源', '授权详情', '未送达的输入', '订阅的线程'])
   expect(all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === '来源')?.textContent)
     .toContain('发送人: Alice')
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
@@ -92,7 +97,7 @@ it('shows the DingTalk conversation and sender directly on the ticket', async ()
 it('reports a missing Ticket instead of rendering an empty page', async () => {
   at({ page: 'execution', id: 'missing' })
   await mount()
-  expect(document.querySelector('.dt-hint')?.textContent).toBe(zh.ticketNotFound)
+  expect(document.querySelector('.dt-hint')?.textContent).toBe(zh['work.notFound'])
 })
 
 it('links a question to its Channel, folds consecutive automated messages among Inputs, and shows field explanations in a hover tooltip',
@@ -168,12 +173,12 @@ it('says why an Input was not delivered on its Ticket\'s page, in either languag
 it('tells a Ticket or Thread that does not exist from a dsh-superagent that is not answering', async () => {
   at({ page: 'execution', id: 't9' })
   await mount()
-  expect(text()).toContain(zh.ticketNotFound)
+  expect(text()).toContain(zh['work.notFound'])
   // While dsh-superagent restarts, DSH's web server answers every route with an empty 404.
   at({ page: 'execution', id: 't1' })
   server.down = true
   await remount()
-  expect(text()).not.toContain(zh.ticketNotFound)
+  expect(text()).not.toContain(zh['work.notFound'])
   expect(text()).toContain(zh.hostNotRunning)
   at({ page: 'trigger', id: 'feishu:oc_1:om_root' })
   await remount()
@@ -211,7 +216,7 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
   server.ticketDetails.t3 = { ...server.ticketDetails.t1!, ...fields, stage: 'ended' }
   await mount()
   await click(zh['tab.execution'])
-  await click(zh['ticket.ended'])
+  await click(pill(zh['work.group.done']))
   expect(all('.dt-ticket-stage').map(stage => stage.textContent)).toEqual([zh['outcome.merged'], zh['outcome.stopped']])
   await click('已合并的工单')
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh['outcome.merged'])
@@ -230,4 +235,27 @@ it('sends one stop for a double click on Confirm', async () => {
   const confirm = find(zh.confirm)
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
+})
+it('holds a matter\'s step from its row, and shows a matter\'s state and course on its own page', async () => {
+  const step = { id: 's1', text: '在「中转站流水线」里重试主机部署', quote: '原会话里对方说「放开了」', dueAt: new Date(Date.now() + 90_000).toISOString(),
+    chat: '中转站流水线' }
+  server.matters = [{ kind: 'matter', id: 'm1', title: '中转站接入流水线', at: '2026-09-22T00:00:00Z', action: 'act', next: '重试主机部署',
+    messages: 3, people: 1, chats: ['中转站流水线'], group: 'you', step }]
+  server.works.m1 = { id: 'm1', kind: 'matter', title: '中转站接入流水线', group: 'you', step,
+    matter: { at: '2026-09-22T00:00:00Z', action: 'act', progress: '白名单已放开', next: '重试主机部署', background: '', reason: '' },
+    chats: [{ threadId: '00000000-aaaa', title: '中转站流水线', owner: 'operator' }],
+    events: [{ kind: 'message', at: '2026-09-22T00:00:00Z', id: 'x', actor: { source: 'dingtalk', id: 'zhao' }, operator: false, text: '放开了',
+      intake: { decision: 'ignore', via: 'conversation' } },
+    { kind: 'followup', at: '2026-09-22T00:02:00Z', decision: 'advance', step: '重试主机部署', reason: '白名单已放开', cited: 1 }] }
+  await mount()
+  await click(zh['tab.execution'])
+  expect(text()).toContain('原会话里对方说「放开了」')
+  await click(find(zh['work.hold'], '.dt-ticket-body button'))
+  expect(server.requests.find(request => request.path === 'mate/steps/hold')).toMatchObject({ method: 'POST', body: { workId: 'm1', stepId: 's1' } })
+  await click('中转站接入流水线')
+  expect(text()).toContain('白名单已放开')
+  expect(text()).toContain(zh['work.course'])
+  expect(text()).toContain('放开了')
+  expect(text()).toContain(`${zh['work.dsh']} · ${zh['work.followup.advance']}`)
+  expect(text()).toContain(zh['work.chatOperator'])
 })

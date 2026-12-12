@@ -100,7 +100,8 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
-export function TicketPage({ id }: { id: string }) {
+/** A Ticket's page; `children`, such as the work's course, sit below its status and before its details. */
+export function TicketPage({ id, children }: { id: string; children?: ReactNode }) {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
@@ -157,6 +158,7 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {children}
     {data.originMessages.length > 0 && <Section title={t('term.source')} count={data.originMessages.length} icon="message">
       <ul className="dt-list">{data.originMessages.map(message => <li className="dt-row" key={message.id}>
         <div className="dt-row-main">
