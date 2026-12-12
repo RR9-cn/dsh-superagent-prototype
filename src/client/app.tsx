@@ -6,10 +6,11 @@ import type { DeploymentForm } from './deployment.tsx'
 import { EvalStatus } from './eval.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+import { MessagePages, MessagesPage } from './messages.tsx'
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { ReplayPage } from './replay.tsx'
-import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
+import { HOME, TABS, initialLocation, tabOf, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
   type Tab } from './route.ts'
 import { SettingsPage } from './settings.tsx'
 import { SourceStatus } from './source.tsx'
@@ -141,16 +142,18 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
   // Keep the active tab scrolled into view on narrow screens when routes change via links.
-  useEffect(() => { document.getElementById(`dt-tab-${route.page}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [route.page])
+  const current = tabOf(route.page)
+  useEffect(() => { document.getElementById(`dt-tab-${current}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [current])
   const waiting = error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>
   const page = (() => {
     switch (route.page) {
       case 'overview': return <OverviewPage />
-      case 'source': return <SourceStatus />
+      case 'messages': return <MessagesPage result={route.query?.result ?? 'all'} />
+      case 'source': return <><MessagePages current="source" /><SourceStatus /></>
       case 'trigger': return route.id !== undefined ? <ThreadPage key={route.id} id={route.id} target={route.query?.trigger} />
-        : <TriggerStatus filter={route.query?.filter ?? 'subscribed'} />
-      case 'eval': return <EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
-        paused={!!state?.paused} />
+        : <><MessagePages current="trigger" /><TriggerStatus filter={route.query?.filter ?? 'subscribed'} /></>
+      case 'eval': return <><MessagePages current="eval" /><EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
+        paused={!!state?.paused} /></>
       case 'execution': return route.id !== undefined ? <WorkPage key={route.id} id={route.id} />
         : state ? <WorksStatus group={route.query?.filter ?? 'active'} state={state} reload={reload} /> : waiting
       case 'replay': return <ReplayPage id={route.id} run={route.query?.run} />
@@ -162,9 +165,9 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
     <div className="dt-column">
       <Header masterId={state?.masterId} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
-      <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
+      <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={current} onChange={openTab}
         items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
-      <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${route.page}`} className="dt-main">{page}</main>
+      <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${current}`} className="dt-main">{page}</main>
     </div>
   </div>
 }

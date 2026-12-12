@@ -3,13 +3,13 @@
 import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at, under } from './fixtures/panel.tsx'
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
 usePanel()
 it('shows each Source\'s state on the Source status and opens its settings from a setup problem', async () => {
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
   expect(all('.dt-form > .dt-list > .dt-row .dt-row-name').map(title => title.textContent)).toEqual(['飞书'])
   expect(all('.dt-form > .dt-list > .dt-row')[0]!.querySelector('.dt-row-meta')?.textContent).toBe('24 小时到达 12被过滤 2最近 ' + document.querySelector('.dt-row-meta time, .dt-row-meta .dt-lv:last-child .dt-lv-value')?.textContent)
@@ -18,7 +18,7 @@ it('shows each Source\'s state on the Source status and opens its settings from 
   expect(all('.dt-card')).toHaveLength(0)
   server.setup = { ...server.setup, feishuProblem: problemOf('feishuNoBot') }
   await remount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(zh.sourceOpenSettings)
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
@@ -29,7 +29,7 @@ it('folds more than six chats into a line of their names', async () => {
   const chats = Array.from({ length: 7 }, (_, n) => ({ chatId: n ? `oc_c${n}` : 'oc_team', listen: 'all' as const }))
   server.settings.sources.feishu = { ...server.settings.sources.feishu!, config: { ...server.settings.sources.feishu!.config, chats } }
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const summary = all('.dt-card')[0]!.querySelector('.dt-rows-summary')!
   expect(summary.textContent).toBe(['团队群', 'oc_c1', 'oc_c2', 'oc_c3', 'oc_c4', 'oc_c5', 'oc_c6'].join('、'))
@@ -37,7 +37,7 @@ it('folds more than six chats into a line of their names', async () => {
 
 it('rereads the chats the bot has joined on request and says which are new, keeping unsaved edits', async () => {
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const feishu = () => all('.dt-card')[0]!
   const button = () => [...feishu().querySelectorAll('button')].find(item => item.textContent === '刷新群列表')!
@@ -60,7 +60,7 @@ it('rereads the chats the bot has joined on request and says which are new, keep
 
 it('renders each Source\'s settings from its kind\'s fields and saves one Source against its own revision', async () => {
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const cards = all('.dt-card')
   expect(cards.map(card => card.querySelector('.dt-row-title')?.firstChild?.textContent)).toEqual(['飞书'])
@@ -106,7 +106,7 @@ it('shows a failed Feishu bot check as a problem of the Feishu Source only, with
   expect(server.requests.some(request => request.path === 'setup/check')).toBe(false)
   await click(zh.confirm)
   expect(server.requests.some(request => request.path === 'setup/check')).toBe(true)
-  await click(tab(zh['tab.source']))
+  await under(zh['tab.source'])
   // The Source's state carries the problem once, not again as its health.
   expect(all('.dt-form > .dt-list > .dt-row')[0]!.textContent?.match(/cli_bot 的机器人身份状态是 missing/g)).toHaveLength(1)
 })
@@ -124,13 +124,13 @@ it('shows Source health in the interface language with its original diagnostic',
   server.health = { feishu: { state: 'error', detail: '3 consecutive failed polls; last: EOF', code: 'pollFailures',
     values: { count: '3', error: 'EOF' } } }
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   expect(all('.dt-form > .dt-list > .dt-row')[0]!.textContent).toContain('连续 3 次轮询失败，最近一次：EOF')
 })
 
 it('shows a refused Source save with the output of the tool that failed on its own line', async () => {
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const feishu = all('.dt-card')[0]!
   await type(field<HTMLInputElement>('机器人的 lark-cli'), 'lark-broken')
@@ -159,7 +159,7 @@ it('lists the messages a Source did not send in the last day under it, newest fi
     droppedReply('m2', 3, 'feishu', 'channelIgnored'), droppedReply('m1', 4, 'feishu', 'channelGone', { thread: false }),
     droppedReply('m0', 30, 'feishu', 'channelGone')]
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   const [feishu] = all('.dt-form > .dt-list > .dt-row')
   const disclosure = (scope: Element) =>
     [...scope.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.sourceDroppedTitle))!
@@ -171,7 +171,7 @@ it('lists the messages a Source did not send in the last day under it, newest fi
   await click(find('修复回归', '.dt-disclosure-body button'))
   expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
   await remount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   await click(disclosure(document.body))
   // A Feishu Channel names its chat; the link opens the Thread of the message it answers, which the host found.
   await click(find(zh['term.thread'], '.dt-disclosure-body button'))
@@ -181,7 +181,7 @@ it('lists the messages a Source did not send in the last day under it, newest fi
 
 it('takes no space for messages that were all sent', async () => {
   await mount()
-  await click(zh['tab.source'])
+  await under(zh['tab.source'])
   expect(text()).not.toContain(zh.sourceDroppedTitle)
 })
 

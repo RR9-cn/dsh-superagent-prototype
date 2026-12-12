@@ -77,3 +77,8 @@ export function field<E extends HTMLElement>(label: string): E {
   return match as unknown as E
 }
 export const at = (route: object) => sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route, stack: [] }))
+/** Opens the Source, Trigger or Eval page, which sit under the Messages tab, by its label. */
+export async function under(name: string, messages = zh['tab.messages']) {
+  if (!all('.dt-subtab').some(element => element.textContent?.trim() === name)) await click(tab(messages))
+  await click(find(name, '.dt-subtab'))
+}

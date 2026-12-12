@@ -15,6 +15,9 @@ export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as 
 /** Mutually exclusive groups covering every piece of work, by whom it waits on; `active` is all but `done`. */
 export const WORK_GROUPS = ['active', 'you', 'working', 'waiting', 'watch', 'done'] as const
 export type WorkGroup = typeof WORK_GROUPS[number]
+/** What DSH did with a message, mutually exclusive; `all` lists every one but the filtered. */
+export const MESSAGE_RESULTS = ['all', 'new', 'filed', 'ignored', 'failed', 'judging', 'filtered'] as const
+export type MessageResult = typeof MESSAGE_RESULTS[number]
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
@@ -33,6 +36,7 @@ export interface Api {
   'POST evals/runs': { body: { cases?: string[] }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }
+  'GET messages': { query?: Paged & { result?: MessageResult }; response: import('./views/messages.ts').MessageListView }
   'GET works': { query?: Paged & { group?: WorkGroup }; response: import('./views/works.ts').WorkListView }
   'GET works/:id': { response: import('./views/works.ts').WorkDetailView }
   'GET works/:id/followup': { response: ReturnType<typeof import('./work-followup.ts').followView> }

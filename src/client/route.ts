@@ -1,14 +1,15 @@
 /** Typed panel routes, route parser, and sessionStorage location history. */
-import { THREAD_FILTERS, WORK_GROUPS, type ThreadFilter, type WorkGroup } from '../app/api.ts'
+import { MESSAGE_RESULTS, THREAD_FILTERS, WORK_GROUPS, type MessageResult, type ThreadFilter, type WorkGroup } from '../app/api.ts'
 import type { SetupPlace } from '../setup.ts'
 import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
 import type { T } from './text.ts'
 
-export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'replay', 'settings'] as const
+export const TABS = ['overview', 'messages', 'execution', 'replay', 'settings'] as const
 export type Tab = typeof TABS[number]
 export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'connections', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
 export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
+  | { page: 'messages'; id?: undefined; query?: { result?: MessageResult } }
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
   | { page: 'trigger'; id: string; query?: { trigger?: string } }
   | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h' } }
@@ -17,6 +18,8 @@ export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undef
   | { page: 'replay'; id?: string | undefined; query?: { run?: string } }
   | { page: 'settings'; id?: undefined; query: { group: SettingsGroup; source?: string; version?: string } }
 export const HOME: Route = { page: 'overview' }
+/** The tab a page sits under: the Source state, Threads and Decisions are pages under Messages. */
+export const tabOf = (page: Route['page']): Tab => page === 'source' || page === 'trigger' || page === 'eval' ? 'messages' : page
 export const settingsRoute = (group: SettingsGroup, query: { source?: string; version?: string } = {}): Route =>
   ({ page: 'settings', query: { group, ...query } })
 export const setupPage = (place: SetupPlace): Route =>
@@ -37,6 +40,7 @@ export function parseRoute(value: unknown): Route | undefined {
   const record = typeof id === 'string' && id ? id : undefined
   switch (page) {
     case 'overview': case 'source': return { page }
+    case 'messages': return { page, query: compact({ result: pick(MESSAGE_RESULTS, query?.result) }) }
     case 'trigger': return record ? { page, id: record, query: compact({ trigger: text('trigger') }) }
       : { page, query: compact({ filter: pick(THREAD_FILTERS, query?.filter) }) }
     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),

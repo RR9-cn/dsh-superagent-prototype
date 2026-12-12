@@ -12,14 +12,15 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Work**, **Replay**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Messages**, **Work**, **Replay**, and **Settings**. Source, Trigger and Eval are pages under Messages. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
 | Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
-| Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
-| Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
-| Eval | Decisions with their reason and matched rules |
+| Messages | The newest 500 messages with what DSH did with each: New work, Filed with work (and which, how it was placed), Nothing for you, Not judged, or Judging, with its reason. Messages its Source filtered are counted in a line above and shown on request. Source, Trigger and Eval below are the pages under it |
+| Messages › Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
+| Messages › Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
+| Messages › Eval | Decisions with their reason and matched rules |
 | Work | Executor state and Pause processing, then every Ticket and matter in one list, grouped by whom it waits on: Needs you (a step counting down, which **Hold** stops, or a Ticket waiting on a person), Working, Waiting, Watching (a matter the operator can move), and Ended; Active is all but Ended. A Ticket's page shows its course above the details below; a matter's page shows its progress, next step, Codex chats and course, and **Stop following**. The course lists the work's DingTalk messages with what DSH did with each, follow-up judgments, announced steps and how they ended, Codex reports and the turns of its Codex chats, in time order |
 | Replay | The replay evaluation set: whether the latest replay can ship, each case's latest result and the replay history. A run's result lists what regressed since the previous finished replay first, with what actually happened. A case shows its DingTalk messages and Codex turns in order, each expectation pinned on the message it names. **Replay all** and **Replay this case** start a replay; sends are only recorded |
 | Settings | Sources, Eval, Execution, Connections, Prompts and Deployment. Each group includes its save history |

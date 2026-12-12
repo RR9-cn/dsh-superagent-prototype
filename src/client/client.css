@@ -389,3 +389,6 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-work-dsh { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .dt-work-step { margin-top: 6px; }
 .dt-work-step .dt-btn { margin-left: 8px; vertical-align: middle; }
+.dt-message-pages { margin-bottom: 12px; }
+.dt-message-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; text-align: left; overflow-wrap: anywhere; }
+.dt-message .dt-row-main { gap: 2px; }

@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, under } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -32,7 +32,7 @@ it('keeps a Policy draft across remounts, and merges another save into it sender
       'ou_newperson'); await type(row.querySelector<HTMLInputElement>('input[aria-label="名字"]')!, '新人')
   }
   await mount()
-  await click(zh['tab.eval'])
+  await under(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(all('.dt-subtab')).toHaveLength(0)
   await addUser()
@@ -71,7 +71,7 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
 
 it('opens the rule list for an invalid field inside it only', async () => {
   await mount()
-  await click(zh['tab.eval'])
+  await under(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const openRows = () => all('.dt-disclosure[data-open]').length
   await act(async () => { field(zh.evalTimeout).dispatchEvent(new Event('invalid', { bubbles: false })) })
@@ -83,7 +83,7 @@ it('opens the rule list for an invalid field inside it only', async () => {
 
 it('syncs a Source\'s list from where the Source keeps it, but not while a Policy draft is unsaved', async () => {
   await mount()
-  await click(zh['tab.eval'])
+  await under(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect([...all('.dt-part select')[0]!.querySelectorAll('option')].map(option => option.textContent)).toEqual(['不同步', '另一个群', '团队群'])
   await click(find('立即同步', '.dt-part button'))
@@ -97,7 +97,7 @@ it('syncs a Source\'s list from where the Source keeps it, but not while a Polic
 
 it('adds, copies, renames, disables and deletes rules in Policy without touching Eval', async () => {
   await mount()
-  await click(zh['tab.eval'])
+  await under(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await click(zh.addRule)
   await type(field<HTMLInputElement>(zh.ruleName), '文档')
@@ -114,7 +114,7 @@ it('adds, copies, renames, disables and deletes rules in Policy without touching
 
 it('shows the current Policy version once, explains what makes it up, and opens a Mandate\'s version in the Policy history', async () => {
   await mount()
-  await click(zh['tab.eval'])
+  await under(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await settle()
   expect(all('.dt-lv')[0]!.textContent).toBe('策略版本 abcdef12')

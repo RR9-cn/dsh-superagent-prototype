@@ -1,0 +1,36 @@
+// @vitest-environment jsdom
+// The Messages page: what DSH did with each message, and the pages under it.
+import { expect, it } from 'vitest'
+import { zh } from '../src/client/locales.ts'
+import { usePanel, mount, all, click, find, tab, text } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
+usePanel()
+const actor = { source: 'dingtalk', id: 'zhao', name: { zh: '赵工', en: 'Zhao' } }
+it('lists each message with what DSH did and the work it went to, keeps filtered ones apart, and opens the pages under it', async () => {
+  server.messages = { since: '2026-09-22T00:00:00Z', next_offset: null,
+    counts: { all: 2, new: 0, filed: 1, ignored: 1, failed: 0, judging: 0, filtered: 1 },
+    items: [
+      { id: 'a', at: '2026-09-23T00:00:00Z', source: 'dingtalk', actor, human: true, text: '放开了', thread: 'dingtalk:a', result: 'filed', via: 'conversation',
+        work: { kind: 'ticket', id: 't1', title: '修复回归' }, decision: 'ignore' },
+      { id: 'b', at: '2026-09-22T12:00:00Z', source: 'dingtalk', actor, human: true, text: '谢谢', result: 'ignored', decision: 'ignore',
+        reason: [{ code: 'said', values: { text: '只是道谢' } }] },
+      { id: 'c', at: '2026-09-22T11:00:00Z', source: 'dingtalk', actor, human: true, text: '别的群', result: 'filtered', reason: { code: 'notListening' } },
+    ] }
+  await mount()
+  await click(tab(zh['tab.messages']))
+  expect(server.requests.some(request => request.path === 'messages?result=all&limit=50')).toBe(true)
+  expect(text()).toContain('放开了')
+  expect(text()).toContain(zh['messages.result.filed'])
+  expect(text()).toContain('只是道谢')
+  expect(text()).not.toContain('别的群')
+  expect(text()).toContain('另有 1 条消息被来源过滤')
+  expect(all('.dt-subtab').map(item => item.textContent)).toEqual([zh['messages.list'], zh['tab.source'], zh['tab.trigger'], zh['tab.eval']])
+  await click(find(zh['messages.showFiltered']))
+  expect(text()).toContain('别的群')
+  await click(find(zh['tab.source'], '.dt-subtab'))
+  expect(tab(zh['tab.messages']).getAttribute('aria-selected')).toBe('true')
+  expect(find(zh['tab.source'], '.dt-subtab').getAttribute('aria-selected')).toBe('true')
+  await click(find(zh['messages.list'], '.dt-subtab'))
+  await click('修复回归')
+  expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
+})

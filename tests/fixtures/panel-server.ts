@@ -90,6 +90,7 @@ export interface PanelServer {
   prompts: PromptsView
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   /** Matters listed under Work beside the tickets, and the course of each piece of work by ID. */
+  messages: ApiResponse<'GET messages'>
   matters: Extract<ApiResponse<'GET works'>['items'][number], { kind: 'matter' }>[]; works: Record<string, ApiResponse<'GET works/:id'>>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
@@ -268,6 +269,7 @@ function initial(): PanelServer {
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() }, matters: [], works: {},
+    messages: { items: [], counts: { all: 0, new: 0, filed: 0, ignored: 0, failed: 0, judging: 0, filtered: 0 }, since: null, next_offset: null },
     threads: [threadSummary()], threadPages: threadPage,
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
       { stage: 'person', action: 'answer' }),
@@ -372,6 +374,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
+  'GET messages': { query: ['result', 'offset', 'limit'], answer: ({ query }) => {
+    const wanted = query.result ?? 'all'
+    return { ...server.messages, items: server.messages.items.filter(item => wanted === 'all' ? item.result !== 'filtered' : item.result === wanted) }
+  } },
   'GET works': { query: ['group', 'offset', 'limit'], answer: ({ query }) => {
     const group = (row: TicketRow) => row.stage === 'person' ? 'you' as const : row.stage === 'working' ? 'working' as const
       : row.stage === 'idle' ? 'waiting' as const : 'done' as const

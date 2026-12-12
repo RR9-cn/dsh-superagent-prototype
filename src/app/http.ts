@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { MESSAGE_RESULTS, THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -35,6 +35,7 @@ import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { followView } from './work-followup.ts'
 import { chatsOf, workDetail, workList } from './views/works.ts'
+import { messageList } from './views/messages.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { holdStep } from './work-steps.ts'
 import type { EvalApi } from './evals/api.ts'
@@ -132,6 +133,13 @@ export function stateView(runtime: HttpHost) {
     ...(runtime.codexConnection ? { codex: runtime.codexConnection.summary() } : {}),
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
 }
+/** DingTalk display names of the senders of `origins`, one lookup per sender by one of their messages, at most 12. */
+async function senderNames(runtime: HttpHost, origins: readonly DingTalkOrigin[]): Promise<Map<string, string | undefined>> {
+  const first = new Map<string, DingTalkOrigin>()
+  for (const origin of origins) if (!first.has(origin.senderId)) first.set(origin.senderId, origin)
+  return new Map(await Promise.all([...first.values()].slice(0, 12).map(async origin =>
+    [origin.senderId, (await runtime.dingTalkOriginLabels?.(origin).catch((): DingTalkOriginLabels => ({})))?.senderName] as const)))
+}
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
   problem: runtime.setupProblem })
@@ -171,6 +179,7 @@ type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
+const MessagesQuery = z.object({ result: z.enum(MESSAGE_RESULTS).catch('all'), offset, limit: limit(50, 500) })
 const WorksQuery = z.object({ group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
@@ -235,6 +244,12 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
+    'GET messages': async ({ query }) => {
+      const { result, offset, limit } = MessagesQuery.parse(query)
+      const list = messageList(views(runtime), result, offset, limit)
+      const names = await senderNames(runtime, list.items.flatMap(item => item.origin ? [item.origin] : []))
+      return { ...list, items: list.items.map(item => item.origin && names.get(item.origin.senderId) ? { ...item, senderName: names.get(item.origin.senderId)! } : item) }
+    },
     'GET works': ({ query }) => {
       const { group, offset, limit } = WorksQuery.parse(query)
       return workList(views(runtime), group, offset, limit)
@@ -245,11 +260,7 @@ function routes(runtime: HttpHost): Routes {
         [chat.threadId, await runtime.codexTurns?.(chat.workspace, chat.threadId).catch(() => undefined) ?? []] as const)))
       const detail = workDetail(views(runtime), params.id, turns)
       if (!detail) throw new RouteError(404, 'Work not found')
-      // One lookup per sender, by one of their messages, names everyone in the course.
-      const first = new Map<string, { conversationId: string; messageId: string; senderId: string }>()
-      for (const event of detail.events) if (event.kind === 'message' && event.origin && !first.has(event.origin.senderId)) first.set(event.origin.senderId, event.origin)
-      const names = new Map(await Promise.all([...first.values()].slice(0, 12).map(async origin =>
-        [origin.senderId, (await runtime.dingTalkOriginLabels?.(origin).catch((): DingTalkOriginLabels => ({})))?.senderName] as const)))
+      const names = await senderNames(runtime, detail.events.flatMap(event => event.kind === 'message' && event.origin ? [event.origin] : []))
       return { ...detail, events: detail.events.map(event => event.kind === 'message' && event.origin && names.get(event.origin.senderId)
         ? { ...event, senderName: names.get(event.origin.senderId)! } : event) }
     },
