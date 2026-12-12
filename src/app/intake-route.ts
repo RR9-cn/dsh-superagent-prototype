@@ -31,6 +31,8 @@ export interface IntakeRouteHost {
   review(input: object): Promise<IntakeReview>
   projects(): Promise<{ path: string; label: string }[]>
   chats(): Promise<RecentChat[]>
+  /** The authorized workspace where work on the operator's own machine outside any repository runs, such as DSH's configuration. */
+  localWorkspace?: string | undefined
   signal: AbortSignal
   /** False once the evaluation ended, DSH paused or is closing; the route is then dropped. */
   live(): boolean
@@ -40,12 +42,18 @@ export interface IntakeRouted { messageId: string; route: string; judged: string
   refused?: string; attributedTo?: string; via?: string; delivered?: boolean }
 type Item = Omit<z.infer<typeof RouteItemSchema>, 'trigger_id'>
 
-/** Cuts a routing note to its word limit and a reason to its length limit, instead of refusing the route for it. */
+/** The most a descriptive field may hold when the host applies the route; a longer one is cut rather than refused. */
+const FIELD_LIMITS = { title: 200, memory_progress: 350, memory_next: 180, matter_decision: 300, matter_question: 300 } as const
+/** Cuts a routing note to its word limit, a reason and each descriptive field to its length, instead of refusing the route for it. */
 function trimmed(route: IntakeReview): IntakeReview {
   if (route.kind === 'find_workspace') return route
   const note = route.kind === 'accept' ? route.note?.trim() : undefined
   const words = note ? note.match(/[\u4e00-\u9fff]|[^\s\u4e00-\u9fff]+/g) ?? [] : []
-  return { ...route, ...(note && words.length > NOTE_LIMIT ? { note: words.slice(0, NOTE_LIMIT).join('').slice(0, 200) } : {}),
+  const fields = Object.fromEntries(Object.entries(FIELD_LIMITS).flatMap(([name, max]) => {
+    const value = (route as Record<string, unknown>)[name]
+    return typeof value === 'string' && value.length > max ? [[name, value.slice(0, max)]] : []
+  }))
+  return { ...route, ...fields, ...(note && words.length > NOTE_LIMIT ? { note: words.slice(0, NOTE_LIMIT).join('').slice(0, 200) } : {}),
     ...(route.reason && route.reason.length > REASON_LIMIT ? { reason: route.reason.slice(0, REASON_LIMIT) } : {}) } as IntakeReview
 }
 
@@ -65,7 +73,8 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   if (!host.live()) return undefined
   let workspaces: Awaited<ReturnType<typeof intakeWorkspaces>> = []
   if (route.kind === 'find_workspace') {
-    workspaces = await intakeWorkspaces(await host.projects(), route.search_terms, host.signal)
+    workspaces = (await intakeWorkspaces(await host.projects(), route.search_terms, host.signal))
+      .map(project => project.path === host.localWorkspace ? { ...project, local_operations: true as const } : project)
     if (!host.live()) return undefined
     route = await host.review({ ...input, workspaces })
   }

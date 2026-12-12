@@ -188,3 +188,26 @@ it('forwards a requester’s follow-up to the ticket when the follow-up says so,
   expect(judgeCase(kase, outcome).map(item => [item.expectation.then, item.verdict, item.actual]))
     .toEqual(kase.expect.map(item => [item.then, 'pass', expect.any(String)]))
 })
+
+it('marks the workspace where work on the operator\'s own machine runs among the workspaces the intake judgment sees', async () => {
+  const kase: EvalCase = { ...zhongzhuan(), codex: [], signals: [message(0, 'cfg', '帮我把 ~/.dsh 的模型配置改一下')], expect: [] }
+  const seen: unknown[] = []
+  await replayCase(host({
+    projects: async () => [{ path: '/work/relay', label: 'relay' }, { path: '/work/dsh', label: 'dsh' }], localWorkspace: '/work/dsh',
+    intake: vi.fn(async (input: object) => {
+      const { workspaces } = input as { workspaces: unknown }
+      if (!workspaces) return { kind: 'find_workspace' as const, search_terms: ['dsh'] }
+      seen.push(workspaces)
+      return { kind: 'manual' as const, reason: '看过了' }
+    }),
+  }), kase)
+  expect(seen).toEqual([[expect.not.objectContaining({ local_operations: true }), expect.objectContaining({ path: '/work/dsh', local_operations: true })]])
+})
+
+it('cuts an over-long matter state from the intake judgment instead of refusing the route', async () => {
+  const kase: EvalCase = { ...zhongzhuan(), codex: [], signals: [message(0, 'long', '我想把公司那个中转站加到流水线里', 'me')], expect: [] }
+  const outcome = await replayCase(host({ intake: vi.fn(async () => ({ kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '进展'.repeat(300) })) }), kase)
+  expect(outcome.events.find(event => event.type === 'intake')).toMatchObject({ route: 'matter' })
+  expect(outcome.events.find(event => event.type === 'intake')).not.toHaveProperty('refused')
+  expect(outcome.works).toEqual([expect.objectContaining({ kind: 'matter', title: '中转站接入流水线' })])
+})

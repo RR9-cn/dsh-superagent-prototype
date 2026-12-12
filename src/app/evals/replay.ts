@@ -54,6 +54,7 @@ export interface ReplayHost {
   intake(input: object): Promise<IntakeReview>
   follow(input: FollowInput): Promise<FollowDecision>
   projects(): Promise<{ path: string; label: string }[]>
+  localWorkspace?: string | undefined
   signal: AbortSignal
 }
 
@@ -155,7 +156,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       const card = await candidateCard(links, candidate, context)
       const routed = await routeIntake({ engine, store, toolHost, signal: host.signal, now: () => clock,
         live: () => engine.candidate(triggerId)?.evalId === evalId,
-        review: async input => { calls++; return host.intake(input) }, projects: () => host.projects(),
+        review: async input => { calls++; return host.intake(input) }, projects: () => host.projects(), localWorkspace: host.localWorkspace,
         chats: async () => recentChats() }, candidate, card)
       if (routed) log({ type: 'intake', ...routed })
     }, { limit: () => 1 })

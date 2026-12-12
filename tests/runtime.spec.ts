@@ -1182,6 +1182,44 @@ describe('DingTalk with direct Codex execution', () => {
     expect(new MatterMemory(runtime.store).list()).toEqual([expect.objectContaining({ title: '中转站接入流水线', progress: '放开了，你再试试' })])
   })
 
+  it('offers a quoted self-chat matter for explicit Codex handoff and starts that matter in the verified workspace', async () => {
+    const workspace = await startDirect({ dingTalkIsolatedRouting: true })
+    const self = { addressed: 'direct' as const, conversationId: 'self-chat', senderId: 'operator-me' }
+    const startedAt = Date.now() - 180_000
+    runtime.store.set(sentNotice('self-notice'), { ticketId: '', conversationId: self.conversationId })
+    const review = vi.spyOn(ReviewAgent.prototype, 'reviewIntake')
+      .mockResolvedValueOnce({ kind: 'matter', title: '调整 DSH 模型配置', memory_progress: '配置参数已整理，等接手' })
+      .mockResolvedValueOnce({ kind: 'existing' })
+    const first = dingTalkMessage('self-config', { ...self, at: new Date(startedAt).toISOString(), text: '我把 DSH 模型配置参数整理好了。' })
+    expect(runtime.receiveDingTalk(first)).toBe('stored')
+    await runtime.idle()
+    const memory = new MatterMemory(runtime.store)
+    const matter = memory.list()[0]!
+    const status = dingTalkMessage('self-config-status', { ...self, replyToMessageId: first.messageId,
+      at: new Date(startedAt + 60_000).toISOString(), text: '这个配置到哪一步了？' })
+    expect(runtime.receiveDingTalk(status)).toBe('stored')
+    await runtime.idle()
+    expect(runtime.store.tickets.open()).toEqual([])
+    expect(memory.list().find(item => item.id === matter.id)?.ticketId).toBeUndefined()
+
+    review.mockResolvedValueOnce({ kind: 'find_workspace', search_terms: ['DSH', '模型配置'] })
+      .mockResolvedValueOnce({ kind: 'accept', title: '调整 DSH 模型配置', acknowledgement: '我交给 Codex 调整这份配置。',
+        codex_workspace: workspace, matter_id: matter.id })
+    const request = dingTalkMessage('self-config-start', { ...self, replyToMessageId: first.messageId,
+      at: new Date(startedAt + 120_000).toISOString(), text: '把这个配置处理一下，让 Codex 做。' })
+    expect(runtime.receiveDingTalk(request)).toBe('stored')
+    await runtime.idle()
+
+    expect(review.mock.calls[2]?.[1]).toMatchObject({ workspaces: null, candidate: {
+      operator_self_chat: true, text: request.text, attribution: { belongs_to: { kind: 'matter', work_id: matter.id, via: 'quote' } },
+    } })
+    expect(review.mock.calls[3]?.[1]).toMatchObject({ workspaces: [{ path: workspace }] })
+    const triggerId = key('dingtalk', request.conversationId, request.messageId)
+    const tickets = runtime.store.tickets.open()
+    expect(tickets.map(ticket => ticket.origin.triggerId)).toEqual([triggerId])
+    expect(memory.list().find(item => item.id === matter.id)?.ticketId).toBe(tickets[0]!.id)
+  })
+
   it('holds a step for the operator’s own Codex chat from a bare 「等等」 or on Mate', async () => {
     await startDirect()
     expect(runtime.receiveDingTalk(dingTalkMessage('self-chat-hold', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })))

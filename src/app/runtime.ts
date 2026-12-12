@@ -1,4 +1,5 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
+import { execFileSync } from 'node:child_process'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -78,11 +79,26 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 
+let checkout: string | null | undefined
+/**
+ * The root of the checkout this plugin runs from, where DSH works on the operator's own machine outside any repository, such
+ * as DSH's configuration (user decision 2026-12-12); undefined when it is not a git checkout.
+ */
+function pluginCheckout(): string | undefined {
+  if (checkout === undefined) {
+    try {
+      checkout = execFileSync('git', ['-C', dirname(fileURLToPath(import.meta.url)), 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim() || null
+    } catch { checkout = null }
+  }
+  return checkout ?? undefined
+}
+
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `CodexExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
+
 export class Runtime extends Service implements SourceHost {
   readonly store: Store
   readonly setup: Setup
@@ -364,7 +380,7 @@ export class Runtime extends Service implements SourceHost {
           replay: (kase, signal) => replayCase({ sandboxRoot: directory, sources, settings: store.settings(), signal,
             intake: input => this.reviewAgent.reviewIntake(reviewModel(), input),
             follow: input => this.reviewAgent.reviewFollow(reviewModel(), input),
-            projects: () => codex.projects() }, kase) })
+            projects: () => codex.projects(), localWorkspace: pluginCheckout() }, kase) })
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
         const liveTrigger = store.db.prepare("SELECT value FROM trigger WHERE value ->> '$.meta.conversationId' = ? AND value ->> '$.meta.messageId' = ?")
         this.evals = evalApi(directory, runner, {
@@ -714,7 +730,7 @@ export class Runtime extends Service implements SourceHost {
     const model = this.store.settings().eval.model ?? inherited ?? null
     try {
       await routeIntake({ engine: this.engine, store: this.store, toolHost: this.toolHost, signal: this.lifetime, live, now: () => Date.now(),
-        review: input => this.reviewAgent.reviewIntake(model, input), projects: () => this.toolHost.codexProjects!(id),
+        review: input => this.reviewAgent.reviewIntake(model, input), projects: () => this.toolHost.codexProjects!(id), localWorkspace: pluginCheckout(),
         chats: () => this.recentChats() }, candidate, card)
     } catch (error) {
       if (live()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: (error instanceof Error ? error.message : String(error)).slice(0, 400) })

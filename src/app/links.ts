@@ -54,15 +54,16 @@ export function completedDingTalkWork(store: Pick<Store, 'tickets'>, trigger: Tr
   return store.tickets.completedDingTalkCodex(conversation, trigger.actor.id, ticketId)
     .map(ticket => ({ ...ticketCard(ticket), source_request: `trigger/${ticket.origin.triggerId}` }))
 }
-/** Draft tickets to compare a DingTalk message with, and whether the operator wrote it outside their self-chat. */
+/** Draft tickets and verified context for messages from the operator. */
 function dingTalkDrafts(host: LinkHost, trigger: Trigger) {
   const conversation = dingTalkMeta(trigger.meta)?.conversationId
   const store = host.store instanceof Store ? host.store : undefined
   if (!conversation || !store) return {}
   const { selfChat, operator } = operatorChat(store)
-  const elsewhere = !!operator && trigger.actor.id === operator && conversation !== selfChat
+  const fromOperator = !!operator && trigger.actor.id === operator
   return { open_matters: new MatterMemory(store).candidates(conversation),
-    ...(elsewhere ? { operator_wrote_to_someone_else: true } : {}) }
+    ...(fromOperator && conversation !== selfChat ? { operator_wrote_to_someone_else: true } : {}),
+    ...(fromOperator && conversation === selfChat && trigger.addressed === 'direct' ? { operator_self_chat: true } : {}) }
 }
 /** Builds the main Session's candidate card with routing metadata, handback history, and related or referenced tickets. */
 export async function candidateCard(host: LinkHost, candidate: Candidate, conversationContext?: object) {
@@ -91,7 +92,7 @@ export async function candidateCard(host: LinkHost, candidate: Candidate, conver
     ...(conversationContext ? { dingtalk_context: conversationContext } : {}),
     ...(resultFor ? { result_for_ticket: ticketCard(resultFor) } : {}),
     next_action: resultFor ? 'Check whether this result answers the existing ticket. Treat it as evidence within that ticket scope, not as a request for new work.'
-      : dingTalk ? 'Use dingtalk_context to interpret the message before routing, especially short follow-ups. Check its verified quote and preceding messages for the same incident, then compare with open_dingtalk_work, completed_dingtalk_work and open_matters. Use orchestrator_dingtalk_context if you need to refresh the context. Attach a verified continuation. If it aligns a future task, use matter. If a plausible request remains unclear after reading context, use manual and name what is missing. For new work choose the active executor as dispatch says.'
+      : dingTalk ? 'Use dingtalk_context to interpret the message before routing, especially short follow-ups. Check its verified quote and preceding messages for the same incident, then compare with open_dingtalk_work, completed_dingtalk_work and open_matters. Use orchestrator_dingtalk_context if you need to refresh the context. Attach a verified ticket continuation. When operator_self_chat is true and the operator explicitly asks you or Codex to carry out an open matter, use accept with that matter_id and a verified workspace. If it aligns a future task, use matter. If a plausible request remains unclear after reading context, use manual and name what is missing. For new work choose the active executor as dispatch says.'
       : candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
       : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.' }
 }
