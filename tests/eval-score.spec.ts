@@ -51,7 +51,8 @@ it('scores each field a confirmed label names, marks severe errors, and leaves d
     ['mine', 'confirmed', { action: 'pass', work: 'pass', delivered: 'fail' }, ['wrong_delivery']],
     ['chat', 'draft', {}, []],
   ])
-  expect(score.messages.find(item => item.messageId === 'more')!.actual).toMatchObject({ action: 'ticket', work: 't2', stage: '入口：accept' })
+  expect(score.messages.find(item => item.messageId === 'more')!.actual).toMatchObject({ action: 'ticket', work: 't2', stage: '入口：开工' })
+  expect(score.messages.find(item => item.messageId === 'mine')!.actual.stage).toBe('归属：同一会话 → 入口：归到已有的事 → 跟进：没有判断这条')
   expect(score.checks).toEqual([expect.objectContaining({ verdict: 'fail', actual: expect.stringContaining('文件名加日期') })])
   const totals = report([{ id: 'c', score }])
   expect(totals.messages).toEqual({ pass: 1, total: 3, flaky: 0, drafts: 1, unlabeled: 0 })

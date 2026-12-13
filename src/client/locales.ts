@@ -279,7 +279,7 @@ const TEXT = {
   'replay.category.other': ['未分类', 'Uncategorized'],
   'replay.expected': ['预期：{text}', 'Expected: {text}'],
   'replay.failedFields': ['错在：{fields}', 'Wrong: {fields}'],
-  'replay.stage': ['决定于：{stage}', 'Decided by: {stage}'],
+  'replay.stage': ['经过：{stage}', 'Path: {stage}'],
   'replay.field.action': ['处理方式', 'Action'],
   'replay.field.work': ['归属', 'Work'],
   'replay.field.delivered': ['送进 Codex', 'Reaches Codex'],

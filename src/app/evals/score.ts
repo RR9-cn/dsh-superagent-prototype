@@ -55,8 +55,29 @@ export interface MessageScore {
 export interface CaseScore { messages: MessageScore[]; checks: Judged[] }
 
 const within = (at: string, from: string) => Date.parse(at) >= Date.parse(from) && Date.parse(at) <= Date.parse(from) + WINDOW_MS
+const VIA: Record<string, string> = { quote: '引用', conversation: '同一会话', pasted: '贴了原文', token: '编号', judgment: '判断' }
+const JUDGED: Record<string, string> = { existing: '归到已有的事', accept: '开工', matter: '记成事项', ignore: '不处理', manual: '转人工', stop: '停止',
+  find_workspace: '找工作区' }
+const FOLLOWED: Record<string, string> = { record: '只记下', advance: '推一步', forward: '送进 Codex', done: '做完了' }
+const named = (names: Record<string, string>, value: string) => names[value] ?? value
 const mentions = (text: string, words?: string[]) => !words?.length || words.some(word => text.includes(word))
 
+/**
+ * Each stage that handled a message, in order and in words: how it was filed, what the intake judgment said and what the host
+ * made of it, and the follow-up judgment that took it, with its Beijing time, or that none did.
+ */
+function stageOf(routed: Extract<ReplayEvent, { type: 'intake' }> | undefined, followed: Extract<ReplayEvent, { type: 'followup' }> | undefined,
+  filed: boolean): string {
+  const parts: string[] = []
+  if (routed?.via) parts.push(`归属：${named(VIA, routed.via)}`)
+  if (routed) {
+    const changed = routed.route !== routed.judged && ['accept', 'manual', 'matter'].includes(routed.route)
+    parts.push(`入口：${named(JUDGED, routed.judged)}${changed ? `，宿主改为${named(JUDGED, routed.route)}` : ''}`)
+  }
+  if (followed) parts.push(`跟进 ${beijingSecond(followed.at).slice(0, 5)}：${named(FOLLOWED, followed.decision.kind)}`)
+  else if (filed && routed?.route !== 'accept') parts.push('跟进：没有判断这条')
+  return parts.join(' → ') || '无'
+}
 /** What the system did with each DingTalk message of a case, its own notices left out. */
 export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 'works'>): Map<string, Actual> {
   const messages = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk' && !isOwnNotice(item.text))
@@ -103,8 +124,7 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
       delivered: !!routed?.delivered || forwarded,
       ...(step ? { step: { text: step.text, end: ends.get(step.id) ?? '倒计时中' } } : {}),
       sent: !!step && sentSteps.has(step.id), done,
-      stage: routed ? (routed.via ? `归属（${routed.via}）→ 入口：${routed.judged}` : `入口：${routed.judged}`)
-        : followed ? `跟进：${followed.decision.kind}` : id ? '归属' : '无',
+      stage: stageOf(routed, followed, !!id),
     })
   }
   return result
