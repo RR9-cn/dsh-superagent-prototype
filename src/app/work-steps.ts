@@ -12,7 +12,7 @@ import { MatterMemory } from './matter-memory.ts'
 import type { Store } from './store.ts'
 import type { Ticket } from '../core/index.ts'
 
-/** How long the operator has to hold a step after it is announced. */
+/** How long the operator has to hold a step after it is announced, unless the Eval settings say otherwise. */
 export const STEP_COUNTDOWN_MS = 2 * 60_000
 /** A step not sent within this long, such as while the operator kept working in the chat, no longer fits and is dropped. */
 export const STEP_STALE_MS = 6 * 3_600_000
@@ -97,11 +97,15 @@ export function stepQuote(step: Pick<WorkStep, 'evidence'>): string {
   return item.from === 'operator' ? `你在原会话说「${text}」` : `原会话里${speaker(item)}说「${text}」`
 }
 
+/** The countdown of a step in whole minutes, at least one, as its announcement says it. */
+export const countdownMinutes = (step: Pick<WorkStep, 'proposedAt' | 'dueAt'>) =>
+  Math.max(1, Math.round((Date.parse(step.dueAt) - Date.parse(step.proposedAt)) / 60_000))
+
 /** The announcement of a matter's step; a ticket's goes through its own notice chain. */
 export function stepNotice(step: WorkStep): string {
   const where = step.chat ? `在你的 Codex 会话「${clip(step.chat.title, 40)}」里` : ''
   return `【SuperAgent】「${clip(step.title, 60)}」${stepQuote(step)}。`
-    + `${Math.round(STEP_COUNTDOWN_MS / 60_000)} 分钟后我${where}接着做：${clip(step.step, 200)}\n不用回我，要拦就回复「等等」。`
+    + `${countdownMinutes(step)} 分钟后我${where}接着做：${clip(step.step, 200)}\n不用回我，要拦就回复「等等」。`
 }
 
 export interface StepHost {
@@ -186,7 +190,8 @@ export function workSteps(host: StepHost): (step: Omit<WorkStep, 'proposedAt' | 
   return proposal => {
     if (currentStep(store, proposal.workId)) return false
     const at = now()
-    const step: WorkStep = { ...proposal, proposedAt: new Date(at).toISOString(), dueAt: new Date(at + STEP_COUNTDOWN_MS).toISOString(),
+    const countdown = (store.settings().eval.stepCountdownSeconds ?? STEP_COUNTDOWN_MS / 1000) * 1000
+    const step: WorkStep = { ...proposal, proposedAt: new Date(at).toISOString(), dueAt: new Date(at + countdown).toISOString(),
       state: 'announced' }
     store.set(workStep(proposal.workId), step)
     effects.enqueue('work-step', proposal.workId, { workId: proposal.workId, stepId: proposal.id })

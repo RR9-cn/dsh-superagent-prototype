@@ -11,7 +11,7 @@ import { Later, PollAgain, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince } from './ticket-waiting.ts'
-import { STEP_COUNTDOWN_MS, currentStep, stepQuote, workStep } from './work-steps.ts'
+import { countdownMinutes, currentStep, stepQuote, workStep } from './work-steps.ts'
 import { preview } from './views/text.ts'
 
 /** Every notice starts with this mark, so the listener and the memory pull never take one for a request. */
@@ -111,7 +111,7 @@ export function noticeText(store: Pick<Store, 'get' | 'db' | 'triggers'>, ticket
     case 'step': {
       const step = currentStep(store, ticket.id)
       if (!step) return ''
-      return `${NOTICE_MARK}${title}${stepQuote(step)}。${Math.round(STEP_COUNTDOWN_MS / 60_000)} 分钟后我让 Codex 接着做：${preview(step.step, 200)}\n不用回我，要拦就回复「等等」。`
+      return `${NOTICE_MARK}${title}${stepQuote(step)}。${countdownMinutes(step)} 分钟后我让 Codex 接着做：${preview(step.step, 200)}\n不用回我，要拦就回复「等等」。`
     }
     case 'held': {
       const step = store.get(workStep(ticket.id))

@@ -173,3 +173,18 @@ it('sends a matter step to the operator’s own Codex chat, waits out a running 
   expect(store.get(workStep(matter.id))).toMatchObject({ id: 'step-n', state: 'dropped', why: '事项已结束或已转成工单' })
   await effects.drain()
 })
+it('counts a step down for as long as the Eval settings say, and its announcement says so', async () => {
+  const value = ticket()
+  store.saveSettings({ ...store.settings(), eval: { ...store.settings().eval, stepCountdownSeconds: 300 } })
+  const { effects, note, propose } = start()
+  propose(ticketStep('step-1'))
+  expect(currentStep(store, 'ticket-1')).toMatchObject({ dueAt: new Date(clock + 300_000).toISOString() })
+  expect(noticeText(store, value, 'step')).toContain('5 分钟后我让 Codex 接着做')
+  clock += STEP_COUNTDOWN_MS
+  await effects.idle()
+  expect(note).not.toHaveBeenCalled()
+  clock += 180_000
+  await effects.idle()
+  expect(note).toHaveBeenCalledTimes(1)
+  await effects.drain()
+})

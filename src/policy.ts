@@ -84,6 +84,12 @@ export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
   model: RoleModelSchema.nullable().default(null),
+  /** How long the operator has to hold a step DSH announced before it is sent. */
+  stepCountdownSeconds: z.number().int().min(LIMITS.stepCountdownSeconds.min).max(LIMITS.stepCountdownSeconds.max).default(120),
+  /** At most this many steps per piece of work per Beijing day; 0 lets the follow-up only record. */
+  followDailySteps: z.number().int().min(LIMITS.followDailySteps.min).max(LIMITS.followDailySteps.max).default(12),
+  /** At most this many follow-up judgments per piece of work per Beijing day, which bounds a busy conversation's model calls. */
+  followDailyJudgments: z.number().int().min(LIMITS.followDailyJudgments.min).max(LIMITS.followDailyJudgments.max).default(48),
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)

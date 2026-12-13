@@ -242,3 +242,16 @@ it('finds no chat when the operator pasted nothing long enough', async () => {
   expect(await findOperatorChat([{ id: 'x', at, from: 'operator', text: '好的' }], [activity], read)).toBeUndefined()
   expect(read).not.toHaveBeenCalled()
 })
+
+it('proposes no step when the Eval settings allow none a day, and only records', async () => {
+  clock = Date.parse(later(0))
+  ticket()
+  store.saveSettings({ ...store.settings(), eval: { ...store.settings().eval, followDailySteps: 0 } })
+  const { effects, judged, announce } = start(async input => ({ kind: 'advance', step: '在预发复测', evidence_ids: [input.new_evidence.at(-1)!.id] }))
+  message('release', 4, '@王工 已发布预发')
+  clock = Date.parse(later(10))
+  await effects.idle()
+  expect(judged).toHaveBeenCalledTimes(1)
+  expect(announce).not.toHaveBeenCalled()
+  await effects.drain()
+})

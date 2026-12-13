@@ -192,8 +192,11 @@ function PolicyBlock() {
 function EvalBlock() {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.eval
-  const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
-  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
+  const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds), stepCountdownSeconds: String(block.value.stepCountdownSeconds),
+    followDailySteps: String(block.value.followDailySteps), followDailyJudgments: String(block.value.followDailyJudgments) }
+  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds),
+    stepCountdownSeconds: numberOf(value.stepCountdownSeconds), followDailySteps: numberOf(value.followDailySteps),
+    followDailyJudgments: numberOf(value.followDailyJudgments) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
@@ -210,6 +213,20 @@ function EvalBlock() {
       </Field>
       <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
         <ModelField id="dt-eval-model" value={value.model} onChange={model => edit({ model })} />
+      </Section>
+      <Section title={t('followSettings')} hint={t('followSettingsHint')}>
+        <Field label={t('stepCountdown')} hint={t('stepCountdownHint')}>
+          <Input type="number" min={LIMITS.stepCountdownSeconds.min} max={LIMITS.stepCountdownSeconds.max} required value={value.stepCountdownSeconds}
+            onChange={event => edit({ stepCountdownSeconds: event.target.value })} />
+        </Field>
+        <Field label={t('followDailySteps')} hint={t('followDailyStepsHint')}>
+          <Input type="number" min={LIMITS.followDailySteps.min} max={LIMITS.followDailySteps.max} required value={value.followDailySteps}
+            onChange={event => edit({ followDailySteps: event.target.value })} />
+        </Field>
+        <Field label={t('followDailyJudgments')} hint={t('followDailyJudgmentsHint')}>
+          <Input type="number" min={LIMITS.followDailyJudgments.min} max={LIMITS.followDailyJudgments.max} required value={value.followDailyJudgments}
+            onChange={event => edit({ followDailyJudgments: event.target.value })} />
+        </Field>
       </Section>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />

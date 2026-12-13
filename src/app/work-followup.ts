@@ -25,9 +25,9 @@ import { currentStep, workStep, type WorkChat, type WorkEvidence, type WorkStep 
 
 /** New messages are judged once their conversations have been quiet this long, so a burst is judged together. */
 export const FOLLOW_QUIET_MS = 2 * 60_000
-/** At most this many steps per piece of work per Beijing day. */
+/** At most this many steps per piece of work per Beijing day, unless the Eval settings say otherwise. */
 export const FOLLOW_DAILY_STEPS = 12
-/** At most this many judgments per piece of work per Beijing day, which bounds a busy conversation's model calls. */
+/** At most this many judgments per piece of work per Beijing day, unless the Eval settings say otherwise. */
 export const FOLLOW_DAILY_JUDGMENTS = 48
 /** At most this many new messages go into one judgment; the newest are kept. */
 export const FOLLOW_EVIDENCE_LIMIT = 30
@@ -254,7 +254,7 @@ export function followWork(host: FollowHost): void {
   }
   const exhausted = (work: Work, time: number) => {
     const record = store.get(workFollowup(work.id))
-    return !!record && record.day === beijingDay(time) && record.judged >= FOLLOW_DAILY_JUDGMENTS
+    return !!record && record.day === beijingDay(time) && record.judged >= (store.settings().eval.followDailyJudgments ?? FOLLOW_DAILY_JUDGMENTS)
   }
   effects.handle('work-followup-scan', async () => {
     if (host.paused()) throw new PollAgain('Follow-up is paused', SCAN_MS)
@@ -310,7 +310,7 @@ export function followWork(host: FollowHost): void {
         const ids = decision.evidence_ids!.filter(id => !own.has(id))
         if (ids.length) host.forward(ticket, ids)
       }
-      const step = decision.kind === 'advance' && decision.step && acted < FOLLOW_DAILY_STEPS && !currentStep(store, workId)
+      const step = decision.kind === 'advance' && decision.step && acted < (store.settings().eval.followDailySteps ?? FOLLOW_DAILY_STEPS) && !currentStep(store, workId)
         && (ticket || chat) && host.propose ? decision.step : undefined
       const proposed = step ? host.propose!({ id: key('work-step', workId, last), workId, kind: work.kind, title: work.title,
         ...(chat ? { chat } : {}), step, reason: decision.reason ?? '',
