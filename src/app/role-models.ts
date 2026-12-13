@@ -7,9 +7,21 @@ import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { RoleModelSchema, type RoleModel } from '../policy.ts'
-/** The provider, model and reasoning effort of the main Session's latest request; null before its first, when DSH's default applies. */
+/**
+ * The provider, model and reasoning effort selected on the main Session: a selection made after its latest request wins over
+ * that request, so switching the model applies before the main Session asks anything; null before either, when DSH's default applies.
+ */
 export function mainSessionModel(ctx: Context, masterId: string): RoleModel | null {
-  const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
+  const session = ctx.agents.get(masterId as SessionId)?.session
+  if (!session) return null
+  const events = session.snapshotEvents()
+  let config: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } | undefined
+  for (let index = events.length - 1; index >= 0 && !config; index--) {
+    const event = events[index]!
+    if (event.type === 'model/selection') config = event.data as ModelSelection
+    else if (event.type === 'request/header') config = session.requestHeader()?.config
+  }
+  config ??= session.requestHeader()?.config
   return RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model,
     ...(config?.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}) }).data ?? null
 }

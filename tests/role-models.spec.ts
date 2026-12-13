@@ -63,13 +63,19 @@ it('inherits the host when unset and fails unavailable routes before recording a
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
 })
-it('reads the main Session\'s latest provider, model and reasoning effort, and nothing before its first request', () => {
+it('reads the model selected on the main Session, a selection after its latest request first, and nothing before either', () => {
+  const events: { type: string; data: unknown }[] = []
   const header = vi.fn<() => unknown>(() => undefined)
-  const ctx = { agents: new Map([['main', { session: { requestHeader: header } }]]) } as never
+  const ctx = { agents: new Map([['main', { session: { requestHeader: header, snapshotEvents: () => events } }]]) } as never
   expect(mainSessionModel(ctx, 'main')).toBeNull()
   expect(mainSessionModel(ctx, 'missing')).toBeNull()
-  header.mockReturnValue({ config: { provider: 'openscale', model: 'flash', reasoningEffort: 'high', extra: true } })
-  expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'openscale', model: 'flash', reasoningEffort: 'high' })
-  header.mockReturnValue({ config: { provider: 'openscale', model: 'flash' } })
+  header.mockReturnValue({ config: { provider: 'openscale', model: 'flash', extra: true } })
+  events.push({ type: 'request/header', data: {} })
   expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'openscale', model: 'flash' })
+  // Switching the model on the main Session applies before its next request.
+  events.push({ type: 'model/selection', data: { provider: 'openscale', model: 'flash', reasoningEffort: 'high' } })
+  expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'openscale', model: 'flash', reasoningEffort: 'high' })
+  header.mockReturnValue({ config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' } })
+  events.push({ type: 'request/header', data: {} })
+  expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' })
 })
