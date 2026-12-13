@@ -33,6 +33,7 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 import type { DingTalkOrigin, DingTalkOriginLabels } from './dingtalk-origin.ts'
+import { Label } from './evals/cases.ts'
 import { followView } from './work-followup.ts'
 import { chatsOf, workDetail, workList } from './views/works.ts'
 import { messageList } from './views/messages.ts'
@@ -237,11 +238,18 @@ function routes(runtime: HttpHost): Routes {
     'GET evals': () => evals().overview(),
     'GET evals/cases/:id': ({ params }) => evals().case(params.id) ?? (() => { throw new RouteError(404, 'Case not found') })(),
     'POST evals/cases': async ({ body }) => evals().build(await body(64_000)),
+    'POST evals/cases/:id/labels': async ({ params, body }) => {
+      const { when, label } = z.object({ when: z.string().regex(/^\d{2}:\d{2}:\d{2}$/), label: Label.omit({ when: true }).nullable() }).strict()
+        .parse(await body(8192))
+      return evals().label(params.id, when, label) ?? (() => { throw new RouteError(404, 'No such message in this case') })()
+    },
+    'POST evals/cases/:id/confirm': ({ params }) => evals().confirm(params.id) ?? (() => { throw new RouteError(404, 'Case not found') })(),
     'POST evals/cases/:id/draft': ({ params }) => evals().draft(params.id) ?? (() => { throw new RouteError(404, 'No finished replay of this case to draft from') })(),
     'POST evals/cases/:id/delete': ({ params }) => { if (!evals().remove(params.id)) throw new RouteError(404, 'Case not found'); return { deleted: true as const } },
     'POST evals/runs': async ({ body }) => {
-      const { cases } = z.object({ cases: z.array(z.string().max(80)).max(50).optional() }).strict().parse(await body(4096) ?? {})
-      try { return evals().start(cases) } catch (error) { throw new RouteError(400, error instanceof Error ? error.message : String(error)) }
+      const { cases, repeat } = z.object({ cases: z.array(z.string().max(80)).max(50).optional(), repeat: z.number().int().min(1).max(3).optional() })
+        .strict().parse(await body(4096) ?? {})
+      try { return evals().start(cases, repeat) } catch (error) { throw new RouteError(400, error instanceof Error ? error.message : String(error)) }
     },
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),

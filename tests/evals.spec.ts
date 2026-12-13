@@ -129,6 +129,32 @@ it('runs every case in turn, saves each result as it goes, and refuses a second 
   expect(listRuns(directory)[0]!.cases.zhongzhuan!.judged.map(check => check.expectation.then)).toEqual(['link_chat', 'no_new_chat', 'work_count'])
 })
 
+it('replays each case as many times as asked, scores how steady each message is, and edits and confirms labels', async () => {
+  for (const name of ['specs', 'cases', 'runs']) mkdirSync(join(directory, name), { recursive: true })
+  const { operator, builtAt, signals, ...spec } = zhongzhuan()
+  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify(spec))
+  writeFileSync(join(directory, 'cases', 'zhongzhuan.json'), JSON.stringify({ operator, builtAt, signals }))
+  const replay = host()
+  const runner = new EvalRunner({ directory, lifetime: new AbortController().signal, version: () => ({ code: 'abc123', prompt: 14, model: 'test/model' }),
+    replay: (item, signal) => replayCase({ ...replay, signal }, item) })
+  const api = evalApi(directory, runner, {} as never)
+  const { id } = api.start(undefined, 2)
+  await vi.waitFor(() => expect(listRuns(directory)[0]?.status).toBe('done'), { timeout: 20_000 })
+  const saved = listRuns(directory)[0]!
+  expect(saved.repeat).toBe(2)
+  expect(saved.cases.zhongzhuan!.attempts).toHaveLength(1)
+  const scored = api.run(id)!.cases.zhongzhuan!.score!.messages.filter(message => message.status === 'confirmed')
+  expect(scored.map(message => message.stability)).toEqual([{ right: 2, of: 2 }, { right: 2, of: 2 }])
+  // A label is saved on a message of the case, a draft is confirmed with the rest, and a removed label leaves the message unlabeled.
+  expect(api.label('zhongzhuan', '09:00:00', { action: 'none', status: 'confirmed' })).toBeUndefined()
+  expect(api.label('zhongzhuan', second(12), { action: 'existing', work: '中转站', status: 'draft' })).toEqual({ saved: true })
+  expect(api.case('zhongzhuan')!.case.labels.find(label => label.when === second(12))).toMatchObject({ action: 'existing', status: 'draft' })
+  expect(api.confirm('zhongzhuan')).toEqual({ confirmed: 1 })
+  expect(api.case('zhongzhuan')!.case.labels.every(label => label.status === 'confirmed')).toBe(true)
+  expect(api.case('zhongzhuan')!.case.checks.map(check => check.then)).toEqual(['link_chat', 'no_new_chat', 'work_count'])
+  api.label('zhongzhuan', second(12), null)
+  expect(api.case('zhongzhuan')!.case.labels.map(label => label.when)).toEqual([second(0), second(20)])
+})
 it('keeps the operator’s first message as their work and a pipeline notice with it, even when the judgment errs', async () => {
   const kase = zhongzhuan()
   kase.signals.push(turn(25, 't3', '用 master 再建一个 API 流水线', '已新建并保存 API 流水线 relay-api-master，没有发布。'),

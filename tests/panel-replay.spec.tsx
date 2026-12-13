@@ -2,7 +2,7 @@
 // The replay evaluation page: the evaluation set, a run's report and one case's timeline with its labels.
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, all, click, tab, text } from './fixtures/panel.tsx'
+import { usePanel, mount, all, click, tab, text, type } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 usePanel()
 
@@ -19,7 +19,7 @@ const scored = (good: boolean) => ({ messages: [
 const run = (id: string, at: string, good: boolean) => ({ id, at, status: 'done' as const, code: 'abc1234', prompt: 3, model: 'test/model',
   cases: { relay: { status: 'done' as const, calls: 12, judged: [], events: [], works: [], score: scored(good) as never } } })
 const card = (id: string, at: string, good: boolean) => ({ id, at, status: 'done' as const, code: 'abc1234', prompt: 3, model: 'test/model',
-  messages: { pass: good ? 2 : 1, total: 2, drafts: 1, unlabeled: 0 }, severe: good ? 0 : 1, checks: { pass: 1, fail: 0, pending: 0 }, extraChats: 0,
+  messages: { pass: good ? 2 : 1, total: 2, drafts: 1, unlabeled: 0, flaky: 0 }, severe: good ? 0 : 1, checks: { pass: 1, fail: 0, pending: 0 }, extraChats: 0,
   fields: { action: { pass: 2, total: 2 }, work: { pass: 0, total: 0 }, delivered: { pass: 0, total: 0 }, step: { pass: 0, total: 0 },
     sent: { pass: good ? 1 : 0, total: 1 }, done: { pass: 0, total: 0 } },
   categories: { operator_out: { pass: 1, total: 1 }, followup: { pass: good ? 1 : 0, total: 1 } },
@@ -56,8 +56,9 @@ it('shows whether the latest replay can ship, the message score, each case with 
   expect(text()).toContain(`${zh['replay.messagesRight']} 1/2`)
   expect(text()).toContain('3 条消息，已确认标注 2 条')
   expect(text()).toContain('1 条待标注')
+  await click('3 次')
   await click(zh['replay.runAll'])
-  expect(server.evals.started).toEqual([undefined])
+  expect(server.evals.started).toEqual([{ repeat: 3 }])
 })
 
 it('reports severe errors, accuracy per result and kind, the action matrix, and messages that got worse with what happened', async () => {
@@ -90,5 +91,22 @@ it('shows each message\'s label against what the system did in the case timeline
   await click('按最近一次回放预填 1 条草稿')
   expect(server.evals.drafted).toEqual(['relay'])
   await click(zh['replay.runCase'])
-  expect(server.evals.started).toEqual([['relay']])
+  expect(server.evals.started).toEqual([{ cases: ['relay'] }])
+})
+it('labels a message in the case timeline and confirms the drafts', async () => {
+  seed()
+  server.evals.cases.relay!.case = { ...kase, labels: [...kase.labels, { when: '11:30:00', action: 'none' as const, status: 'draft' as const }] }
+  await mount()
+  await click(tab(zh['tab.replay']))
+  await click('中转站接入流水线')
+  const item = () => [...document.querySelectorAll('.dt-event')].find(element => element.textContent?.includes('好的'))!
+  await click([...item().querySelectorAll<HTMLElement>('button')].find(button => button.textContent === zh['replay.addLabel'])!)
+  const selects = [...item().querySelectorAll<HTMLSelectElement>('.dt-replay-editor select')]
+  await type(selects[0]!, 'chatter')
+  await type(selects[1]!, 'none')
+  await type(item().querySelector('textarea')!, '只是回应')
+  await click(zh['replay.saveConfirmed'])
+  expect(server.evals.labeled).toEqual([{ id: 'relay', body: { when: '11:24:00', label: { category: 'chatter', action: 'none', why: '只是回应', status: 'confirmed' } } }])
+  await click('确认全部 1 条草稿')
+  expect(server.evals.confirmed).toEqual(['relay'])
 })

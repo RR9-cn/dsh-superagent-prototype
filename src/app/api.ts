@@ -34,7 +34,9 @@ export interface Api {
   'POST evals/cases': { body: unknown; response: Awaited<ReturnType<import('./evals/api.ts').EvalApi['build']>> }
   'POST evals/cases/:id/delete': { response: { deleted: true } }
   'POST evals/cases/:id/draft': { response: { added: number } }
-  'POST evals/runs': { body: { cases?: string[] }; response: { id: string } }
+  'POST evals/cases/:id/labels': { body: { when: string; label: Omit<import('./evals/cases.ts').Label, 'when'> | null }; response: { saved: boolean } }
+  'POST evals/cases/:id/confirm': { response: { confirmed: number } }
+  'POST evals/runs': { body: { cases?: string[]; repeat?: number }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }
   'GET messages': { query?: Paged & { result?: MessageResult }; response: import('./views/messages.ts').MessageListView }

@@ -330,9 +330,9 @@ The app still has a few channel-specific integrations:
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
 | `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |
 | `src/app/evals/judge.ts` | Checks a replay's recorded behaviour against each expectation of its case |
-| `src/app/evals/score.ts` | Scores a replay of the whole system message by message: what it did with each message, each field a confirmed label names, severe errors, the report per result, kind of message and action, and draft labels from a replay |
-| `src/app/evals/runs.ts` | Replay runs: one at a time, each case replayed and judged in turn, saved as it goes |
-| `src/app/evals/api.ts` | The evaluation set, case building, runs and results for the management API |
+| `src/app/evals/score.ts` | Scores a replay of the whole system message by message: what it did with each message, each field a confirmed label names, severe errors, the report per result, kind of message and action, draft labels from a replay, and how steady each message is over repeated replays |
+| `src/app/evals/runs.ts` | Replay runs: one at a time, each case replayed one to three times and judged in turn, saved as it goes |
+| `src/app/evals/api.ts` | The evaluation set, case building, editing and confirming labels, runs and results for the management API |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
@@ -416,7 +416,7 @@ The app still has a few channel-specific integrations:
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History tabs render from them; a built-in part's editor shows a changed default and keeps or drops the override |
-| `src/client/replay.tsx` | The Replay page: the evaluation set with each case's latest result, starting and stopping a replay, a run's result with what changed since the previous one, and a case's timeline with its expectations pinned on the messages they name |
+| `src/client/replay.tsx` | The Replay page: the evaluation set with each case's latest result, starting a replay of one to three runs per case, a run's report compared with a chosen earlier run, and a case's timeline where each message's label is edited and drafts confirmed |
 | `src/client/works.tsx` | The Work page: Tickets and matters in one list grouped by whom they wait on, a step counting down with its hold, a matter's page, and the course shown on every piece of work |
 | `src/client/messages.tsx` | The Messages page: each message with what DSH did and the work it went to, filtered messages apart, and the Source, Trigger and Eval pages it keeps under it |
 | `src/client/prompt-reference.ts`, `src/client/prompt-reference.zh.md` | Chinese reference rendering for packaged prompt sections and filled templates in the Prompts panel |

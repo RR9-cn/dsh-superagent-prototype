@@ -116,7 +116,8 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   /** Replay evaluation: the overview, cases with their latest run, and runs by ID; replays started are recorded. */
   evals: { overview: ApiResponse<'GET evals'>; cases: Record<string, ApiResponse<'GET evals/cases/:id'>>
-    runs: Record<string, ApiResponse<'GET evals/runs/:id'>>; started: (string[] | undefined)[]; drafted: string[] }
+    runs: Record<string, ApiResponse<'GET evals/runs/:id'>>; started: { cases?: string[]; repeat?: number }[]; drafted: string[]
+    labeled: { id: string; body: unknown }[]; confirmed: string[] }
 }
 export let server: PanelServer
 
@@ -258,7 +259,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
-    evals: { overview: { cases: [], runs: [], running: null }, cases: {}, runs: {}, started: [], drafted: [] },
+    evals: { overview: { cases: [], runs: [], running: null }, cases: {}, runs: {}, started: [], drafted: [], labeled: [], confirmed: [] },
     dingTalk: { listener: { state: 'unavailable' } },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repositoryPath: '/srv/src/widgets', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -323,8 +324,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST evals/cases': { body: true, answer: () => refuse(400, 'Not in the fixture') },
   'POST evals/cases/:id/delete': { answer: () => refuse(404, 'Case not found') },
   'POST evals/cases/:id/draft': { answer: ({ params }) => { server.evals.drafted.push(params.id); return { added: 1 } } },
+  'POST evals/cases/:id/labels': { body: true, answer: ({ params, body }) => { server.evals.labeled.push({ id: params.id, body }); return { saved: true } } },
+  'POST evals/cases/:id/confirm': { answer: ({ params }) => { server.evals.confirmed.push(params.id); return { confirmed: 1 } } },
   'POST evals/runs': { body: true, answer: ({ body }) => {
-    server.evals.started.push((body as { cases?: string[] }).cases)
+    server.evals.started.push(body as { cases?: string[]; repeat?: number })
     return { id: 'run-new' }
   } },
   'GET evals/runs/:id': { answer: ({ params }) => server.evals.runs[params.id] ?? refuse(404, 'Run not found') },

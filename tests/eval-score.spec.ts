@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import { key } from '../src/core/index.ts'
 import { withLabels, type DingTalkSignal, type EvalCase, type Label } from '../src/app/evals/cases.ts'
 import type { ReplayOutcome } from '../src/app/evals/replay.ts'
-import { draftLabels, report, scoreCase } from '../src/app/evals/score.ts'
+import { draftLabels, report, scoreAttempts, scoreCase } from '../src/app/evals/score.ts'
 
 /** 10:00 Beijing time. */
 const T0 = Date.parse('2026-12-11T02:00:00.000Z')
@@ -54,7 +54,7 @@ it('scores each field a confirmed label names, marks severe errors, and leaves d
   expect(score.messages.find(item => item.messageId === 'more')!.actual).toMatchObject({ action: 'ticket', work: 't2', stage: '入口：accept' })
   expect(score.checks).toEqual([expect.objectContaining({ verdict: 'fail', actual: expect.stringContaining('文件名加日期') })])
   const totals = report([{ id: 'c', score }])
-  expect(totals.messages).toEqual({ pass: 1, total: 3, drafts: 1, unlabeled: 0 })
+  expect(totals.messages).toEqual({ pass: 1, total: 3, flaky: 0, drafts: 1, unlabeled: 0 })
   expect(totals.fields.action).toEqual({ pass: 2, total: 3 })
   expect(totals.fields.delivered).toEqual({ pass: 0, total: 1 })
   expect(totals.categories).toEqual({ request: { pass: 1, total: 1 }, followup: { pass: 0, total: 1 }, operator_out: { pass: 0, total: 1 } })
@@ -88,4 +88,23 @@ it('reads earlier expectations as confirmed labels on their messages and checks 
     { when: time(6), delivered: false, status: 'confirmed', category: 'operator_out' },
   ])
   expect(spec.checks.map(check => check.then)).toEqual(['no_new_chat', 'work_count'])
+})
+it('counts a message right over repeated replays only when it was right every time, and keeps a severe error from any replay', () => {
+  const labels: Label[] = [
+    { when: time(0), action: 'ticket', work: '导出', status: 'confirmed' },
+    { when: time(5), action: 'existing', work: '导出', status: 'confirmed' },
+  ]
+  // A second replay that got the follow-up right: it went with the first ticket.
+  const good: typeof outcome = { calls: 3, events: [...outcome.events.slice(0, 3),
+    { at: at(5), type: 'intake', messageId: 'more', route: 'attach', judged: 'existing', ticketId: 't1', attributedTo: 't1', via: 'conversation' }],
+    works: [{ kind: 'ticket', id: 't1', title: '导出改成 CSV', messages: ['req', 'more'], chats: [] }] }
+  const steady = scoreAttempts(kase(labels), [good, good])
+  expect(steady.messages.slice(0, 2).map(item => [item.fields, item.stability])).toEqual([
+    [{ action: 'pass', work: 'pass' }, { right: 2, of: 2 }], [{ action: 'pass', work: 'pass' }, { right: 2, of: 2 }]])
+  const mixed = scoreAttempts(kase(labels), [good, outcome])
+  const more = mixed.messages.find(item => item.messageId === 'more')!
+  expect([more.fields, more.severe, more.stability]).toEqual([{ action: 'fail', work: 'fail' }, ['wrong_ticket'], { right: 1, of: 2 }])
+  expect(mixed.checks[0]!.verdict).toBe('fail')
+  expect(report([{ id: 'c', score: mixed }]).messages).toMatchObject({ pass: 1, total: 2, flaky: 1 })
+  expect(scoreAttempts(kase(labels), [good])).toEqual(scoreCase(kase(labels), good))
 })

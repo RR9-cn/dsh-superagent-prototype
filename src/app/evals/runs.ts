@@ -18,6 +18,8 @@ export interface CaseRun {
   judged: Judged[]
   /** Each message scored against the case's labels as they are when the run is read. */
   score?: CaseScore
+  /** Further replays of the same case in the same run, to tell steady results from ones that vary. */
+  attempts?: { calls: number; events: ReplayEvent[]; works: WorkSnapshot[]; error?: string }[]
   events: ReplayEvent[]
   works: WorkSnapshot[]
 }
@@ -29,6 +31,8 @@ export interface EvalRun {
   code: string
   prompt: number | null
   model: string
+  /** How many times each case was replayed; 1 when absent. */
+  repeat?: number
   cases: Record<string, CaseRun>
 }
 
@@ -76,12 +80,12 @@ export class EvalRunner {
 
   running(): EvalRun | undefined { return this.current?.run }
 
-  start(caseIds?: readonly string[]): EvalRun {
+  start(caseIds?: readonly string[], repeat = 1): EvalRun {
     if (this.current) throw new Error('A replay is already running')
     const cases = listCases(this.host.directory).filter(item => !caseIds?.length || caseIds.includes(item.id))
     if (!cases.length) throw new Error('No case to replay')
     const run: EvalRun = { id: `${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6)}`,
-      at: new Date().toISOString(), status: 'running', ...this.host.version(),
+      at: new Date().toISOString(), status: 'running', ...this.host.version(), ...(repeat > 1 ? { repeat } : {}),
       cases: Object.fromEntries(cases.map(item => [item.id, { status: 'waiting', calls: 0, judged: [], events: [], works: [] }])) }
     const abort = new AbortController()
     const signal = AbortSignal.any([abort.signal, this.host.lifetime])
@@ -98,6 +102,13 @@ export class EvalRunner {
           Object.assign(entry, { status: outcome.error ? 'failed' : 'done', endedAt: new Date().toISOString(), calls: outcome.calls,
             events: outcome.events, works: outcome.works, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
           save(this.host.directory, run)
+          for (let attempt = 1; attempt < repeat && !signal.aborted && !outcome.error; attempt++) {
+            const again = await this.host.replay(kase, signal)
+            entry.attempts = [...entry.attempts ?? [], { calls: again.calls, events: again.events, works: again.works, ...(again.error ? { error: again.error } : {}) }]
+            entry.calls += again.calls
+            if (again.error) Object.assign(entry, { status: 'failed', error: again.error })
+            save(this.host.directory, run)
+          }
         }
         run.status = signal.aborted ? 'stopped' : 'done'
       } catch {

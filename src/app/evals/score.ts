@@ -35,6 +35,8 @@ export interface Actual {
 export type Verdict = 'pass' | 'fail'
 /** A severe error: the system acted where it should not have. */
 export type Severe = 'wrong_ticket' | 'wrong_delivery' | 'wrong_send' | 'extra_chat'
+/** How a message fared over every replay of its case in one run, when there was more than one. */
+export interface Stability { right: number; of: number }
 export interface MessageScore {
   when: string
   messageId: string
@@ -46,6 +48,7 @@ export interface MessageScore {
   actual: Actual
   fields: Partial<Record<Field, Verdict>>
   severe: Severe[]
+  stability?: Stability
 }
 export interface CaseScore { messages: MessageScore[]; checks: Judged[] }
 
@@ -95,6 +98,28 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
     })
   }
   return result
+}
+
+/**
+ * Scores a case over all its replays in a run: the first replay's results are shown, a message counts as right only when it was
+ * right every time, and a severe error in any replay counts.
+ */
+export function scoreAttempts(kase: EvalCase, attempts: readonly Pick<ReplayOutcome, 'events' | 'works' | 'calls'>[]): CaseScore {
+  const scores = attempts.map(attempt => scoreCase(kase, attempt))
+  const first = scores[0]!
+  if (scores.length < 2) return first
+  const rightIn = (score: CaseScore, id: string) => (found => !!found && Object.values(found.fields).every(value => value === 'pass'))(score.messages.find(item => item.messageId === id))
+  return { checks: first.checks.map(check => scores.some(score => score.checks[check.index]?.verdict === 'fail') ? { ...check, verdict: 'fail' as const,
+      actual: scores.map(score => score.checks[check.index]?.actual ?? '').filter(Boolean).join(' / ') } : check),
+    messages: first.messages.map(message => {
+      const right = scores.filter(score => rightIn(score, message.messageId)).length
+      const severe = [...new Set(scores.flatMap(score => score.messages.find(item => item.messageId === message.messageId)?.severe ?? []))]
+      // A message right in some replays and wrong in others fails, so a release never rests on a lucky replay.
+      const fields = right === scores.length || right === 0 ? message.fields
+        : Object.fromEntries(Object.entries(message.fields).map(([field, verdict]) => [field, scores.some(score =>
+          score.messages.find(item => item.messageId === message.messageId)?.fields[field as Field] === 'fail') ? 'fail' : verdict]))
+      return { ...message, fields, severe, stability: { right, of: scores.length } }
+    }) }
 }
 
 /** Scores every message of a case against its labels, and the case's checks. */
@@ -161,7 +186,8 @@ export function report(cases: readonly { id: string; score: CaseScore }[]) {
   const severe = [...confirmed.flatMap(message => message.severe.map(kind => ({ kind, caseId: message.caseId, when: message.when, text: message.text }))),
     ...checks.filter(check => check.expectation.then === 'no_new_chat' && check.verdict === 'fail')
       .map(check => ({ kind: 'extra_chat' as Severe, caseId: check.caseId, when: '', text: check.actual }))]
-  return { messages: { ...whole(confirmed), drafts: messages.filter(message => message.status === 'draft').length,
+  return { messages: { ...whole(confirmed), flaky: confirmed.filter(message => message.stability && message.stability.right > 0
+      && message.stability.right < message.stability.of).length, drafts: messages.filter(message => message.status === 'draft').length,
     unlabeled: messages.filter(message => message.status === 'unlabeled').length }, fields, categories, confusion, severe,
     checks: { pass: checks.filter(check => check.verdict === 'pass').length, fail: checks.filter(check => check.verdict === 'fail').length,
       pending: checks.filter(check => check.verdict === 'pending').length }, extraChats }

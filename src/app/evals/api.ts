@@ -3,8 +3,8 @@
  * A saved run is judged again against the case's current expectations whenever it is read, so a corrected expectation shows
  * at once and every run compares under the same set; what the replay did is kept as recorded.
  */
-import { buildCase, deleteCase, listCases, readCase, saveSpec, CaseSpec, type CaseReads, type EvalCase } from './cases.ts'
-import { draftLabels, report, scoreCase } from './score.ts'
+import { beijingSecond, buildCase, deleteCase, listCases, readCase, saveSpec, CaseSpec, Label, type CaseReads, type EvalCase } from './cases.ts'
+import { draftLabels, report, scoreAttempts } from './score.ts'
 import { isOwnNotice } from '../dingtalk-notify.ts'
 import { listRuns, readRun, runSummary, type EvalRun, type EvalRunner } from './runs.ts'
 
@@ -13,8 +13,12 @@ export interface EvalApi {
   case(id: string): { case: EvalCase; latest: ReturnType<typeof readRun> extends infer R ? R : never } | undefined
   build(spec: unknown): Promise<ReturnType<typeof caseCard>>
   remove(id: string): boolean
-  start(cases?: string[]): { id: string }
+  start(cases?: string[], repeat?: number): { id: string }
   run(id: string): ReturnType<typeof readRun>
+  /** Saves one message's label, or removes it when `label` is null; undefined when the case or message does not exist. */
+  label(id: string, when: string, label: Omit<Label, 'when'> | null): { saved: boolean } | undefined
+  /** Confirms every draft label of a case; returns how many it confirmed. */
+  confirm(id: string): { confirmed: number } | undefined
   /** Fills in draft labels for a case's unlabeled messages from its latest replay; returns how many it added. */
   draft(id: string): { added: number } | undefined
   stop(): boolean
@@ -44,7 +48,7 @@ function rejudged(run: EvalRun, cases: ReadonlyMap<string, EvalCase>): EvalRun {
   return { ...run, cases: Object.fromEntries(Object.entries(run.cases).map(([id, entry]) => {
     const kase = cases.get(id)
     if (!kase || entry.status !== 'done') return [id, entry]
-    const score = scoreCase(kase, entry)
+    const score = scoreAttempts(kase, [entry, ...entry.attempts ?? []])
     return [id, { ...entry, judged: score.checks, score }]
   })) }
 }
@@ -65,9 +69,25 @@ export function evalApi(directory: string, runner: EvalRunner, reads: CaseReads)
     },
     build: async spec => caseCard(await buildCase(directory, CaseSpec.parse(spec), reads)),
     remove: id => { if (!readCase(directory, id)) return false; deleteCase(directory, id); return true },
-    start: cases => ({ id: runner.start(cases).id }),
+    start: (cases, repeat) => ({ id: runner.start(cases, repeat).id }),
     run: id => (run => run && rejudged(run, current()))(readRun(directory, id)),
     stop: () => runner.stop(),
+    label: (id, when, label) => {
+      const kase = readCase(directory, id)
+      if (!kase || !kase.signals.some(signal => signal.kind === 'dingtalk' && beijingSecond(signal.at) === when)) return undefined
+      const { operator: _operator, builtAt: _builtAt, signals: _signals, ...spec } = kase
+      const others = kase.labels.filter(item => item.when !== when)
+      saveSpec(directory, { ...spec, expect: [], labels: [...others, ...label ? [Label.parse({ ...label, when })] : []].sort((a, b) => a.when.localeCompare(b.when)) })
+      return { saved: true }
+    },
+    confirm: id => {
+      const kase = readCase(directory, id)
+      if (!kase) return undefined
+      const { operator: _operator, builtAt: _builtAt, signals: _signals, ...spec } = kase
+      const confirmed = kase.labels.filter(label => label.status === 'draft').length
+      saveSpec(directory, { ...spec, expect: [], labels: kase.labels.map(label => ({ ...label, status: 'confirmed' as const })) })
+      return { confirmed }
+    },
     draft: id => {
       const kase = readCase(directory, id)
       const latest = kase && listRuns(directory).find(run => run.cases[id]?.status === 'done')

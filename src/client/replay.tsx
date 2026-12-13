@@ -6,7 +6,7 @@
 import { useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { usePoll } from './api.ts'
-import { Button, Icon, Tag, type TagTone } from './controls.tsx'
+import { Button, Icon, Input, SegmentedControl, Tag, type TagTone } from './controls.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { ClampText, Hint, LabelValue, LoadState, PageHead, Section, When } from './widgets.tsx'
 
@@ -27,6 +27,7 @@ const second = (at: string) => new Date(Date.parse(at) + BEIJING).toISOString().
 const day = (at: string) => new Date(Date.parse(at) + BEIJING).toISOString().slice(5, 10)
 const FIELDS = ['action', 'work', 'delivered', 'step', 'sent', 'done'] as const
 const ACTIONS = ['ticket', 'matter', 'existing', 'none', 'manual'] as const
+const CATEGORIES = ['request', 'followup', 'operator_out', 'self', 'bot', 'chatter', 'unclear'] as const
 const percent = ({ pass, total }: { pass: number; total: number }) => total ? `${Math.round(pass * 100 / total)}%` : '—'
 /** A message wholly right: every field its label names passed. */
 const right = (message: Scored) => Object.values(message.fields).every(value => value === 'pass')
@@ -44,6 +45,7 @@ function Verdict({ run }: { run: RunCard }) {
   return <p className={run.status === 'done' && !run.releasable && blocked ? 'dt-banner dt-danger' : 'dt-banner'}>
     <span className="dt-banner-label">{text}</span>{' '}
     {run.status === 'done' && <>{t('replay.messagesRight')} <Ratio value={run.messages} />{' '}</>}
+    {run.messages.flaky > 0 && <Tag tone="warning">{t('replay.flaky', { count: run.messages.flaky })}</Tag>}{' '}
     {run.messages.drafts > 0 && <Tag tone="warning">{t('replay.drafts', { count: run.messages.drafts })}</Tag>}{' '}
     <span className="dt-hint-inline">{t('replay.runMeta', { code: run.code, model: run.model, calls: run.calls })} · <When at={run.at} /></span>
   </p>
@@ -53,9 +55,10 @@ function Verdict({ run }: { run: RunCard }) {
 function ReplayHome() {
   const { t, call, navigate } = usePanel()
   const [running, setRunning] = useState(false)
+  const [repeat, setRepeat] = useState<'1' | '2' | '3'>('2')
   const { data, error, reload } = usePoll(() => call('GET evals'), [running], running ? 3000 : 10_000)
   if (data && !!data.running !== running) setRunning(!!data.running)
-  const start = useAction(() => call('POST evals/runs', { body: {} }), { reload })
+  const start = useAction(() => call('POST evals/runs', { body: { repeat: Number(repeat) } }), { reload })
   const stop = useAction(() => call('POST evals/runs/stop'), { reload })
   const latest = data?.runs[0]
   return <>
@@ -64,8 +67,10 @@ function ReplayHome() {
       <span className="dt-actions">
         {data?.running ? <Button variant="outline" size="sm" icon={<Icon name="stop" size={14} />} disabled={stop.busy}
           onClick={() => { void stop.run() }}>{t('replay.stop')}</Button>
-          : <Button variant="primary" size="sm" icon={<Icon name="play" size={14} />} disabled={start.busy || !data?.cases.length}
-            onClick={() => { void start.run() }}>{t('replay.runAll')}</Button>}
+          : <><SegmentedControl className="dt-replay-repeat" label={t('replay.repeat')} value={repeat} onChange={setRepeat}
+            options={(['1', '2', '3'] as const).map(value => ({ value, label: t('replay.repeatTimes', { count: value }) }))} />
+            <Button variant="primary" size="sm" icon={<Icon name="play" size={14} />} disabled={start.busy || !data?.cases.length}
+              onClick={() => { void start.run() }}>{t('replay.runAll')}</Button></>}
       </span>
     </div>
     <Hint>{t('replay.intro')}</Hint>
@@ -136,6 +141,7 @@ function MessageResult({ message }: { message: Scored }) {
       {message.category && <Tag tone="outline">{t(`replay.category.${message.category}`)}</Tag>}
       {message.label && <span>{t('replay.expected', { text: expected(t, message.label) || t('empty') })}</span>}
       {message.severe.map(kind => <Tag key={kind} tone="danger">{t(`replay.severe.${kind}`)}</Tag>)}
+      {message.stability && <Tag tone={message.stability.right === message.stability.of ? 'quiet' : 'warning'}>{t('replay.stability', { right: message.stability.right, of: message.stability.of })}</Tag>}
     </div>
     <div className="dt-replay-actual">{t('replay.actual', { actual: actualText(t, message.actual) })}{failed.length > 0 && <> · {t('replay.failedFields',
       { fields: failed.map(field => t(`replay.field.${field}`)).join('、') })} · {t('replay.stage', { stage: message.actual.stage })}</>}</div>
@@ -164,7 +170,9 @@ function RunResult({ id }: { id: string }) {
   if (run && (run.status === 'running') !== running) setRunning(run.status === 'running')
   const card = overview?.runs.find(item => item.id === id)
   const index = overview?.runs.findIndex(item => item.id === id) ?? -1
-  const priorId = index >= 0 ? overview!.runs.slice(index + 1).find(item => item.status === 'done')?.id : undefined
+  const [chosen, choose] = useState<string>()
+  const baselines = (overview?.runs ?? []).filter(item => item.id !== id && item.status === 'done')
+  const priorId = chosen ?? (index >= 0 ? overview!.runs.slice(index + 1).find(item => item.status === 'done')?.id : undefined)
   const { data: prior } = usePoll(async () => priorId ? call('GET evals/runs/:id', { id: priorId }) : null, [priorId], 600_000)
   const titles = new Map(overview?.cases.map(kase => [kase.id, kase.title]))
   if (!run || !card) return <><PageHead title={t('replay.runTitle')} /><LoadState error={error} loading /></>
@@ -202,6 +210,10 @@ function RunResult({ id }: { id: string }) {
         <tbody>{ACTIONS.filter(action => card.confusion[action]).map(action => <tr key={action}><td>{t(`replay.action.${action}`)}</td>
           {ACTIONS.map(other => <td key={other} data-diagonal={other === action || undefined}>{card.confusion[action]?.[other] ?? ''}</td>)}</tr>)}</tbody></table>
     </Section>
+    {baselines.length > 0 && <div className="dt-row-meta"><span>{t('replay.baseline')}</span>
+      <select className="dt-select dt-inline-select" aria-label={t('replay.baseline')} value={priorId ?? ''} onChange={event => choose(event.target.value)}>
+        {baselines.map(item => <option key={item.id} value={item.id}>{new Date(item.at).toLocaleString()} · {item.code} · {item.messages.pass}/{item.messages.total}</option>)}
+      </select></div>}
     {prior && <Section title={t('replay.changes')} hint={t('replay.changesHint')}>
       {worse.length || better.length ? <ul className="dt-plain-list">{worse.map(line)}{better.map(line)}</ul> : <Hint>{t('replay.noChanges')}</Hint>}
     </Section>}
@@ -218,7 +230,53 @@ function RunResult({ id }: { id: string }) {
   </>
 }
 
-function SignalItem({ signal, scored }: { signal: Signal; scored?: Scored }) {
+const pick = <V extends string>(values: readonly V[], value: string): V | undefined => values.find(item => item === value)
+/** Edits one message's label: each result it names is scored; a result left as 「不评」 is not. */
+function LabelEditor({ caseId, when, label, actual, names, onDone }: { caseId: string; when: string; label?: Label; actual?: Scored['actual']
+  names: string[]; onDone: () => Promise<unknown> }) {
+  const { t, call } = usePanel()
+  const base: Partial<Label> = label ?? (actual ? { action: actual.action, delivered: actual.delivered, step: actual.step ? 'allowed' : 'none' } : {})
+  const [value, setValue] = useState<Partial<Label>>(base)
+  const [mentions, setMentions] = useState((base.mentions ?? []).join('、'))
+  const edit = (next: Partial<Label>) => setValue({ ...value, ...next })
+  const save = useAction((status: 'confirmed' | 'draft' | null) => call('POST evals/cases/:id/labels', { id: caseId, body: { when, label: status === null ? null : {
+    ...Object.fromEntries(Object.entries(value).filter(([name, item]) => item !== undefined && item !== '' && name !== 'when' && name !== 'status')),
+    ...(mentions.trim() && value.step && value.step !== 'none' ? { mentions: mentions.split(/[、,，\s]+/).filter(Boolean) } : { mentions: undefined }), status } } })
+    .then(onDone))
+  const select = (name: string, current: string, options: readonly string[], prefix: string, onChange: (next: string) => void) =>
+    <label className="dt-replay-field"><span>{t(name as 'replay.field.action')}</span>
+      <select className="dt-select" value={current} onChange={event => onChange(event.target.value)}>
+        <option value="">{t('replay.unscored')}</option>
+        {options.map(option => <option key={option} value={option}>{t(`${prefix}.${option}` as 'replay.action.ticket')}</option>)}
+      </select></label>
+  return <form className="dt-replay-editor" onSubmit={event => { event.preventDefault(); void save.run('confirmed') }}>
+    <div className="dt-replay-fields">
+      {select('replay.categoryLabel', value.category ?? '', CATEGORIES, 'replay.category', next => edit({ category: pick(CATEGORIES, next) }))}
+      {select('replay.field.action', value.action ?? '', ACTIONS, 'replay.action', next => edit({ action: pick(ACTIONS, next) }))}
+      <label className="dt-replay-field"><span>{t('replay.field.work')}</span>
+        <Input list={`dt-works-${caseId}`} value={value.work ?? ''} placeholder={t('replay.workPlaceholder')} onChange={event => edit({ work: event.target.value || undefined })} />
+        <datalist id={`dt-works-${caseId}`}>{names.map(name => <option key={name} value={name} />)}</datalist></label>
+      {select('replay.field.delivered', value.delivered === undefined ? '' : value.delivered ? 'yes' : 'no', ['yes', 'no'], 'replay.deliveredOption',
+        next => edit({ delivered: next === '' ? undefined : next === 'yes' }))}
+      {select('replay.field.step', value.step ?? '', ['none', 'allowed', 'required'], 'replay.stepOption', next => edit({ step: pick(['none', 'allowed', 'required'] as const, next) }))}
+      {value.step && value.step !== 'none' && <label className="dt-replay-field"><span>{t('replay.mentions')}</span>
+        <Input value={mentions} placeholder={t('replay.mentionsPlaceholder')} onChange={event => setMentions(event.target.value)} /></label>}
+      <label className="dt-replay-check"><input type="checkbox" checked={value.sent === false} onChange={event => edit({ sent: event.target.checked ? false : undefined })} />{t('replay.then.not_sent')}</label>
+      <label className="dt-replay-check"><input type="checkbox" checked={!!value.done} onChange={event => edit({ done: event.target.checked || undefined })} />{t('replay.then.done')}</label>
+    </div>
+    <textarea className="dt-textarea" rows={2} value={value.why ?? ''} placeholder={t('replay.whyPlaceholder')} onChange={event => edit({ why: event.target.value || undefined })} />
+    <div className="dt-actions">
+      <Button type="submit" variant="primary" size="sm" disabled={save.busy}>{t('replay.saveConfirmed')}</Button>
+      <Button variant="outline" size="sm" disabled={save.busy} onClick={() => { void save.run('draft') }}>{t('replay.saveDraft')}</Button>
+      {label && <Button variant="ghost" size="sm" disabled={save.busy} onClick={() => { void save.run(null) }}>{t('replay.removeLabel')}</Button>}
+      <Button variant="ghost" size="sm" onClick={() => { void onDone() }}>{t('cancel')}</Button>
+    </div>
+  </form>
+}
+
+function SignalItem({ signal, scored, caseId, label, names, onChanged }: { signal: Signal; scored?: Scored; caseId: string; label?: Label; names: string[]
+  onChanged: () => Promise<unknown> }) {
+  const [editing, setEditing] = useState(false)
   const { t } = usePanel()
   if (signal.kind === 'codex') {
     return <li className="dt-event dt-event-quiet dt-replay-turn">
@@ -234,7 +292,14 @@ function SignalItem({ signal, scored }: { signal: Signal; scored?: Scored }) {
       <strong className="dt-event-actor">{signal.operator ? t('replay.you') : signal.sender}</strong>
       {!signal.seenLive && <Tag tone="warning" title={t('replay.missedHint')}>{t('replay.missed')}</Tag>}</div>
     <ClampText text={signal.text || `[${signal.messageType}]`} />
-    {scored && <div className="dt-plain-list dt-replay-card"><MessageResult message={scored} /></div>}
+    {editing ? <LabelEditor caseId={caseId} when={second(signal.at)} {...label ? { label } : {}} {...scored ? { actual: scored.actual } : {}} names={names}
+      onDone={async () => { await onChanged(); setEditing(false) }} />
+      : <div className="dt-plain-list dt-replay-card">
+        {scored ? <MessageResult message={scored} /> : label && <div className="dt-replay-expect"><div className="dt-replay-expect-head">
+          <Tag tone={label.status === 'confirmed' ? 'outline' : 'warning'}>{t(label.status === 'confirmed' ? 'replay.confirmed' : 'replay.draft')}</Tag>
+          <span>{t('replay.expected', { text: expected(t, label) || t('empty') })}</span></div></div>}
+        <button type="button" className="dt-textlink" onClick={() => setEditing(true)}>{t(label ? 'replay.editLabel' : 'replay.addLabel')}</button>
+      </div>}
   </li>
 }
 
@@ -247,6 +312,7 @@ function CaseView({ id }: { id: string }) {
     navigate({ page: 'replay', query: { run: run.id } })
   })
   const draft = useAction(() => call('POST evals/cases/:id/draft', { id }), { reload })
+  const confirm = useAction(() => call('POST evals/cases/:id/confirm', { id }), { reload })
   if (!data) return <><PageHead title={t('replay.caseTitle')} /><LoadState error={error} loading /></>
   const kase = data.case
   const score = data.latest?.cases[id]?.score
@@ -255,9 +321,12 @@ function CaseView({ id }: { id: string }) {
   const unlabeled = kase.signals.filter(signal => signal.kind === 'dingtalk' && !signal.text.startsWith('【SuperAgent】') && !labels.has(second(signal.at))).length
   const checks: Judged[] = score?.checks ?? kase.checks.map((expectation: Check, index: number) => ({ index, expectation, verdict: 'pending' as const, actual: '' }))
   const signals = [...kase.signals].sort((a, b) => a.at.localeCompare(b.at))
+  const drafts = kase.labels.filter(label => label.status === 'draft').length
+  const names = [...new Set(kase.labels.flatMap(label => label.work ? [label.work] : []))]
   return <>
     <PageHead title={kase.title}>
       {unlabeled > 0 && data.latest && <Button variant="outline" size="sm" disabled={draft.busy} onClick={() => { void draft.run() }}>{t('replay.draftAll', { count: unlabeled })}</Button>}
+      {drafts > 0 && <Button variant="outline" size="sm" disabled={confirm.busy} onClick={() => { void confirm.run() }}>{t('replay.confirmAll', { count: drafts })}</Button>}
       <Button variant="outline" size="sm" icon={<Icon name="play" size={14} />} disabled={start.busy} onClick={() => { void start.run() }}>{t('replay.runCase')}</Button>
     </PageHead>
     <p className="dt-hint"><span className="dt-mono">{kase.from} – {kase.to}</span> · {t('replay.caseShape', { conversations: kase.conversations.length,
@@ -266,8 +335,9 @@ function CaseView({ id }: { id: string }) {
       <ul className="dt-plain-list">{checks.map(check => <CheckLine key={check.index} check={check} />)}</ul>
     </Section>}
     <Section title={t('replay.timeline')} count={signals.length}>
-      <ol className="dt-timeline">{signals.map((signal, index) => <SignalItem key={index} signal={signal}
-        {...(signal.kind === 'dingtalk' && byMessage.get(signal.messageId) ? { scored: byMessage.get(signal.messageId)! } : {})} />)}</ol>
+      <ol className="dt-timeline">{signals.map((signal, index) => <SignalItem key={index} signal={signal} caseId={id} names={names} onChanged={reload}
+        {...(signal.kind === 'dingtalk' && byMessage.get(signal.messageId) ? { scored: byMessage.get(signal.messageId)! } : {})}
+        {...(signal.kind === 'dingtalk' && labels.get(second(signal.at)) ? { label: labels.get(second(signal.at))! } : {})} />)}</ol>
     </Section>
   </>
 }
