@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { key, latestAssignment, ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import type { Store } from './store.ts'
+import { attribution, workChats } from './work-keys.ts'
 
 export interface MatterEvidence {
   source: 'DingTalk' | 'Codex'
@@ -250,6 +251,7 @@ export class MatterMemory {
       const latest = current.at > into.at ? current : into
       this.store.set(items(into.id), { ...into, action: latest.action, at: latest.at, reason: latest.reason,
         progress: decision.progress, next: decision.next || latest.next, sources, entries })
+      this.fold(current.id, into.id)
       this.remove(current.id)
       return true
     }
@@ -305,6 +307,19 @@ export class MatterMemory {
     return true
   }
 
+  /** Points every message and Codex chat filed with matter `from` at matter `into`, so merging two matters loses none of them. */
+  private fold(from: string, into: string): void {
+    for (const name of this.store.keys(handled)) if (this.store.get(name) === from) this.store.set(name, into)
+    for (const name of this.store.keys(attribution)) {
+      const record = this.store.get(name)
+      if (record?.workId === from) this.store.set(name, { ...record, workId: into, kind: 'matter' })
+    }
+    const moved = this.store.get(workChats(from))
+    if (!moved) return
+    const kept = this.store.get(workChats(into)) ?? []
+    this.store.set(workChats(into), [...kept, ...moved.filter(chat => !kept.some(item => item.threadId === chat.threadId))])
+    this.store.delete(workChats(from))
+  }
   private remove(id: string): void {
     this.store.delete(items(id))
     this.store.delete(cleaned(id))
@@ -393,7 +408,7 @@ export class MatterMemory {
         value !== latest[name as keyof typeof fields])
       const current = latest && (latest.at > source.at || !(changed || legacyChanged || merged)) ? latest : { ...fields, at: source.at }
       this.store.set(items(id), { ...current, id, sources, entries })
-      if (merged) this.remove(merged.id)
+      if (merged) { this.fold(merged.id, id); this.remove(merged.id) }
       this.review(evidence_id, id)
       return id
     })
@@ -482,7 +497,7 @@ export class MatterMemory {
         .filter((value): value is string => !!value).sort().at(-1)!
       this.store.set(items(matterId), { ...prior ?? { background: '' }, ...fields, reason: fields.reason ?? prior?.reason ?? '',
         id: matterId, at, sources, entries: entries.length ? compactEntries(entries) : entries })
-      for (const matter of merged) this.remove(matter.id)
+      for (const matter of merged) { this.fold(matter.id, matterId); this.remove(matter.id) }
       for (const message of fresh) this.store.set(handled(message.evidenceId), matterId)
       for (const message of messages) this.store.delete(evidence(message.evidenceId))
       return matterId

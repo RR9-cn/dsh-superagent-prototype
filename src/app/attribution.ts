@@ -6,12 +6,12 @@
  * also appears in its messages or its Codex chat. A message that no link places is left to the intake judgment.
  */
 import { key, ticketStage, type Ticket, type Trigger } from '../core/index.ts'
-import { family } from '../kv.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { operatorChat } from './dingtalk-notify.ts'
 import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
+import { attribution, workChats, type Attribution } from './work-keys.ts'
 
 /** Matters not updated for this long no longer attract messages. */
 const ACTIVE_MS = 3 * 24 * 3_600_000
@@ -30,11 +30,7 @@ export interface Work {
   updatedAt: string
   next?: string
 }
-export interface Attribution { workId: string; kind: Work['kind']; ticketId?: string; via: Via; at: string; chat?: string; detail?: string }
-/** A message's attribution, by its Trigger ID. */
-export const attribution = family<Attribution>('attribution:')
-/** Codex chats a piece of work picked up from attribution, by work ID. */
-export const workChats = family<{ threadId: string; workspace: string; title?: string; by: string; at: string }[]>('work-chats:')
+export { attribution, workChats, type Attribution } from './work-keys.ts'
 
 /** Text as both DingTalk and Codex show it: without Markdown emphasis, code marks or spacing. */
 export const plain = (value: string) => value.replace(/\*\*|__|`/g, '').replace(/\s+/g, '')

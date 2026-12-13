@@ -316,7 +316,7 @@ The app still has a few channel-specific integrations:
 | `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and an open-ticket evidence review queue |
 | `src/app/dingtalk-memory-signal.ts` | Classifies short-term progress, tentative judgments and pending confirmations from source text |
 | `src/app/obsidian-memory.ts` | Dedicated local Vault storage for ticket checkpoints and reusable orchestration lessons |
-| `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex |
+| `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex; a merge keeps the merged matter's messages and chats |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
 | `src/app/gmail-delivery.ts` | Sends ticket creation, review, reminder and completion mail through Gmail with a persistent send receipt |
@@ -326,6 +326,7 @@ The app still has a few channel-specific integrations:
 | `src/app/work-followup.ts` | Follows each open piece of work in one place: its new messages, the judgment with its state and Codex chat, matter updates, and the step it proposes |
 | `src/app/work-steps.ts` | Says before it does: the step counting down on a piece of work, its hold by 「等等」 or Mate, and its delivery to the Ticket as a note or to the operator's own Codex chat |
 | `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
+| `src/app/work-keys.ts` | The records tying messages and Codex chats to a piece of work, which a matter merge moves onto the surviving matter |
 | `src/app/intake-route.ts` | Routes an admitted DingTalk request: attribution, the isolated judgment of whether it is new work, and the host's route, including the rule for which messages about a ticket reach its Codex chat, for the live runtime and replays alike |
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
 | `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |

@@ -5,6 +5,7 @@ import { expect, it } from 'vitest'
 import { MatterMemory, MatterReviewResult } from '../src/app/matter-memory.ts'
 import { ObsidianMemory } from '../src/app/obsidian-memory.ts'
 import { Store } from '../src/app/store.ts'
+import { attribution, workChats } from '../src/app/work-keys.ts'
 
 it('keeps separate Codex and DingTalk matters, combines evidence, and keeps a closed page off the current index', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-matters-')))
@@ -280,6 +281,30 @@ it('removes only legacy generated short-term Obsidian pages', () => {
     expect(readdirSync(join(root, 'short-term')).sort()).toEqual(['items', '当前事项-2.md'])
     expect(readdirSync(join(root, 'short-term/items'))).toEqual([`事项-${'b'.repeat(32)}.md`])
     expect(readFileSync(join(root, 'long-term/entries/lesson.md'), 'utf8')).toBe('# Lesson')
+  } finally {
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+it('moves the messages and Codex chats of a merged matter onto the matter it merged into', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-matters-')))
+  const store = new Store(join(root, 'state.sqlite'))
+  try {
+    const memory = new MatterMemory(store)
+    const message = (reference: string, at: string) => ({ evidenceId: `evidence-${reference}`, source: 'DingTalk' as const, at, reference, group: 'chat',
+      content: reference })
+    const fields = { title: '中转站接入流水线', progress: '在对齐', next: '', action: 'wait' as const }
+    const first = memory.applyFollowup(undefined, fields, [message('m1', '2026-12-11T02:56:27Z')])!
+    const second = memory.applyFollowup(undefined, fields, [message('m5', '2026-12-11T02:56:49Z')])!
+    store.set(attribution('trigger-m2'), { workId: first, kind: 'matter', via: 'conversation', at: '2026-12-11T02:56:28Z' })
+    store.set(workChats(first), [{ threadId: 'chat-1', workspace: '/work', by: 'pasted', at: '2026-12-11T03:19:00Z' }])
+    store.set(workChats(second), [{ threadId: 'chat-2', workspace: '/work', by: 'pasted', at: '2026-12-11T03:20:00Z' }])
+    memory.applyFollowup(second, fields, [], [first])
+    expect(memory.list().map(matter => matter.id)).toEqual([second])
+    expect(memory.handledBy('evidence-m1')).toBe(second)
+    expect(store.get(attribution('trigger-m2'))).toMatchObject({ workId: second, kind: 'matter' })
+    expect(store.get(workChats(second))!.map(chat => chat.threadId)).toEqual(['chat-2', 'chat-1'])
+    expect(store.get(workChats(first))).toBeUndefined()
   } finally {
     store.close()
     rmSync(root, { recursive: true, force: true })
