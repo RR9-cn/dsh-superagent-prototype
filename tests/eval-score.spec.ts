@@ -104,7 +104,26 @@ it('counts a message right over repeated replays only when it was right every ti
   const mixed = scoreAttempts(kase(labels), [good, outcome])
   const more = mixed.messages.find(item => item.messageId === 'more')!
   expect([more.fields, more.severe, more.stability]).toEqual([{ action: 'fail', work: 'fail' }, ['wrong_ticket'], { right: 1, of: 2 }])
+  // What it shows is the replay that got it wrong.
+  expect([more.attempt, more.actual.action]).toEqual([2, 'ticket'])
+  expect(steady.messages[1]!.attempt).toBeUndefined()
   expect(mixed.checks[0]!.verdict).toBe('fail')
   expect(report([{ id: 'c', score: mixed }]).messages).toMatchObject({ pass: 1, total: 2, flaky: 1 })
   expect(scoreAttempts(kase(labels), [good])).toEqual(scoreCase(kase(labels), good))
+})
+it('counts each step against one message: the latest it cites, or the nearest before it when it cites none', () => {
+  const labels: Label[] = [
+    { when: time(0), step: 'none', status: 'confirmed' },
+    { when: time(5), step: 'none', status: 'confirmed' },
+    { when: time(6), step: 'none', status: 'confirmed' },
+    { when: time(8), step: 'none', status: 'confirmed' },
+  ]
+  const stepped: typeof outcome = { ...outcome, events: [...outcome.events,
+    { at: at(7), type: 'step', workId: 't1', kind: 'ticket', id: 's1', text: '补导出测试', evidence: [trigger('req'), trigger('more')] },
+    { at: at(9), type: 'step_end', id: 's1', state: 'sent' },
+    { at: at(12), type: 'step', workId: 't1', kind: 'ticket', id: 's2', text: '再看一眼', evidence: [] },
+  ] as never }
+  const score = scoreCase(kase(labels), stepped)
+  expect(score.messages.slice(0, 4).map(item => [item.messageId, item.fields.step, item.actual.sent, item.severe])).toEqual([
+    ['req', 'pass', false, []], ['more', 'fail', true, ['wrong_send']], ['mine', 'pass', false, []], ['chat', 'fail', false, []]])
 })

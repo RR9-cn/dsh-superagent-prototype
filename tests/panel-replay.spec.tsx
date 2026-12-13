@@ -7,14 +7,14 @@ import { server } from './fixtures/panel-server.ts'
 usePanel()
 
 const actual = (action: string, extra: object = {}) => ({ action, delivered: false, sent: false, done: false, stage: '入口：existing', ...extra })
-const message = (when: string, id: string, text: string, fields: object, label: object, act: object, severe: string[] = []) => ({ when, messageId: id,
+const message = (when: string, id: string, text: string, fields: object, label: object, act: object, severe: string[] = [], extra: object = {}) => ({ ...extra, when, messageId: id,
   sender: '赵工', text, status: 'confirmed', label: { when, status: 'confirmed', ...label }, category: (label as { category?: string }).category,
   actual: act, fields, severe })
 const scored = (good: boolean) => ({ messages: [
   message('10:56:27', 'm1', '我想把中转站加到流水线里', { action: 'pass' }, { action: 'matter', category: 'operator_out' }, actual('matter')),
   message('11:23:33', 'm2', '放开了', good ? { action: 'pass', sent: 'pass' } : { action: 'pass', sent: 'fail' },
     { action: 'existing', sent: false, category: 'followup', why: '你已经自己重试了' },
-    actual('existing', good ? {} : { sent: true, step: { text: '重试主机部署', end: '已发送' } }), good ? [] : ['wrong_send']),
+    actual('existing', good ? {} : { sent: true, step: { text: '重试主机部署', end: '已发送' } }), good ? [] : ['wrong_send'], good ? {} : { attempt: 2 }),
 ], checks: [{ index: 0, expectation: { then: 'no_new_chat' }, verdict: 'pass', actual: '没有多开会话' }] })
 const run = (id: string, at: string, good: boolean) => ({ id, at, status: 'done' as const, code: 'abc1234', prompt: 3, model: 'test/model',
   cases: { relay: { status: 'done' as const, calls: 12, judged: [], events: [], works: [], score: scored(good) as never } } })
@@ -72,7 +72,7 @@ it('reports severe errors, accuracy per result and kind, the action matrix, and 
   expect(text()).toContain(`${zh['replay.field.sent']}0/10%`)
   expect(text()).toContain(zh['replay.category.followup'])
   expect(text()).toContain(zh['replay.changes'])
-  expect(text()).toContain('实际：归到已有的事 · 提了步骤：重试主机部署（已发送） · 有步骤发给了 Codex')
+  expect(text()).toContain('第 2 次实际：归到已有的事 · 提了步骤：重试主机部署（已发送） · 有步骤发给了 Codex')
   expect(text()).toContain('错在：不发步骤')
   expect(text()).toContain('你已经自己重试了')
 })

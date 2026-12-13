@@ -143,7 +143,8 @@ function MessageResult({ message }: { message: Scored }) {
       {message.severe.map(kind => <Tag key={kind} tone="danger">{t(`replay.severe.${kind}`)}</Tag>)}
       {message.stability && <Tag tone={message.stability.right === message.stability.of ? 'quiet' : 'warning'}>{t('replay.stability', { right: message.stability.right, of: message.stability.of })}</Tag>}
     </div>
-    <div className="dt-replay-actual">{t('replay.actual', { actual: actualText(t, message.actual) })}{failed.length > 0 && <> · {t('replay.failedFields',
+    <div className="dt-replay-actual">{message.attempt ? t('replay.actualAttempt', { attempt: message.attempt, actual: actualText(t, message.actual) })
+      : t('replay.actual', { actual: actualText(t, message.actual) })}{failed.length > 0 && <> · {t('replay.failedFields',
       { fields: failed.map(field => t(`replay.field.${field}`)).join('、') })} · {t('replay.stage', { stage: message.actual.stage })}</>}</div>
     {message.label?.why && <div className="dt-replay-why">{message.label.why}</div>}
   </div>

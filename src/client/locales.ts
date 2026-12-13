@@ -330,6 +330,7 @@ const TEXT = {
   'replay.fixed': ['新通过', 'Now passing'],
   'replay.notRun': ['还没回放', 'Not replayed'],
   'replay.actual': ['实际：{actual}', 'Actual: {actual}'],
+  'replay.actualAttempt': ['第 {attempt} 次实际：{actual}', 'Replay {attempt} did: {actual}'],
   'replay.question': ['待你确认：{question}', 'For you to confirm: {question}'],
   'replay.runCase': ['只回放这个案例', 'Replay this case'],
   'replay.judgedBy': ['结果来自', 'Results from'],

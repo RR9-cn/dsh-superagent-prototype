@@ -24,9 +24,9 @@ export interface Actual {
   work?: string
   workTitle?: string
   delivered: boolean
-  /** The step that cited it or came within the window after it, with how it ended. */
+  /** The step it accounts for, with how it ended: the latest message a step cites, or the nearest before an uncited step. */
   step?: { text: string; end: string }
-  /** A step DSH proposed reached Codex within the window. */
+  /** That step reached Codex. */
   sent: boolean
   done: boolean
   /** Which stage decided what happened: attribution, intake, follow-up, or none. */
@@ -49,6 +49,8 @@ export interface MessageScore {
   fields: Partial<Record<Field, Verdict>>
   severe: Severe[]
   stability?: Stability
+  /** Which replay `actual` comes from, 1-based, when it is not the first: the first that got the message wrong. */
+  attempt?: number
 }
 export interface CaseScore { messages: MessageScore[]; checks: Judged[] }
 
@@ -61,7 +63,16 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
   const steps = outcome.events.filter((event): event is StepEvent => event.type === 'step')
   const ends = new Map(outcome.events.flatMap(event => event.type === 'step_end' ? [[event.id, event.state === 'sent' ? '已发送'
     : event.state === 'held' ? '被拦下' : `作废：${event.why ?? ''}`] as const] : []))
-  const sends = outcome.events.filter((event): event is Extract<ReplayEvent, { type: 'codex_send' }> => event.type === 'codex_send')
+  const sentSteps = new Set(outcome.events.flatMap(event => event.type === 'step_end' && event.state === 'sent' ? [event.id] : []))
+  // Each step counts against one message: the latest it cites, or when it cites none of them the nearest one before it.
+  const ordered = [...messages].sort((a, b) => a.at.localeCompare(b.at))
+  const triggerOf = (message: DingTalkSignal) => key('dingtalk', message.conversationId, message.messageId)
+  const owner = new Map(steps.flatMap(step => {
+    const before = ordered.filter(message => message.at <= step.at)
+    const found = before.filter(message => step.evidence.includes(triggerOf(message))).at(-1)
+      ?? before.filter(message => within(step.at, message.at)).at(-1)
+    return found ? [[step.id, found.messageId] as const] : []
+  }))
   const intake = (id: string) => outcome.events.find((event): event is Extract<ReplayEvent, { type: 'intake' }> => event.type === 'intake' && event.messageId === id)
   const workOf = (id: string): WorkSnapshot | undefined =>
     outcome.works.find(work => work.kind === 'ticket' && work.messages.includes(id) && !work.ended?.startsWith('ticket:'))
@@ -82,8 +93,7 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
     const began = !!id && first.get(id) === message.messageId
     const action: Action = routed?.route === 'accept' && routed.ticketId ? 'ticket' : routed?.route === 'manual' ? 'manual'
       : !id ? 'none' : began ? (work?.kind === 'ticket' ? 'ticket' : 'matter') : 'existing'
-    const cited = steps.filter(step => step.evidence.includes(triggerId))
-    const step = cited[0] ?? steps.find(step => within(step.at, message.at) && (!id || step.workId === id || step.workId === work?.id))
+    const step = steps.find(item => owner.get(item.id) === message.messageId)
     const forwarded = outcome.events.some(event => event.type === 'forward' && event.ids.includes(triggerId))
     const followed = outcome.events.find((event): event is Extract<ReplayEvent, { type: 'followup' }> => event.type === 'followup'
       && event.evidence.includes(triggerId))
@@ -92,7 +102,7 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
       action, ...(id ? { work: id } : {}), ...(titleOf(id) ?? work?.title ? { workTitle: titleOf(id) ?? work!.title } : {}),
       delivered: !!routed?.delivered || forwarded,
       ...(step ? { step: { text: step.text, end: ends.get(step.id) ?? '倒计时中' } } : {}),
-      sent: sends.some(send => within(send.at, message.at) && send.text.includes('DSH 根据')), done,
+      sent: !!step && sentSteps.has(step.id), done,
       stage: routed ? (routed.via ? `归属（${routed.via}）→ 入口：${routed.judged}` : `入口：${routed.judged}`)
         : followed ? `跟进：${followed.decision.kind}` : id ? '归属' : '无',
     })
@@ -101,8 +111,8 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
 }
 
 /**
- * Scores a case over all its replays in a run: the first replay's results are shown, a message counts as right only when it was
- * right every time, and a severe error in any replay counts.
+ * Scores a case over all its replays in a run: a message counts as right only when it was right every time and shows what the
+ * first replay that got it wrong did, and a severe error in any replay counts.
  */
 export function scoreAttempts(kase: EvalCase, attempts: readonly Pick<ReplayOutcome, 'events' | 'works' | 'calls'>[]): CaseScore {
   const scores = attempts.map(attempt => scoreCase(kase, attempt))
@@ -118,7 +128,9 @@ export function scoreAttempts(kase: EvalCase, attempts: readonly Pick<ReplayOutc
       const fields = right === scores.length || right === 0 ? message.fields
         : Object.fromEntries(Object.entries(message.fields).map(([field, verdict]) => [field, scores.some(score =>
           score.messages.find(item => item.messageId === message.messageId)?.fields[field as Field] === 'fail') ? 'fail' : verdict]))
-      return { ...message, fields, severe, stability: { right, of: scores.length } }
+      const wrong = right === scores.length || right === 0 ? -1 : scores.findIndex(score => !rightIn(score, message.messageId))
+      const shown = wrong > 0 ? scores[wrong]!.messages.find(item => item.messageId === message.messageId) : undefined
+      return { ...message, ...(shown ? { actual: shown.actual, attempt: wrong + 1 } : {}), fields, severe, stability: { right, of: scores.length } }
     }) }
 }
 
