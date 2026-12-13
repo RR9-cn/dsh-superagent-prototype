@@ -159,7 +159,8 @@ export function scoreCase(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' 
   const found = actuals(kase, outcome)
   const labels = new Map(kase.labels.map(label => [label.when, label]))
   const messages = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk' && !isOwnNotice(item.text))
-  // The work a name stands for is the work of the first confirmed message that carries it.
+  // The work a name stands for is the work of the first confirmed message that carries it and is filed with some work, so a
+  // message the system left unfiled fails alone instead of every later message with the same name.
   const named = new Map<string, string | undefined>()
   const scored = messages.map((message): MessageScore => {
     const actual = found.get(message.messageId)!
@@ -171,7 +172,7 @@ export function scoreCase(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' 
       const check = (field: Field, ok: boolean) => { fields[field] = ok ? 'pass' : 'fail' }
       if (label.action) check('action', label.action === actual.action)
       if (label.work) {
-        if (!named.has(label.work)) named.set(label.work, actual.work)
+        if (!named.has(label.work) && actual.work) named.set(label.work, actual.work)
         const other = [...named].find(([name, work]) => name !== label.work && !!work && work === actual.work)
         check('work', !!actual.work && named.get(label.work) === actual.work && !other)
       }

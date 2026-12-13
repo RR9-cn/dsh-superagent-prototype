@@ -33,6 +33,7 @@ import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
 import * as codexActivity from '../src/executor/codex-activity.ts'
 import * as codexThreadLog from '../src/executor/codex-thread-log.ts'
 import { codexTicket } from '../src/executor/codex-executor.ts'
+import { CodexConnection } from '../src/app/codex-connection.ts'
 
 let runtime: Runtime
 let directory: string
@@ -119,6 +120,8 @@ beforeEach(async () => {
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
   vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('{"ok":true,"data":{}}')
+  // The relay check would otherwise reach the Codex Desktop on this machine.
+  vi.spyOn(CodexConnection.prototype, 'check').mockResolvedValue({ available: true, at: new Date(0).toISOString() })
   restarts = vi.fn()
   answers = {
     [`git -C ${directory} rev-parse --show-toplevel`]: `${directory}\n`,

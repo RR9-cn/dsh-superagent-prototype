@@ -128,3 +128,12 @@ it('counts each step against one message: the latest it cites, or the nearest be
   expect(score.messages.slice(0, 4).map(item => [item.messageId, item.fields.step, item.actual.sent, item.severe])).toEqual([
     ['req', 'pass', false, []], ['more', 'fail', true, ['wrong_send']], ['mine', 'pass', false, []], ['chat', 'fail', false, []]])
 })
+it('names work by the first message filed with it, so an unfiled first message fails alone', () => {
+  const labels: Label[] = ['req', 'more', 'mine'].map((_, index) => ({ when: time([0, 5, 6][index]!), work: '导出', status: 'confirmed' as const }))
+  const late: typeof outcome = { calls: 2, events: [
+    { at: at(0), type: 'intake', messageId: 'req', route: 'ignore', judged: 'ignore' },
+    { at: at(5), type: 'intake', messageId: 'more', route: 'matter', judged: 'matter', matterId: 'm1' },
+  ], works: [{ kind: 'matter', id: 'm1', title: '导出', messages: ['more', 'mine'], chats: [] }] }
+  expect(scoreCase(kase(labels), late).messages.slice(0, 3).map(item => [item.messageId, item.fields.work])).toEqual([
+    ['req', 'fail'], ['more', 'pass'], ['mine', 'pass']])
+})
