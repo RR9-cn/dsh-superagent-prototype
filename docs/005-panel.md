@@ -6,19 +6,19 @@ Open **Superagent** in the DeepSeek Harness Web sidebar to supervise the agent. 
 
 Opening the panel answers three questions, in this order:
 
-1. Does anything need me now?
-2. Is the system healthy and doing the right things?
-3. What is the history of one piece of work, from Trigger through Eval to Ticket?
+1. Does anything need me now? Home answers it.
+2. Is the system healthy and doing the right things? Home shows a problem while it exists; Messages and Replay show what DSH did and whether its judgment holds.
+3. What happened to one piece of work? Its page in Work shows its course, from the messages through DSH's judgments to Codex.
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Messages**, **Work**, **Replay**, and **Settings**. Source, Trigger and Eval are pages under Messages. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs are **Home**, **Messages**, **Work**, **Replay**, and **Settings**. Source, Trigger and Eval are pages under Messages. Until repository and account setup succeeds, Home shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
-| Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
+| Home | Only what needs the operator now. Problems appear while they exist: the DingTalk listener not listening, the Codex relay not answering, the latest replay that cannot ship, and system problems, each with its action. **About to run** lists steps counting down, each with **Hold**. **Waiting for you** lists Tickets waiting on a person with their action. **Everything else** is one section of counts: work Working, Waiting and Watching, the Executor's load, and the last 24 hours of messages, each linking to its list |
 | Messages | The newest 500 messages with what DSH did with each: New work, Filed with work (and which, how it was placed), Nothing for you, Not judged, or Judging, with its reason. Messages its Source filtered are counted in a line above and shown on request. Source, Trigger and Eval below are the pages under it |
-| Messages › Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
+| Messages › Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Home |
 | Messages › Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Messages › Eval | Decisions with their reason and matched rules |
 | Work | Executor state and Pause processing, then every Ticket and matter in one list, grouped by whom it waits on: Needs you (a step counting down, which **Hold** stops, or a Ticket waiting on a person), Working, Waiting, Watching (a matter the operator can move), and Ended; Active is all but Ended. A Ticket's page shows its course above the details below; a matter's page shows its progress, next step, Codex chats and course, and **Stop following**. The course lists the work's DingTalk messages with what DSH did with each, follow-up judgments, announced steps and how they ended, Codex reports and the turns of its Codex chats, in time order |
@@ -31,7 +31,7 @@ A dropped message links to its Ticket, or to its Thread when it has no Ticket. T
 
 A human follow-up still owned by an Executor is marked **Delivered to Ticket**, without an Eval. The Thread also shows hand-back reasons and context-only Subscriptions. **Evaluate again** can send that follow-up to Eval, or retry a Trigger with no effective judgement: one filtered by its Source, an unavailable Eval, or a delivered message with neither a non-stop Decision nor an Executor acknowledgement.
 
-Overview shows the DingTalk listener only when it is not listening, with an action to start it. Ticket details show the Codex workspace, thread, turn and execution state when recorded.
+Home shows the DingTalk listener only when it is not listening, with an action to start it. Ticket details show the Codex workspace, thread, turn and execution state when recorded.
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
@@ -43,7 +43,7 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.
 
   An upgrade that changes an overridden default marks it **Default updated** (默认内容已更新). The panel compares the old and new defaults above the team's text. If the old default was not recorded, it compares the team's text with the new default instead. Choose **Keep my text** or **Use the new default**. Overrides for removed parts are listed below the tab bar and dropped on the next save.
-- **Connections:** one card per tool DSH hands tickets to; Codex Desktop is the only one. It shows the connection mode, the Codex account, whether the relay answers and where Codex starts it from, with an action that points the relay at the copy built into DSH. Below are the authorized directories, saved through the host configuration form with a restart and the Codex chats bound to open Tickets. Overview shows a line only while the relay does not answer.
+- **Connections:** one card per tool DSH hands tickets to; Codex Desktop is the only one. It shows the connection mode, the Codex account, whether the relay answers and where Codex starts it from, with an action that points the relay at the copy built into DSH. Below are the authorized directories, saved through the host configuration form with a restart and the Codex chats bound to open Tickets. Home shows a line only while the relay does not answer.
 - **Deployment:** startup problems with **Check again**, the state directory and machine limits. Saved limits apply without restart. The DeepSeek Harness Plugin Manager exposes the same page.
 
 ## Search
@@ -52,11 +52,13 @@ The header search finds Triggers by text, id, Feishu message id or a stored link
 
 Search also finds Tickets by title or matching Thread.
 
+The Settings groups sit in a navigation column on the left, the stage groups (Sources, Eval, Execution) first.
+
 ## Principles
 
 1. **Focus on what matters.** Every element answers one of the three questions, or it is removed. A number appears only when it changes what the supervisor does.
 2. **Precise definitions.** Categories have checkable definitions, are mutually exclusive and cover every case, as the Ticket stages do. A label says whom a row waits for and what it needs, not an internal status code.
-3. **One place per concept.** Source state belongs in Source; Threads and Triggers in Trigger; Decisions in Eval; Tickets and matters in Work. Settings are grouped by the concept they configure. Overview summarizes these pages and links to them instead of becoming another detailed view.
+3. **One place per concept.** Each message and what DSH did with it belongs in Messages, with Source state, Threads and Decisions under it; Tickets and matters in Work; judgment quality in Replay. Settings are grouped by the concept they configure. Home summarizes these pages and links to them instead of becoming another detailed view.
 4. **Domain structure.** The panel uses the domain terms. Internal identifiers appear only in folded details, and names replace identifiers where they can be resolved.
 5. **Honest state.** A count equals the length of the list it links to, and no state contradicts another fact.
 6. **Quiet by default.** Healthy states take no extra space. Problems must be actionable; a one-off network error is not enough. Rows needing a person offer their action directly. Keep page explanations to one sentence and put further detail in the (?) tooltip. Destructive actions require confirmation.

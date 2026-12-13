@@ -73,7 +73,7 @@ node scripts/authorize-gmail.mjs /path/to/desktop-oauth-client.json /path/to/dsh
 
 If Google APIs require a network proxy on this machine, append its HTTP or HTTPS URL to the command. The Gmail sender uses the same proxy. Open the printed authorization URL and confirm the destination shown in the terminal. Google sign-in verifies your address and grants offline `gmail.send` access. The script writes `gmail-delivery.json` with mode `0600` in the state directory. External apps in Testing can issue refresh tokens that expire after seven days. Personal mode supports ongoing use by the account that created the client. Once the updated runtime is running, it reads this file when it queues and dispatches eligible ticket notifications. To disable delivery, move the file out of the state directory. Queued delivery remains suspended until credentials for the original recipient are restored, or is discarded if a different recipient is configured.
 
-Gmail acceptance is recorded in SQLite with the returned message ID. The queue retries definite rejections and token or network failures before the send starts. A send with an uncertain outcome is held without another POST. Overview health includes a Gmail `rfc822msgid:` search for checking the outcome in Sent. A mail problem leaves the ticket's acceptance intact.
+Gmail acceptance is recorded in SQLite with the returned message ID. The queue retries definite rejections and token or network failures before the send starts. A send with an uncertain outcome is held without another POST. Home health includes a Gmail `rfc822msgid:` search for checking the outcome in Sent. A mail problem leaves the ticket's acceptance intact.
 
 To enable replies, run the same authorization command with `--replies` to add `gmail.readonly`. The runtime tracks Gmail history and reads message bodies only for sent replies from and to the authorized account whose `In-Reply-To` matches a known ticket email or a previously accepted reply in the same Gmail conversation. The original Codex ticket and its initial mandate are retained, including after manual acceptance. Verified requester replies follow the shared authorization rule for explicit follow-ups and can direct additional work in the same Codex session. This reply path is scoped to the operator’s own explicitly admitted DingTalk direct-chat Codex tickets. DSH verifies the original owner and current policy again. The first poll reconciles eligible result receipts already recorded in the local state. Gmail replies are read about every 30 seconds while the desktop runtime is active. The app takes the newly written plain text and leaves archived status, labels, and read state to Gmail. If the assignment continued from Gmail, its completed result replies to the latest accepted Gmail message from that work cycle. The first creation receipt records the Gmail conversation and subject. Delivery reuses that conversation and verifies it in the send receipt. Tickets that already had a conversation before this support can continue there. Another reply to the new result reaches the same ticket.
 
@@ -178,9 +178,9 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` i
 
 ## Settings
 
-Setup must succeed before polling or work starts. Overview lists missing requirements and links to their settings. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
+Setup must succeed before polling or work starts. Home lists missing requirements and links to their settings. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
 
-1. **Sources.** For Feishu, set the bot CLI, the chats it may receive, each chat's listen mode, and whether direct messages are enabled. The DingTalk pilot's listener state is visible separately from the DSH receiver state on Overview.
+1. **Sources.** For Feishu, set the bot CLI, the chats it may receive, each chat's listen mode, and whether direct messages are enabled. The DingTalk pilot's listener state is visible separately from the DSH receiver state on Home.
 2. **Policy.** Add the allowed requesters for each source. Feishu can sync its allowlist from a configured chat.
 3. **Execution.** Set the directory root and, if a local checkout is needed, an optional prepare command. For example:
 
@@ -193,7 +193,7 @@ Setup must succeed before polling or work starts. Overview lists missing require
 
 ### DingTalk listener
 
-With direct Codex configured, the plugin starts the DingTalk listener when the DingTalk source is enabled and DSH processing is active. The listener subscribes to incoming group and direct messages for the DWS profile. Ordinary group messages supply conversation context. A verified group mention or an incoming direct message can enter routing. Overview shows the listener only when it is not listening, with **Start DingTalk listener**. Automatic DingTalk replies stay off; results reach the operator through Mate and the optional Gmail notifications.
+With direct Codex configured, the plugin starts the DingTalk listener when the DingTalk source is enabled and DSH processing is active. The listener subscribes to incoming group and direct messages for the DWS profile. Ordinary group messages supply conversation context. A verified group mention or an incoming direct message can enter routing. Home shows the listener only when it is not listening, with **Start DingTalk listener**. Automatic DingTalk replies stay off; results reach the operator through Mate and the optional Gmail notifications.
 
 ### Management API
 
@@ -262,7 +262,7 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 
 ## Try it
 
-From an allowed Feishu account, mention the bot in a configured chat and check Overview for the resulting Ticket. From DingTalk, send an actionable group mention or direct message and check the Ticket for its Codex thread and turn.
+From an allowed Feishu account, mention the bot in a configured chat and check Work for the resulting Ticket. From DingTalk, send an actionable group mention or direct message and check the Ticket for its Codex thread and turn.
 
 ## Upgrade
 

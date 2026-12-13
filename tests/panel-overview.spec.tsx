@@ -30,12 +30,11 @@ it('shows the reason when the operator cannot start a stopped listener', async (
   expect(document.querySelector('.dt-toast')?.textContent).toBe(server.listenerStartProblem)
   expect(text()).toContain(zh['dingTalkListener.stopped'])
 })
-it('shows pending Tickets, problems, the last day and the Executor, each linking to its stage', async () => {
+it('shows problems, work waiting on the operator and one section of counts, each linking to its page', async () => {
   await mount()
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['概览', '消息', '事项', '回放评估', '设置'])
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '系统问题2',
-    '过去 24 小时详情 ›', '执行器详情 ›'])
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['首页', '消息', '事项', '回放评估', '设置'])
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['系统问题2', '等你处理2', '其余全部事项 全部消息'])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '执行失败'])
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
   // Actions sit below the title and Threads, apart from the stage, each with its icon.
@@ -43,11 +42,11 @@ it('shows pending Tickets, problems, the last day and the Executor, each linking
     && [...row.querySelectorAll('.dt-ticket-actions button, .dt-ticket-actions a')].every(action => action.querySelector('svg')))).toBe(true)
   expect(text()).toContain('来源会在每次轮询时自动重试')
   expect(text()).toContain('需要确认按钮颜色')
-  expect(all('.dt-stat').map(stat => stat.textContent)).toEqual(['到达12', '被过滤2', '已评估5', '接单或续做1', '执行中2 / 3', '排队0', '等待新触发1'])
+  expect(all('.dt-stat').map(stat => stat.textContent)).toEqual(['在做0', '在等别人0', '在留意0', '执行中2 / 3', '排队0', '过去 24 小时', '到达12', '被过滤2', '已评估5', '接单或续做1'])
   expect(all('.dt-chip').map(chip => chip.textContent)[0]).toBe('GitHub#42CI 失败1')
   expect(document.querySelector('.dt-chip-problem')?.textContent).toBe('CI 失败1')
   expect(document.querySelector<HTMLAnchorElement>('a.dt-chip-link')?.href).toBe('https://github.com/acme/widgets/pull/42')
-  await click(all('.dt-more-link').at(-1)!)
+  await click(zh['home.allWork'])
   expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
 })
 
@@ -70,9 +69,9 @@ it('opens the Thread of an unjudged Eval at its Trigger from the problem list', 
 it('follows the last day\'s counts to the status of each stage', async () => {
   await mount()
   // Arrived Triggers include filtered ones, which have no Thread, so no list has that count to link to.
-  expect(all('.dt-stat button').map(button => button.textContent)).toEqual(['2', '1'])
-  await click(all('.dt-stat button')[0]!)
-  expect(tab(zh['tab.source']).getAttribute('aria-selected')).toBe('true')
+  expect(all('.dt-stat button').map(button => button.textContent)).toEqual(['0', '0', '0', '2', '1'])
+  await click(all('.dt-stat button')[3]!)
+  expect(find(zh['tab.source'], '.dt-subtab').getAttribute('aria-selected')).toBe('true')
   await click(zh.sourceFilteredTitle)
   expect(text()).toContain('looks wrong')
   expect(text()).toContain(zh['reason.source_disabled'])
@@ -150,11 +149,11 @@ it('words a refused retry in the interface language by its code', async () => {
 
 it('shows the overview in English', async () => {
   await mount(en)
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.pendingTickets}2`, `${en.problems}2`,
-    `${en.lastDay}${en.details}`, `${en['term.executor']}${en.details}`])
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.problems}2`, `${en.pendingTickets}2`,
+    `${en['home.rest']}${en['home.allWork']} ${en['home.allMessages']}`])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual([en['stage.answer'], en['stage.failed']])
-  expect(all('.dt-stat-label').map(label => label.textContent)).toEqual([en.flowReceivedLabel, en.flowFilteredLabel, en.flowJudgedLabel,
-    en.flowAcceptedLabel, en.executingLabel, en.queuedLabel, en.idleLabel])
+  expect(all('.dt-stat-label').map(label => label.textContent)).toEqual([en['work.group.working'], en['work.group.waiting'], en['work.group.watch'],
+    en.executingLabel, en.queuedLabel, en.lastDay, en.flowReceivedLabel, en.flowFilteredLabel, en.flowJudgedLabel, en.flowAcceptedLabel])
 })
 
 it('lists the unavailable Evals one by one, without the health entry that counts them as a failure of dsh-superagent', async () => {
@@ -181,4 +180,19 @@ it('says when no Source is on, an Eval is past its deadline or a message keeps f
   await click(tab(zh['tab.overview']))
   await click('评估超时未决定：#9 迟迟未决')
   expect(server.requests.some(request => request.path.startsWith('threads/github:9'))).toBe(true)
+})
+it('puts steps about to run first with their hold, and a failing replay as a banner linking to its result', async () => {
+  const step = { id: 's1', text: '在「中转站流水线」里重试主机部署', quote: '原会话里对方说「放开了」', dueAt: new Date(Date.now() + 90_000).toISOString() }
+  server.matters = [{ kind: 'matter', id: 'm1', title: '中转站接入流水线', at: '2026-09-22T00:00:00Z', action: 'act', next: '重试主机部署',
+    messages: 3, people: 1, chats: [], group: 'you', step }]
+  server.evals.overview = { cases: [], running: null, runs: [{ id: 'r1', at: '2026-09-22T00:00:00Z', status: 'done', code: 'abc1234', prompt: 1,
+    model: 'm', pass: 40, fail: 1, pending: 0, total: 41, calls: 100, failedCases: [], releasable: false, cases: {} }] }
+  await mount()
+  expect(text()).toContain('回放评估：代码 abc1234 有 1 项未通过，不能上线。')
+  expect(all('.dt-section-title').map(title => title.textContent)[1]).toBe(`${zh['home.now']}1`)
+  expect(text()).toContain('原会话里对方说「放开了」')
+  await click(find(zh['work.hold']))
+  expect(server.requests.find(request => request.path === 'mate/steps/hold')).toMatchObject({ body: { workId: 'm1', stepId: 's1' } })
+  await click(zh['replay.openRun'])
+  expect(tab(zh['tab.replay']).getAttribute('aria-selected')).toBe('true')
 })

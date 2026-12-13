@@ -1,4 +1,4 @@
-/** Overview page: pending Tickets requiring human action, active system problems, 24-hour flow counts, and Executor load. */
+/** Home page: steps about to run, work waiting on the operator, problems while they exist, and one line of counts. */
 import type { ReactNode } from 'react'
 import { usePoll, type Problem } from './api.ts'
 import { Button, Icon } from './controls.tsx'
@@ -8,6 +8,7 @@ import { TicketLine } from './rows.tsx'
 import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
 import { CodexRelaySection } from './connections.tsx'
+import { StepLine } from './works.tsx'
 import { DingTalkListenerSection } from './dingtalk.tsx'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -60,58 +61,77 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   }
 }
 
+/** The latest replay when it cannot ship, as a banner linking to its result. */
+function ReplayBanner() {
+  const { t, call, navigate } = usePanel()
+  // Replay evaluation exists only with direct Codex execution; without it the request fails and nothing shows.
+  const { data } = usePoll(() => call('GET evals').catch(() => undefined), [], 60_000)
+  const latest = data?.runs[0]
+  if (!latest || latest.status !== 'done' || latest.releasable) return null
+  return <p className="dt-banner dt-danger">{t('home.replayFailed', { code: latest.code, count: latest.fail })}{' '}
+    <button type="button" className="dt-textlink" onClick={() => navigate({ page: 'replay', query: { run: latest.id } })}>{t('replay.openRun')}</button></p>
+}
+
+/**
+ * Home answers one question, whether anything needs the operator now: steps about to run, which they can hold, and work
+ * waiting on them. System problems show only while they exist; everything else is one line of counts linking to its page.
+ */
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
+  const { data: works, reload: reloadWorks } = usePoll(() => call('GET works', { query: { group: 'you', limit: 30 } }), [])
   if (!data) return <LoadState error={error} loading />
+  const steps = (works?.items ?? []).filter(row => row.step)
+  const counts = works?.counts
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
     <span className="dt-stat-label">{label}</span>
     {route ? <button type="button" className="dt-textlink dt-stat-value" onClick={() => navigate(route)}>{value}</button> : <span
       className="dt-stat-value">{value}</span>}
   </span>
-  const more = (route: Route) => <button type="button" className="dt-textlink dt-more-link"
-    onClick={() => navigate(route)}>{t('details')}</button>
+  const link = (label: string, route: Route) => <button type="button" className="dt-textlink dt-more-link" onClick={() => navigate(route)}>{label}</button>
   return <>
     {error && <LoadState error={error} loading={false} />}
     <DingTalkListenerSection />
     <CodexRelaySection />
+    <ReplayBanner />
+    {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
+      <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
+        onChanged={reload} />)}</ul>
+    </Section>}
+    {steps.length > 0 && <Section title={t('home.now')} count={steps.length} hint={t('home.nowHint')}>
+      <ul className="dt-list dt-cards">{steps.map(row => <li key={row.id} className="dt-row dt-link">
+        <div className="dt-row-main">
+          <button type="button" className="dt-open dt-open-wrap" onClick={() => navigate({ page: 'execution', id: row.id })}>
+            {row.kind === 'ticket' ? row.ticket.title : row.title}</button>
+          <StepLine workId={row.id} step={row.step!} onHeld={reloadWorks} />
+        </div>
+      </li>)}</ul>
+    </Section>}
     <Section title={t('pendingTickets')} count={data.person.length}>
       {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reload} />)}</ul>
         : <Hint>{t('needsYouNone')}</Hint>}
     </Section>
-    {!!data.ticketNotes?.length && <Section title={t('ticketNotes')} count={data.ticketNotes.length}>
-      <ul className="dt-list dt-cards">{data.ticketNotes.map(note => <li key={note.id} className="dt-row dt-link">
-        <div className="dt-row-main">
-          <button type="button" className="dt-open dt-open-wrap"
-            onClick={() => navigate({ page: 'execution', id: note.id })}>{note.title}</button>
-          {note.progress !== note.title && <p className="dt-row-meta">{note.progress}</p>}
-          {note.next && <Hint>{note.next}</Hint>}
-        </div>
-      </li>)}</ul>
-    </Section>}
-    {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
-      <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
-        onChanged={reload} />)}</ul>
-    </Section>}
-    <Section title={t('lastDay')} action={more({ page: 'trigger', query: { filter: 'recent' } })}>
-      {/* Received and evaluated counts operate on Triggers rather than Threads or Decisions, so they do not link to filtered views. */}
+    <Section title={t('home.rest')} action={<>{link(t('home.allWork'), { page: 'execution' })} {link(t('home.allMessages'), { page: 'messages' })}</>}>
+      {/* Pauses surface in `problems` above, so the counts render the same in both states; while setup waits, nothing runs. */}
       <div className="dt-stats">
+        {counts && <>
+          {stat(t('work.group.working'), counts.working, { page: 'execution', query: { filter: 'working' } })}
+          {stat(t('work.group.waiting'), counts.waiting, { page: 'execution', query: { filter: 'waiting' } })}
+          {stat(t('work.group.watch'), counts.watch, { page: 'execution', query: { filter: 'watch' } })}
+        </>}
+        {setup?.problem ? stat(t('term.executor'), t('executorWaitingSetup'))
+          : <>{stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}{stat(t('queuedLabel'), data.executor.queued)}</>}
+      </div>
+      <div className="dt-stats">
+        <span className="dt-stat"><span className="dt-stat-label">{t('lastDay')}</span></span>
         {stat(t('flowReceivedLabel'), data.flow.received)}
         {stat(t('flowFilteredLabel'), data.flow.filtered, data.flow.filtered ? { page: 'source' } : undefined)}
         {stat(t('flowJudgedLabel'), data.flow.judged)}
         {stat(t('flowAcceptedLabel'), data.flow.accepted, { page: 'eval', query: { window: '24h' } })}
         {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'source' })}
       </div>
-    </Section>
-    <Section title={t('term.executor')} action={more({ page: 'execution' })}>
-      {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
-      {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
-        {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
-        {stat(t('queuedLabel'), data.executor.queued)}
-        {stat(t('idleLabel'), data.executor.idle)}
-      </div>}
     </Section>
   </>
 }

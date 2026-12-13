@@ -10,8 +10,8 @@ usePanel()
 it('opens the Decisions under Policy from the flow line with their reasons, Decisions that start work first, filterable by kind',
   async () => {
   await mount()
-  await click(all('.dt-stat button')[1]!)
-  expect(tab(zh['tab.eval']).getAttribute('aria-selected')).toBe('true')
+  await click(all('.dt-stat').find(item => item.querySelector('.dt-stat-label')?.textContent === zh.flowAcceptedLabel)!.querySelector('button')!)
+  expect(find(zh['tab.eval'], '.dt-subtab').getAttribute('aria-selected')).toBe('true')
   expect(server.requests.some(request => request.path === 'decisions?limit=30&kind=accept,reopen&window=24h')).toBe(true)
   expect(text()).toContain(zh['reason.explicitRouted'])
   await click(zh.stop)

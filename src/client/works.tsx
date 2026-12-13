@@ -19,7 +19,7 @@ type Step = NonNullable<Row['step']>
 type Event = Detail['events'][number]
 
 /** The step counting down, with how long is left and its hold. */
-function StepLine({ workId, step, onHeld }: { workId: string; step: Step; onHeld: () => Promise<unknown> }) {
+export function StepLine({ workId, step, onHeld }: { workId: string; step: Step; onHeld: () => Promise<unknown> }) {
   const { t, call } = usePanel()
   const hold = useAction(() => call('POST mate/steps/hold', { body: { workId, stepId: step.id } }), { reload: onHeld })
   const left = Math.max(0, Math.round((Date.parse(step.dueAt) - Date.now()) / 1000))
