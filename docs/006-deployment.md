@@ -22,9 +22,9 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 - Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
 - For repository-based workers, a local Git checkout which the prepare command can use to create worktrees. Install `git-lfs` when the checkout uses Git LFS.
-- A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
+- A model provider configured for DeepSeek Harness. Every DSH judgment (DingTalk routing, follow-up, acceptance and the nightly matter review) uses the main Session's current provider, model and reasoning effort, or the profile's default before the main Session's first request; switch the model in the main Session to change them.
 
-Direct Codex deployments evaluate explicit DingTalk candidates in isolated sessions. These use the configured Eval model, or the main Session's current model when the setting is empty. Set `dingTalkIsolatedRouting: false` and reload the deployment to route explicit DingTalk candidates through the main Session again.
+Direct Codex deployments evaluate explicit DingTalk candidates in isolated sessions. These use the main Session's current model. Set `dingTalkIsolatedRouting: false` and reload the deployment to route explicit DingTalk candidates through the main Session again.
 - For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
 
 ## Optional Obsidian memory
@@ -242,8 +242,8 @@ The blocks:
 
 - `source:feishu`: `{"enabled": true, "config": {…}}`. The config has `cli`, `chats` as `[{"chatId": "oc_…", "name": "…", "listen": "mentions"}]` (or `"all"`), `directMessages`, and `otherChats` as `"none"` or `"mentions"`.
 - `policy`: `{"rules": […], "sources": {"feishu": {"allowed": [{"id": "ou_…", "name": "…"}], "syncChat": "oc_…", "admission": {"oc_…": {"unlistedAddressed": "explicit"}}}}}`. An admission row is keyed by chat ID, `other` or `direct`. An unset cell takes its default (see [002 Authorization](002-authorization.md)).
-- `eval`: `mode`, `timeoutSeconds` and `model`.
-- `executor`: `model`, `maxWorkers`, `directory`, `prepare` and `blockedCommands`. The processing pause is a setting of its own, `paused`, which `POST executor/pause` sets.
+- `eval`: `mode`, `timeoutSeconds`, `stepCountdownSeconds`, `followDailySteps` and `followDailyJudgments`.
+- `executor`: `maxWorkers`, `directory`, `prepare` and `blockedCommands`. The processing pause is a setting of its own, `paused`, which `POST executor/pause` sets.
 
 Changing the Feishu CLI runs its setup check first. A failed check returns 400 with details in `setup`. A successful account change can return `restarting: true`. Read a fresh revision after restarting.
 

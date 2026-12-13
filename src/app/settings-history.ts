@@ -8,7 +8,7 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 /** Change codes localized by the web panel as `change.<code>`. */
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
-  | 'mode' | 'timeout' | 'stepCountdown' | 'followDailySteps' | 'followDailyJudgments' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
+  | 'mode' | 'timeout' | 'stepCountdown' | 'followDailySteps' | 'followDailyJudgments' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
   | 'blockedCommands'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
@@ -67,8 +67,6 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (before.eval.stepCountdownSeconds !== after.eval.stepCountdownSeconds) changes.push({ code: 'stepCountdown', from: before.eval.stepCountdownSeconds, to: after.eval.stepCountdownSeconds })
   if (before.eval.followDailySteps !== after.eval.followDailySteps) changes.push({ code: 'followDailySteps', from: before.eval.followDailySteps, to: after.eval.followDailySteps })
   if (before.eval.followDailyJudgments !== after.eval.followDailyJudgments) changes.push({ code: 'followDailyJudgments', from: before.eval.followDailyJudgments, to: after.eval.followDailyJudgments })
-  if (!same(before.eval.model, after.eval.model)) changes.push({ code: 'evalModel' })
-  if (!same(before.executor.model, after.executor.model)) changes.push({ code: 'executorModel' })
   if (before.executor.maxWorkers !== after.executor.maxWorkers) changes.push({ code: 'maxWorkers', from: before.executor.maxWorkers, to: after.executor.maxWorkers })
   if (before.paused !== after.paused) changes.push({ code: after.paused ? 'paused' : 'resumed' })
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })

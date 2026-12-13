@@ -4,7 +4,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { initializeRoleModel } from '../src/app/role-models.ts'
+import { initializeRoleModel, mainSessionModel } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
 async function fixture() {
@@ -62,4 +62,14 @@ it('inherits the host when unset and fails unavailable routes before recording a
   resolve.mockRejectedValueOnce(new Error('unknown provider'))
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+})
+it('reads the main Session\'s latest provider, model and reasoning effort, and nothing before its first request', () => {
+  const header = vi.fn<() => unknown>(() => undefined)
+  const ctx = { agents: new Map([['main', { session: { requestHeader: header } }]]) } as never
+  expect(mainSessionModel(ctx, 'main')).toBeNull()
+  expect(mainSessionModel(ctx, 'missing')).toBeNull()
+  header.mockReturnValue({ config: { provider: 'openscale', model: 'flash', reasoningEffort: 'high', extra: true } })
+  expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'openscale', model: 'flash', reasoningEffort: 'high' })
+  header.mockReturnValue({ config: { provider: 'openscale', model: 'flash' } })
+  expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'openscale', model: 'flash' })
 })

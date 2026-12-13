@@ -83,7 +83,6 @@ export const PolicyConfigSchema = z.object({
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
-  model: RoleModelSchema.nullable().default(null),
   /** How long the operator has to hold a step DSH announced before it is sent. */
   stepCountdownSeconds: z.number().int().min(LIMITS.stepCountdownSeconds.min).max(LIMITS.stepCountdownSeconds.max).default(120),
   /** At most this many steps per piece of work per Beijing day; 0 lets the follow-up only record. */
@@ -93,21 +92,26 @@ export const EvalConfigSchema = z.object({
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
+/** Executor settings: concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
 export const ExecutorConfigSchema = z.object({
-  model: RoleModelSchema.nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
+/** Saved settings once carried a model for the Eval and Executor blocks; every judgment now uses the main Session's model. */
+const withoutModel = (value: unknown) => {
+  if (!value || typeof value !== 'object' || !('model' in value)) return value
+  const { model: _model, ...rest } = value as Record<string, unknown>
+  return rest
+}
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
   policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
-  eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
-  executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
+  eval: z.preprocess(withoutModel, EvalConfigSchema).default(() => EvalConfigSchema.parse({})),
+  executor: z.preprocess(withoutModel, ExecutorConfigSchema).default(() => ExecutorConfigSchema.parse({})),
 }).strict()
 export type Settings = z.infer<typeof SettingsSchema>
 export type SettingsBlock = 'policy' | 'eval' | 'executor' | `source:${string}`

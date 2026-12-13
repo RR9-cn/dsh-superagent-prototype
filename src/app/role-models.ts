@@ -1,8 +1,18 @@
-/** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
+/**
+ * Every DSH judgment uses the main Session's model: this reads it and seeds it onto a new review session without mutating the
+ * global DSH default.
+ */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { RoleModel } from '../policy.ts'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { RoleModelSchema, type RoleModel } from '../policy.ts'
+/** The provider, model and reasoning effort of the main Session's latest request; null before its first, when DSH's default applies. */
+export function mainSessionModel(ctx: Context, masterId: string): RoleModel | null {
+  const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
+  return RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model,
+    ...(config?.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}) }).data ?? null
+}
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {

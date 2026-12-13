@@ -205,7 +205,7 @@ interface Member { name?: string; feishuId?: string; github?: string }
 export function migrateSettings(value: unknown): unknown {
   if (!isObject(value)) return value
   if (!('members' in value || 'allowedChats' in value || 'admission' in value)) return withoutRemovedFields(value)
-  const old = value as { models?: { orchestrator?: unknown; worker?: unknown }; paused?: boolean; allowedChats?: string[]; members?: unknown[];
+  const old = value as { paused?: boolean; allowedChats?: string[]; members?: unknown[];
     allowDirectMessages?: boolean; pollSeconds?: number; maxWorkers?: number; admission?: { mode?: string; chats?: string[]; timeoutSeconds?: number; rules?: unknown[] } }
   const chats = new Map<string, 'mentions' | 'all'>()
   for (const chatId of old.allowedChats ?? []) chats.set(chatId, 'mentions')
@@ -215,9 +215,8 @@ export function migrateSettings(value: unknown): unknown {
   return withoutRemovedFields({
     sources: { feishu: { enabled: true, config: feishu }, github: { enabled: true, config: { pollSeconds: old.pollSeconds ?? 60 } } },
     policy: { ...(old.members ? { members: old.members } : {}), ...(old.admission?.rules ? { rules: old.admission.rules } : {}) },
-    eval: { ...(old.admission?.mode ? { mode: old.admission.mode } : {}), ...(old.admission?.timeoutSeconds ? { timeoutSeconds: old.admission.timeoutSeconds } : {}),
-      model: old.models?.orchestrator ?? null },
-    executor: { model: old.models?.worker ?? null, ...(old.maxWorkers ? { maxWorkers: old.maxWorkers } : {}), paused: old.paused ?? false },
+    eval: { ...(old.admission?.mode ? { mode: old.admission.mode } : {}), ...(old.admission?.timeoutSeconds ? { timeoutSeconds: old.admission.timeoutSeconds } : {}) },
+    executor: { ...(old.maxWorkers ? { maxWorkers: old.maxWorkers } : {}), paused: old.paused ?? false },
   })
 }
 function withoutRemovedFields(value: Stored): Stored {

@@ -15,7 +15,8 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, UserError, key, latestAssignment, ticketStage, type Candidate, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { RoleModelSchema, settingsPolicy } from '../policy.ts'
+import { settingsPolicy } from '../policy.ts'
+import { mainSessionModel } from './role-models.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import { executable, type Deployment, type Machine } from '../deployment.ts'
@@ -251,11 +252,7 @@ export class Runtime extends Service implements SourceHost {
         authorized: ticket => policy().revalidate(ticket.mandate), paused: () => this.paused() || this.closing() })
       const codex = direct ? new CodexExecutor(store, effects, direct, () => runtime.engine,
         ticket => policy().revalidate(ticket.mandate), () => this.paused() || this.closing(), this.lifetime, undefined,
-        input => {
-          const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-          const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
-          return this.reviewAgent.reviewAcceptance(store.settings().eval.model ?? inherited ?? null, input)
-        }, ticket => deliverGmail(ticket, 'review'), () => prompts.current().config) : undefined
+        input => this.reviewAgent.reviewAcceptance(mainSessionModel(ctx, masterId), input), ticket => deliverGmail(ticket, 'review'), () => prompts.current().config) : undefined
       const connection = this.codexConnection = new CodexConnection({ store, roots: machine.codexProjectPaths ?? [],
         mode: direct ? direct.external ? 'external' : 'builtin' : 'off' })
       if (direct) {
@@ -350,10 +347,7 @@ export class Runtime extends Service implements SourceHost {
         remind: ticket => { deliverGmail(ticket, 'reminder'); notify?.(ticket, 'reminder') },
         ...(codex ? { operatorAt: (ticket: Ticket) => codex.operatorActiveAt(ticket.id) } : {}) })
       if (direct && codex) {
-        const reviewModel = () => {
-          const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-          return store.settings().eval.model ?? RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data ?? null
-        }
+        const reviewModel = () => mainSessionModel(ctx, masterId)
         const roots = machine.codexProjectPaths ?? []
         const bindingOf = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
         const turns = (chat: { workspace: string; threadId: string }) => localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true })
@@ -553,13 +547,11 @@ export class Runtime extends Service implements SourceHost {
         const batch = matters.batch(0, cleanup)
         const peerIds = new Set(batch.items.map(matter => matter.id))
         const snapshots = new Map([...cleanup, ...matters.list().filter(matter => peerIds.has(matter.id))].map(matter => [matter.id, matter]))
-        const config = ctx.agents.get(masterId as SessionId)?.session.requestHeader()?.config
-        const inherited = RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model }).data
         const textOf = (source: MatterEvidence) => {
           const trigger = source.triggerId && (store.triggers.get(source.triggerId) ?? store.read.dingTalkPulledMessage(source.triggerId))
           return trigger ? trigger.text.slice(0, 800) : source.content
         }
-        const review = await this.reviewAgent.reviewMatters(store.settings().eval.model ?? inherited ?? null, {
+        const review = await this.reviewAgent.reviewMatters(mainSessionModel(ctx, masterId), {
           ...batch, cleanup: cleanup.map(matter => {
             const ticket = linkedTicket(matter)
             const report = ticket && latestAssignment(ticket)?.report
@@ -724,10 +716,7 @@ export class Runtime extends Service implements SourceHost {
     const { evalId } = candidate
     const live = () => this.engine.candidate(id)?.evalId === evalId && !this.closing() && !this.paused()
     if (!live()) return
-    const master = this.ctx.agents.get(this.masterId as SessionId)?.session.requestHeader()?.config
-    const inherited = RoleModelSchema.safeParse({ provider: master?.provider, model: master?.model,
-      reasoningEffort: master?.reasoningEffort }).data
-    const model = this.store.settings().eval.model ?? inherited ?? null
+    const model = mainSessionModel(this.ctx, this.masterId)
     try {
       await routeIntake({ engine: this.engine, store: this.store, toolHost: this.toolHost, signal: this.lifetime, live, now: () => Date.now(),
         review: input => this.reviewAgent.reviewIntake(model, input), projects: () => this.toolHost.codexProjects!(id), localWorkspace: pluginCheckout(),
