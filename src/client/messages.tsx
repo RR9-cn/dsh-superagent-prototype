@@ -8,7 +8,7 @@ import { usePoll } from './api.ts'
 import { Pill, Tag, type TagTone } from './controls.tsx'
 import { usePanel } from './provider.tsx'
 import type { Route } from './route.ts'
-import { actorName, reasonLabel } from './text.ts'
+import { actorName, reasonLabel, valueLabel } from './text.ts'
 import { Hint, LoadMore, LoadState, When } from './widgets.tsx'
 
 type Item = ApiResponse<'GET messages'>['items'][number]
@@ -30,7 +30,8 @@ function MessageLine({ item }: { item: Item }) {
   const reason = reasonLabel(t, item.reason)
   return <li className="dt-row dt-message">
     <div className="dt-row-main">
-      <div className="dt-row-meta"><span className="dt-mono"><When at={item.at} /></span><strong className="dt-event-actor">{item.senderName ?? actorName(t, item.actor)}</strong>
+      <div className="dt-row-meta"><span className="dt-mono"><When at={item.at} /></span><strong className="dt-event-actor">{item.operator ? item.source === 'dingtalk' ? t('replay.you') : t('messages.youVia', { source: valueLabel(t, 'source', item.source) })
+          : item.senderName ?? actorName(t, item.actor)}</strong>
         {!item.human && <Tag tone="quiet">{t('messages.bot')}</Tag>}</div>
       <div className="dt-row-title">{open ? <button type="button" className="dt-open dt-message-text" onClick={open}>{item.text || t('empty')}</button>
         : <span className="dt-message-text">{item.text || t('empty')}</span>}</div>

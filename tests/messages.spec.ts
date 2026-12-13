@@ -41,4 +41,5 @@ it('says what DSH did with each message, newest first, with counts matching each
   expect(all.items.find(item => item.id === 'filed')).toMatchObject({ via: 'conversation' })
   expect(messageList(host(), 'filtered', 0, 50).items).toEqual([expect.objectContaining({ id: 'filtered', reason: { code: 'notListening' } })])
   expect(messageList(host(), 'filed', 0, 50).items.map(item => item.id)).toEqual(['filed'])
+  expect(all.items.every(item => !item.operator)).toBe(true)
 })

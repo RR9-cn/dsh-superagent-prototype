@@ -6,6 +6,7 @@
 import { threadKey, type Reason, type Trigger } from '../../core/index.ts'
 import { dingTalkMeta } from '../../sources/dingtalk.ts'
 import { attribution } from '../attribution.ts'
+import { operatorChat } from '../dingtalk-notify.ts'
 import { MatterMemory, type Matter } from '../matter-memory.ts'
 import type { MessageResult } from '../api.ts'
 import { snapshot, type ViewHost } from './records.ts'
@@ -53,6 +54,7 @@ export function messageList(host: ViewHost, result: MessageResult, offset: numbe
     if (disposition?.evalId) return { result: 'judging' }
     return { result: 'ignored', ...(disposition?.recordedOnly ? { decision: 'recorded' } : {}) }
   }
+  const { operator } = operatorChat(store)
   const rows = store.read.recentTriggers(0, WINDOW).map(trigger => ({ trigger, ...classify(trigger) }))
   const counts = { all: 0, new: 0, filed: 0, ignored: 0, failed: 0, judging: 0, filtered: 0 } satisfies Record<MessageResult, number>
   // All counts every message but the filtered ones, as its list shows them.
@@ -60,6 +62,7 @@ export function messageList(host: ViewHost, result: MessageResult, offset: numbe
   const shown = rows.filter(row => result === 'all' ? row.result !== 'filtered' : row.result === result)
   const items = shown.slice(offset, offset + limit).map(({ trigger, ...row }) => ({ id: trigger.id, at: trigger.at, source: trigger.source,
     actor: view.actor(trigger.actor, trigger.human), human: trigger.human, text: preview(trigger.text, 240),
+    ...(operator && trigger.actor.id === operator ? { operator: true as const } : {}),
     ...(trigger.threads[0] ? { thread: threadKey(trigger.threads[0]) } : {}), ...(trigger.addressed ? { addressed: trigger.addressed } : {}),
     ...(meta => meta ? { origin: { conversationId: meta.conversationId, messageId: meta.messageId, senderId: meta.senderId } } : {})(dingTalkMeta(trigger.meta)),
     ...row, ...({} as { senderName?: string }) }))
