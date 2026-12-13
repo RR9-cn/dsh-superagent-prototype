@@ -29,7 +29,7 @@ const turn = (minutes: number, id: string, text: string, final: string, length =
   workspace: '/work/relay', role: 'operator', turnId: id, by: 'operator', status: 'completed', endedAt: at(minutes + length), text, final, tools: 2 })
 function zhongzhuan(): EvalCase {
   return { id: 'zhongzhuan', title: '中转站', from: '2026-12-11 10:50:00', to: '2026-12-11 11:40:00', conversations: ['chat'],
-    codex: [{ threadId: 'chat-1', workspace: '/work/relay', role: 'operator' }], operator: { selfChat: 'self', id: 'me' }, builtAt: '',
+    codex: [{ threadId: 'chat-1', workspace: '/work/relay', role: 'operator' }], operator: { selfChat: 'self', id: 'me' }, builtAt: '', labels: [], checks: [],
     signals: [
       message(0, 'want', '老孙，我想把公司那个中转站加到流水线里', 'me'),
       turn(10, 't1', '再试试', `重试后，**制品上传成功了**，生成了 \`Artifacts_1460629:2\`。但 Batch 还没发布，部署主机下载制品时返回 \`403\`。`),
@@ -116,13 +116,17 @@ it('runs every case in turn, saves each result as it goes, and refuses a second 
   await vi.waitFor(() => expect(listRuns(directory)[0]?.status).toBe('done'), { timeout: 20_000 })
   const saved = listRuns(directory)[0]!
   expect(saved).toMatchObject({ id: run.id, code: 'abc123', prompt: 14, model: 'test/model', cases: { zhongzhuan: { status: 'done' } } })
-  expect(runSummary(saved)).toMatchObject({ pass: 7, fail: 0, pending: 1, releasable: true })
-  // Correcting an expectation re-judges the saved run as it is read; what the replay did stays as recorded.
-  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify({ ...spec, expect: [...spec.expect.slice(0, -1), { then: 'no_step' }] }))
+  // The expectations are read as labels on two messages and three case checks, and the run is scored message by message.
   const api = evalApi(directory, runner, {} as never)
+  const scored = api.run(run.id)!
+  expect(scored.cases.zhongzhuan!.score!.messages.filter(message => message.status === 'confirmed').map(message => [message.when, message.fields]))
+    .toEqual([[second(0), { action: 'pass', work: 'pass' }], [second(20), { action: 'pass', work: 'pass', step: 'pass', sent: 'pass' }]])
+  expect(runSummary(scored)).toMatchObject({ messages: { pass: 2, total: 2 }, checks: { pass: 3, fail: 0 }, severe: [], releasable: true })
+  // Correcting the set re-scores the saved run as it is read; what the replay did stays as recorded.
+  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify({ ...spec, expect: [...spec.expect.slice(0, -1), { then: 'no_step' }] }))
   expect(api.run(run.id)!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'no_step' }, verdict: 'fail' })
-  expect(api.overview().runs[0]).toMatchObject({ pass: 7, fail: 1, pending: 0, releasable: false })
-  expect(listRuns(directory)[0]!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'confirm' } })
+  expect(api.overview().runs[0]).toMatchObject({ checks: { fail: 1 }, releasable: false })
+  expect(listRuns(directory)[0]!.cases.zhongzhuan!.judged.map(check => check.expectation.then)).toEqual(['link_chat', 'no_new_chat', 'work_count'])
 })
 
 it('keeps the operator’s first message as their work and a pipeline notice with it, even when the judgment errs', async () => {

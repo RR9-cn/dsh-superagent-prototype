@@ -116,7 +116,7 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   /** Replay evaluation: the overview, cases with their latest run, and runs by ID; replays started are recorded. */
   evals: { overview: ApiResponse<'GET evals'>; cases: Record<string, ApiResponse<'GET evals/cases/:id'>>
-    runs: Record<string, ApiResponse<'GET evals/runs/:id'>>; started: (string[] | undefined)[] }
+    runs: Record<string, ApiResponse<'GET evals/runs/:id'>>; started: (string[] | undefined)[]; drafted: string[] }
 }
 export let server: PanelServer
 
@@ -258,7 +258,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
-    evals: { overview: { cases: [], runs: [], running: null }, cases: {}, runs: {}, started: [] },
+    evals: { overview: { cases: [], runs: [], running: null }, cases: {}, runs: {}, started: [], drafted: [] },
     dingTalk: { listener: { state: 'unavailable' } },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repositoryPath: '/srv/src/widgets', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -322,6 +322,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET evals/cases/:id': { answer: ({ params }) => server.evals.cases[params.id] ?? refuse(404, 'Case not found') },
   'POST evals/cases': { body: true, answer: () => refuse(400, 'Not in the fixture') },
   'POST evals/cases/:id/delete': { answer: () => refuse(404, 'Case not found') },
+  'POST evals/cases/:id/draft': { answer: ({ params }) => { server.evals.drafted.push(params.id); return { added: 1 } } },
   'POST evals/runs': { body: true, answer: ({ body }) => {
     server.evals.started.push((body as { cases?: string[] }).cases)
     return { id: 'run-new' }

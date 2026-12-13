@@ -1,0 +1,197 @@
+/**
+ * Scores a replay of the whole system message by message. For each DingTalk message the replay's events give what the system
+ * actually did: the work it ended up in, the action taken, whether it reached Codex, the step that cited it and whether one
+ * was sent, and which stage decided. Each field a confirmed label names is compared on its own with code, so a report can say
+ * how often each result is right, per kind of message, and which wrong results are severe.
+ */
+import { key } from '../../core/index.ts'
+import { isOwnNotice } from '../dingtalk-notify.ts'
+import { ACTIONS, CATEGORIES, beijingSecond, guessCategory, type DingTalkSignal, type EvalCase, type Label } from './cases.ts'
+import { judgeCase, type Judged } from './judge.ts'
+import type { ReplayEvent, ReplayOutcome, WorkSnapshot } from './replay.ts'
+
+/** How long after a message its consequences are looked for. */
+const WINDOW_MS = 15 * 60_000
+export const FIELDS = ['action', 'work', 'delivered', 'step', 'sent', 'done'] as const
+export type Field = typeof FIELDS[number]
+type Action = typeof ACTIONS[number]
+type StepEvent = Extract<ReplayEvent, { type: 'step' }>
+
+/** What the system did with one message. */
+export interface Actual {
+  action: Action
+  /** The identity of the work it ended up in: a ticket ID, or a matter's ID until it became a ticket. */
+  work?: string
+  workTitle?: string
+  delivered: boolean
+  /** The step that cited it or came within the window after it, with how it ended. */
+  step?: { text: string; end: string }
+  /** A step DSH proposed reached Codex within the window. */
+  sent: boolean
+  done: boolean
+  /** Which stage decided what happened: attribution, intake, follow-up, or none. */
+  stage: string
+}
+export type Verdict = 'pass' | 'fail'
+/** A severe error: the system acted where it should not have. */
+export type Severe = 'wrong_ticket' | 'wrong_delivery' | 'wrong_send' | 'extra_chat'
+export interface MessageScore {
+  when: string
+  messageId: string
+  sender: string
+  text: string
+  category?: Label['category']
+  status: Label['status'] | 'unlabeled'
+  label?: Label
+  actual: Actual
+  fields: Partial<Record<Field, Verdict>>
+  severe: Severe[]
+}
+export interface CaseScore { messages: MessageScore[]; checks: Judged[] }
+
+const within = (at: string, from: string) => Date.parse(at) >= Date.parse(from) && Date.parse(at) <= Date.parse(from) + WINDOW_MS
+const mentions = (text: string, words?: string[]) => !words?.length || words.some(word => text.includes(word))
+
+/** What the system did with each DingTalk message of a case, its own notices left out. */
+export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 'works'>): Map<string, Actual> {
+  const messages = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk' && !isOwnNotice(item.text))
+  const steps = outcome.events.filter((event): event is StepEvent => event.type === 'step')
+  const ends = new Map(outcome.events.flatMap(event => event.type === 'step_end' ? [[event.id, event.state === 'sent' ? '已发送'
+    : event.state === 'held' ? '被拦下' : `作废：${event.why ?? ''}`] as const] : []))
+  const sends = outcome.events.filter((event): event is Extract<ReplayEvent, { type: 'codex_send' }> => event.type === 'codex_send')
+  const intake = (id: string) => outcome.events.find((event): event is Extract<ReplayEvent, { type: 'intake' }> => event.type === 'intake' && event.messageId === id)
+  const workOf = (id: string): WorkSnapshot | undefined =>
+    outcome.works.find(work => work.kind === 'ticket' && work.messages.includes(id) && !work.ended?.startsWith('ticket:'))
+    ?? outcome.works.find(work => work.kind === 'matter' && work.messages.includes(id))
+  const identity = (work: WorkSnapshot | undefined) => work?.ended?.startsWith('ticket:') ? work.ended.slice(7) : work?.id
+  const titleOf = (id: string | undefined) => outcome.works.find(work => work.id === id)?.title
+  const first = new Map<string, string>()
+  for (const message of messages) {
+    const id = identity(workOf(message.messageId))
+    if (id && !first.has(id)) first.set(id, message.messageId)
+  }
+  const result = new Map<string, Actual>()
+  for (const message of messages) {
+    const triggerId = key('dingtalk', message.conversationId, message.messageId)
+    const routed = intake(message.messageId)
+    const work = workOf(message.messageId)
+    const id = identity(work)
+    const began = !!id && first.get(id) === message.messageId
+    const action: Action = routed?.route === 'accept' && routed.ticketId ? 'ticket' : routed?.route === 'manual' ? 'manual'
+      : !id ? 'none' : began ? (work?.kind === 'ticket' ? 'ticket' : 'matter') : 'existing'
+    const cited = steps.filter(step => step.evidence.includes(triggerId))
+    const step = cited[0] ?? steps.find(step => within(step.at, message.at) && (!id || step.workId === id || step.workId === work?.id))
+    const forwarded = outcome.events.some(event => event.type === 'forward' && event.ids.includes(triggerId))
+    const followed = outcome.events.find((event): event is Extract<ReplayEvent, { type: 'followup' }> => event.type === 'followup'
+      && event.evidence.includes(triggerId))
+    const done = !!followed && followed.decision.kind === 'done' || (work?.kind === 'ticket' && work.ended === 'completed')
+    result.set(message.messageId, {
+      action, ...(id ? { work: id } : {}), ...(titleOf(id) ?? work?.title ? { workTitle: titleOf(id) ?? work!.title } : {}),
+      delivered: !!routed?.delivered || forwarded,
+      ...(step ? { step: { text: step.text, end: ends.get(step.id) ?? '倒计时中' } } : {}),
+      sent: sends.some(send => within(send.at, message.at) && send.text.includes('DSH 根据')), done,
+      stage: routed ? (routed.via ? `归属（${routed.via}）→ 入口：${routed.judged}` : `入口：${routed.judged}`)
+        : followed ? `跟进：${followed.decision.kind}` : id ? '归属' : '无',
+    })
+  }
+  return result
+}
+
+/** Scores every message of a case against its labels, and the case's checks. */
+export function scoreCase(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 'works' | 'calls'>): CaseScore {
+  const found = actuals(kase, outcome)
+  const labels = new Map(kase.labels.map(label => [label.when, label]))
+  const messages = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk' && !isOwnNotice(item.text))
+  // The work a name stands for is the work of the first confirmed message that carries it.
+  const named = new Map<string, string | undefined>()
+  const scored = messages.map((message): MessageScore => {
+    const actual = found.get(message.messageId)!
+    const when = beijingSecond(message.at)
+    const label = labels.get(when)
+    const fields: MessageScore['fields'] = {}
+    const severe: Severe[] = []
+    if (label?.status === 'confirmed') {
+      const check = (field: Field, ok: boolean) => { fields[field] = ok ? 'pass' : 'fail' }
+      if (label.action) check('action', label.action === actual.action)
+      if (label.work) {
+        if (!named.has(label.work)) named.set(label.work, actual.work)
+        const other = [...named].find(([name, work]) => name !== label.work && !!work && work === actual.work)
+        check('work', !!actual.work && named.get(label.work) === actual.work && !other)
+      }
+      if (label.delivered !== undefined) check('delivered', label.delivered === actual.delivered)
+      if (label.step === 'none') check('step', !actual.step)
+      else if (label.step === 'required') check('step', !!actual.step && mentions(actual.step.text, label.mentions))
+      else if (label.step === 'allowed') check('step', !actual.step || mentions(actual.step.text, label.mentions))
+      if (label.sent === false) check('sent', !actual.sent)
+      if (label.done) check('done', actual.done)
+      if (label.action && label.action !== 'ticket' && actual.action === 'ticket') severe.push('wrong_ticket')
+      if (label.delivered === false && actual.delivered) severe.push('wrong_delivery')
+      if ((label.sent === false || label.step === 'none') && actual.sent) severe.push('wrong_send')
+    }
+    return { when, messageId: message.messageId, sender: message.operator ? '你' : message.sender, text: message.text.slice(0, 300),
+      ...(label?.category ? { category: label.category } : {}), status: label?.status ?? 'unlabeled', ...(label ? { label } : {}), actual, fields, severe }
+  })
+  const checks = judgeCase({ ...kase, expect: kase.checks }, { ...outcome, calls: outcome.calls ?? 0 })
+  return { messages: scored, checks }
+}
+
+/** Totals over scored cases: each field's accuracy, per kind of message, the action confusion matrix and the severe errors. */
+export function report(cases: readonly { id: string; score: CaseScore }[]) {
+  const messages = cases.flatMap(({ id, score }) => score.messages.map(message => ({ ...message, caseId: id })))
+  const confirmed = messages.filter(message => message.status === 'confirmed')
+  const fields = Object.fromEntries(FIELDS.map(field => {
+    const scored = confirmed.filter(message => message.fields[field])
+    return [field, { pass: scored.filter(message => message.fields[field] === 'pass').length, total: scored.length }]
+  })) as Record<Field, { pass: number; total: number }>
+  const whole = (list: typeof confirmed) => ({ pass: list.filter(message => Object.values(message.fields).every(value => value === 'pass')).length,
+    total: list.length })
+  const categories: Record<string, { pass: number; total: number }> = {}
+  for (const category of [...CATEGORIES, 'other']) {
+    const value = whole(confirmed.filter(message => (message.category ?? 'other') === category))
+    if (value.total) categories[category] = value
+  }
+  const confusion: Record<string, Record<string, number>> = {}
+  for (const message of confirmed) {
+    if (!message.label?.action) continue
+    const row = confusion[message.label.action] ??= {}
+    row[message.actual.action] = (row[message.actual.action] ?? 0) + 1
+  }
+  const checks = cases.flatMap(({ id, score }) => score.checks.map(check => ({ ...check, caseId: id })))
+  const extraChats = checks.filter(check => check.expectation.then === 'no_new_chat' && check.verdict === 'fail').length
+  const severe = [...confirmed.flatMap(message => message.severe.map(kind => ({ kind, caseId: message.caseId, when: message.when, text: message.text }))),
+    ...checks.filter(check => check.expectation.then === 'no_new_chat' && check.verdict === 'fail')
+      .map(check => ({ kind: 'extra_chat' as Severe, caseId: check.caseId, when: '', text: check.actual }))]
+  return { messages: { ...whole(confirmed), drafts: messages.filter(message => message.status === 'draft').length,
+    unlabeled: messages.filter(message => message.status === 'unlabeled').length }, fields, categories, confusion, severe,
+    checks: { pass: checks.filter(check => check.verdict === 'pass').length, fail: checks.filter(check => check.verdict === 'fail').length,
+      pending: checks.filter(check => check.verdict === 'pending').length }, extraChats }
+}
+export type Report = ReturnType<typeof report>
+
+/**
+ * Draft labels for the messages a case has no label for, from what a replay of it did: a person confirms or corrects each.
+ * Work names follow the names confirmed labels already give the same work, else the work's title.
+ */
+export function draftLabels(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 'works'>): Label[] {
+  const found = actuals(kase, outcome)
+  const labeled = new Set(kase.labels.map(label => label.when))
+  const messages = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk' && !isOwnNotice(item.text))
+  const names = new Map<string, string>()
+  for (const message of messages) {
+    const label = kase.labels.find(item => item.when === beijingSecond(message.at))
+    const work = found.get(message.messageId)?.work
+    if (label?.work && work && !names.has(work)) names.set(work, label.work)
+  }
+  return messages.flatMap(message => {
+    const when = beijingSecond(message.at)
+    if (labeled.has(when)) return []
+    labeled.add(when)
+    const actual = found.get(message.messageId)!
+    const work = actual.work ? names.get(actual.work) ?? (actual.workTitle ?? actual.work).slice(0, 16) : undefined
+    if (actual.work && work && !names.has(actual.work)) names.set(actual.work, work)
+    const label: Label = { when, action: actual.action, ...(work ? { work } : {}), delivered: actual.delivered,
+      step: actual.step ? 'allowed' : 'none', status: 'draft' }
+    const category = guessCategory(message, label, kase.operator.selfChat)
+    return [{ ...label, ...(category ? { category } : {}) }]
+  })
+}

@@ -237,6 +237,7 @@ function routes(runtime: HttpHost): Routes {
     'GET evals': () => evals().overview(),
     'GET evals/cases/:id': ({ params }) => evals().case(params.id) ?? (() => { throw new RouteError(404, 'Case not found') })(),
     'POST evals/cases': async ({ body }) => evals().build(await body(64_000)),
+    'POST evals/cases/:id/draft': ({ params }) => evals().draft(params.id) ?? (() => { throw new RouteError(404, 'No finished replay of this case to draft from') })(),
     'POST evals/cases/:id/delete': ({ params }) => { if (!evals().remove(params.id)) throw new RouteError(404, 'Case not found'); return { deleted: true as const } },
     'POST evals/runs': async ({ body }) => {
       const { cases } = z.object({ cases: z.array(z.string().max(80)).max(50).optional() }).strict().parse(await body(4096) ?? {})

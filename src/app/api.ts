@@ -33,6 +33,7 @@ export interface Api {
   'GET evals/cases/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['case']>> }
   'POST evals/cases': { body: unknown; response: Awaited<ReturnType<import('./evals/api.ts').EvalApi['build']>> }
   'POST evals/cases/:id/delete': { response: { deleted: true } }
+  'POST evals/cases/:id/draft': { response: { added: number } }
   'POST evals/runs': { body: { cases?: string[] }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }

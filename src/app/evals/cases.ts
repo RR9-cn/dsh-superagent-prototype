@@ -29,6 +29,36 @@ export const Expectation = z.object({
 }).loose()
 export type Expectation = z.infer<typeof Expectation>
 
+/** What DSH did with a message, the field scored for every labeled message. */
+export const ACTIONS = ['ticket', 'matter', 'existing', 'none', 'manual'] as const
+/** The kinds of message a case holds, so scores can be read per kind as production sends them. */
+export const CATEGORIES = ['request', 'followup', 'operator_out', 'self', 'bot', 'chatter', 'unclear'] as const
+const second = z.string().regex(/^\d{2}:\d{2}:\d{2}$/)
+/**
+ * The expected result of the whole system on one DingTalk message, named by its Beijing time. Each field present is scored
+ * on its own; a field left out is not scored. Only confirmed labels count toward a score; drafts wait for a person.
+ */
+export const Label = z.object({
+  when: second,
+  category: z.enum(CATEGORIES).optional(),
+  /** ticket: started a ticket; matter: began a matter; existing: filed with work already open; none: nothing; manual: handed to a person. */
+  action: z.enum(ACTIONS).optional(),
+  /** A name for the piece of work it belongs to: messages with the same name belong to the same work, different names to different work. */
+  work: z.string().optional(),
+  /** Whether the message itself reaches a ticket's Codex chat. */
+  delivered: z.boolean().optional(),
+  /** none: no step cites it; allowed: a step may, and then mentions one of `mentions`; required: one must. */
+  step: z.enum(['none', 'allowed', 'required']).optional(),
+  mentions: z.array(z.string()).optional(),
+  /** false: no step DSH proposed after it may reach Codex. */
+  sent: z.boolean().optional(),
+  /** It shows the work is finished, so acceptance runs. */
+  done: z.boolean().optional(),
+  why: z.string().optional(),
+  status: z.enum(['draft', 'confirmed']).default('draft'),
+}).loose()
+export type Label = z.infer<typeof Label>
+
 export const CaseSpec = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
   title: z.string(),
@@ -37,7 +67,11 @@ export const CaseSpec = z.object({
   to: z.string(),
   conversations: z.array(z.string()).min(1),
   codex: z.array(z.object({ threadId: z.string(), workspace: z.string(), role: z.enum(['operator', 'dsh']) })).default([]),
+  /** Earlier expectations; read as labels and checks until the spec is saved again. */
   expect: z.array(Expectation).default([]),
+  labels: z.array(Label).default([]),
+  /** Expectations about the whole case, such as how many pieces of work or Codex chats it should have. */
+  checks: z.array(Expectation).default([]),
   note: z.string().optional(),
   /** Where it came from, such as a decision a person said was wrong. */
   origin: z.string().optional(),
@@ -76,6 +110,50 @@ export function evalDirectory(stateDir: string): string {
   return directory
 }
 
+const CASE_CHECKS = new Set(['link_chat', 'no_new_chat', 'no_new_work', 'work_count'])
+/**
+ * A spec written with expectations, read as labels and checks: the expectations about one message become its confirmed label,
+ * and those about the whole case become checks. A spec that already has labels is returned as it is.
+ */
+export function withLabels(spec: CaseSpec, signals: readonly Signal[], selfChat?: string): CaseSpec {
+  if (spec.labels.length || !spec.expect.length) return spec
+  const checks = spec.expect.filter(item => !item.when && CASE_CHECKS.has(item.then) || (!item.when && item.then === 'no_step'))
+  const labels = new Map<string, Label>()
+  for (const item of spec.expect) {
+    if (!item.when || item.then === 'confirm' || item.confirm) continue
+    const label: Label = labels.get(item.when) ?? { when: item.when, status: 'confirmed' }
+    const why = [label.why, item.why].filter(Boolean).join('；')
+    switch (item.then) {
+      case 'start': label.action = 'ticket'; break
+      case 'new_work': label.action ??= 'matter'; break
+      case 'same_work': label.action ??= 'existing'; break
+      case 'delivered': label.delivered = true; break
+      case 'not_delivered': label.delivered = false; break
+      case 'record': case 'no_step': label.step = 'none'; break
+      case 'step_allowed': label.step = 'allowed'; if (item.mentions) label.mentions = item.mentions; break
+      case 'step': label.step = 'required'; if (item.mentions) label.mentions = item.mentions; break
+      case 'not_sent': label.sent = false; break
+      case 'done': label.done = true; break
+      default: break
+    }
+    // Only an expectation about the work itself names it; one about a step or delivery left membership unchecked.
+    if (item.work && ['start', 'new_work', 'same_work'].includes(item.then)) label.work = item.work
+    if (why) label.why = why
+    labels.set(item.when, label)
+  }
+  const message = (when: string) => signals.find((signal): signal is DingTalkSignal => signal.kind === 'dingtalk' && beijingSecond(signal.at) === when)
+  return { ...spec, expect: [], checks, labels: [...labels.values()].map(label => ({ ...label, ...(label.category ? {} : (category => category ? { category } : {})(guessCategory(message(label.when), label, selfChat))) }))
+    .sort((a, b) => a.when.localeCompare(b.when)) }
+}
+
+/** A first guess at a message's kind, for a person to confirm. */
+export function guessCategory(message: DingTalkSignal | undefined, label: Pick<Label, 'action'>, selfChat?: string): Label['category'] {
+  if (!message) return undefined
+  if (message.operator) return message.conversationId === selfChat ? 'self' : 'operator_out'
+  if (/机器人|云效|bot/i.test(message.sender) || message.text.startsWith('[{')) return 'bot'
+  return label.action === 'ticket' ? 'request' : label.action === 'existing' ? 'followup' : label.action === 'manual' ? 'unclear' : 'chatter'
+}
+
 const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8')) as unknown
 const writeJson = (path: string, value: unknown) => writeFileSync(path, `${JSON.stringify(value, null, 1)}\n`, { mode: 0o600 })
 
@@ -86,7 +164,8 @@ export function listCases(directory: string): EvalCase[] {
     const path = join(directory, 'cases', name)
     const built = existsSync(path) ? readJson(path) as Partial<EvalCase> : {}
     // The spec is the person's; the case file only contributes what was read from DingTalk and Codex.
-    return [{ ...spec, operator: built.operator ?? {}, builtAt: built.builtAt ?? '', signals: built.signals ?? [] }]
+    const signals = built.signals ?? []
+    return [{ ...withLabels(spec, signals, built.operator?.selfChat), operator: built.operator ?? {}, builtAt: built.builtAt ?? '', signals }]
   }).sort((a, b) => a.id.localeCompare(b.id))
 }
 export function readCase(directory: string, id: string): EvalCase | undefined { return listCases(directory).find(item => item.id === id) }

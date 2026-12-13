@@ -379,7 +379,10 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
 .dt-hint-inline { color: var(--dsw-alias-label-tertiary); font-size: 12px; }
-.dt-replay-counts { display: inline-flex; gap: 4px; flex-wrap: wrap; vertical-align: middle; }
+.dt-replay-table { width: auto; min-width: 320px; }
+.dt-replay-table td[data-diagonal] { font-weight: 600; }
+.dt-replay-message { padding: 8px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l2); display: flex; flex-direction: column; gap: 4px; }
+.dt-replay-card { margin-top: 4px; padding: 4px 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover); }
 .dt-replay-expect { padding: 6px 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; line-height: 20px; }
 .dt-replay-expect-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .dt-replay-why, .dt-replay-actual { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }

@@ -330,6 +330,7 @@ The app still has a few channel-specific integrations:
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
 | `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |
 | `src/app/evals/judge.ts` | Checks a replay's recorded behaviour against each expectation of its case |
+| `src/app/evals/score.ts` | Scores a replay of the whole system message by message: what it did with each message, each field a confirmed label names, severe errors, the report per result, kind of message and action, and draft labels from a replay |
 | `src/app/evals/runs.ts` | Replay runs: one at a time, each case replayed and judged in turn, saved as it goes |
 | `src/app/evals/api.ts` | The evaluation set, case building, runs and results for the management API |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
@@ -463,6 +464,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/work-followup.spec.ts` | Which messages count for a piece of work, grounded and forgiving judgments, quiet windows and daily limits, the old ticket record, matter updates and folds, finding the operator's chat, and steps proposed only with a chat |
 | `tests/work-steps.spec.ts` | Hold replies, the countdown and its delivery to a Ticket or the operator's chat, holds, the reasons a step is dropped, and waiting for the operator or a running turn |
 | `tests/evals.spec.ts` | A sandbox replay through the live judging code with stand-in model answers, judging right and wrong behaviour, and a saved run |
+| `tests/eval-score.spec.ts` | Per-message scoring: fields a confirmed label names, severe errors, the report's totals and confusion matrix, draft labels, and earlier expectations read as labels and checks |
 | `tests/attribution.spec.ts` | Placing a message by a quote, its conversation, a pasted Codex reply or a shared pipeline name, and what the intake card says about it |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |

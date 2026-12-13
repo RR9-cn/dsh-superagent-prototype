@@ -3,8 +3,9 @@
  * A saved run is judged again against the case's current expectations whenever it is read, so a corrected expectation shows
  * at once and every run compares under the same set; what the replay did is kept as recorded.
  */
-import { buildCase, deleteCase, listCases, readCase, CaseSpec, type CaseReads, type EvalCase } from './cases.ts'
-import { judgeCase } from './judge.ts'
+import { buildCase, deleteCase, listCases, readCase, saveSpec, CaseSpec, type CaseReads, type EvalCase } from './cases.ts'
+import { draftLabels, report, scoreCase } from './score.ts'
+import { isOwnNotice } from '../dingtalk-notify.ts'
 import { listRuns, readRun, runSummary, type EvalRun, type EvalRunner } from './runs.ts'
 
 export interface EvalApi {
@@ -14,28 +15,37 @@ export interface EvalApi {
   remove(id: string): boolean
   start(cases?: string[]): { id: string }
   run(id: string): ReturnType<typeof readRun>
+  /** Fills in draft labels for a case's unlabeled messages from its latest replay; returns how many it added. */
+  draft(id: string): { added: number } | undefined
   stop(): boolean
 }
 
 function caseCard(kase: EvalCase) {
-  const messages = kase.signals.filter(item => item.kind === 'dingtalk')
+  const messages = kase.signals.filter((item): item is Extract<typeof item, { kind: 'dingtalk' }> => item.kind === 'dingtalk' && !isOwnNotice(item.text))
   return { id: kase.id, title: kase.title, from: kase.from, to: kase.to, conversations: kase.conversations.length, chats: kase.codex.length,
-    messages: messages.length, missed: messages.filter(item => item.kind === 'dingtalk' && !item.seenLive).length,
-    turns: kase.signals.length - messages.length, expectations: kase.expect.length,
-    pending: kase.expect.filter(item => item.then === 'confirm' || !!item.confirm).length, builtAt: kase.builtAt }
-}
-function runCard(run: NonNullable<ReturnType<typeof readRun>>) {
-  return { id: run.id, at: run.at, status: run.status, code: run.code, prompt: run.prompt, model: run.model, ...runSummary(run),
-    cases: Object.fromEntries(Object.entries(run.cases).map(([id, entry]) => [id, { status: entry.status, calls: entry.calls,
-      pass: entry.judged.filter(item => item.verdict === 'pass').length, fail: entry.judged.filter(item => item.verdict === 'fail').length,
-      pending: entry.judged.filter(item => item.verdict === 'pending').length, ...(entry.error ? { error: entry.error } : {}) }])) }
+    messages: messages.length, missed: messages.filter(item => !item.seenLive).length, turns: kase.signals.length - kase.signals.filter(item => item.kind === 'dingtalk').length,
+    confirmed: kase.labels.filter(label => label.status === 'confirmed').length, drafts: kase.labels.filter(label => label.status === 'draft').length,
+    unlabeled: Math.max(0, messages.length - kase.labels.length), checks: kase.checks.length, builtAt: kase.builtAt }
 }
 
-/** The run with each finished case judged against `cases`, the current evaluation set. */
+function runCard(run: EvalRun) {
+  const { severe, ...summary } = runSummary(run)
+  return { id: run.id, at: run.at, status: run.status, code: run.code, prompt: run.prompt, model: run.model, ...summary, severe: severe.length,
+    cases: Object.fromEntries(Object.entries(run.cases).map(([id, entry]) => {
+      const messages = entry.score ? report([{ id, score: entry.score }]) : undefined
+      return [id, { status: entry.status, calls: entry.calls, ...(messages ? { pass: messages.messages.pass, total: messages.messages.total,
+        drafts: messages.messages.drafts, severe: messages.severe.length, checksFailed: messages.checks.fail } : {}),
+        ...(entry.error ? { error: entry.error } : {}) }]
+    })) }
+}
+
+/** The run with each finished case scored against `cases`, the current evaluation set. */
 function rejudged(run: EvalRun, cases: ReadonlyMap<string, EvalCase>): EvalRun {
   return { ...run, cases: Object.fromEntries(Object.entries(run.cases).map(([id, entry]) => {
     const kase = cases.get(id)
-    return [id, kase && entry.status === 'done' ? { ...entry, judged: judgeCase(kase, entry) } : entry]
+    if (!kase || entry.status !== 'done') return [id, entry]
+    const score = scoreCase(kase, entry)
+    return [id, { ...entry, judged: score.checks, score }]
   })) }
 }
 
@@ -58,5 +68,14 @@ export function evalApi(directory: string, runner: EvalRunner, reads: CaseReads)
     start: cases => ({ id: runner.start(cases).id }),
     run: id => (run => run && rejudged(run, current()))(readRun(directory, id)),
     stop: () => runner.stop(),
+    draft: id => {
+      const kase = readCase(directory, id)
+      const latest = kase && listRuns(directory).find(run => run.cases[id]?.status === 'done')
+      if (!kase || !latest) return undefined
+      const drafts = draftLabels(kase, latest.cases[id]!)
+      const { operator: _operator, builtAt: _builtAt, signals: _signals, ...spec } = kase
+      saveSpec(directory, { ...spec, expect: [], labels: [...kase.labels, ...drafts].sort((a, b) => a.when.localeCompare(b.when)) })
+      return { added: drafts.length }
+    },
   }
 }

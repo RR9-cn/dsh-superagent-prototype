@@ -186,9 +186,10 @@ it('puts steps about to run first with their hold, and a failing replay as a ban
   server.matters = [{ kind: 'matter', id: 'm1', title: '中转站接入流水线', at: '2026-09-22T00:00:00Z', action: 'act', next: '重试主机部署',
     messages: 3, people: 1, chats: [], group: 'you', step }]
   server.evals.overview = { cases: [], running: null, runs: [{ id: 'r1', at: '2026-09-22T00:00:00Z', status: 'done', code: 'abc1234', prompt: 1,
-    model: 'm', pass: 40, fail: 1, pending: 0, total: 41, calls: 100, failedCases: [], releasable: false, cases: {} }] }
+    model: 'm', messages: { pass: 40, total: 41, drafts: 0, unlabeled: 0 }, severe: 1, checks: { pass: 3, fail: 0, pending: 0 }, extraChats: 0,
+    fields: {} as never, categories: {}, confusion: {}, calls: 100, failedCases: [], releasable: false, cases: {} }] }
   await mount()
-  expect(text()).toContain('回放评估：代码 abc1234 有 1 项未通过，不能上线。')
+  expect(text()).toContain('回放评估：代码 abc1234 有 1 个严重错误或未通过的检查，不能上线。')
   expect(all('.dt-section-title').map(title => title.textContent)[1]).toBe(`${zh['home.now']}1`)
   expect(text()).toContain('原会话里对方说「放开了」')
   await click(find(zh['work.hold']))

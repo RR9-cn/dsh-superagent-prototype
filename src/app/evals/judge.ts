@@ -96,7 +96,8 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
       }
       case 'no_new_chat': {
         // A request the case expects to start opens its own chat; a chat opened for any other message is one too many.
-        const starts = new Set(kase.expect.flatMap(item => item.then === 'start' && item.when ? [messageAt(item.when)?.messageId] : []))
+        const starts = new Set([...kase.expect.flatMap(item => item.then === 'start' && item.when ? [messageAt(item.when)?.messageId] : []),
+          ...(kase.labels ?? []).flatMap(label => label.action === 'ticket' ? [messageAt(label.when)?.messageId] : [])])
         const origin = new Map(outcome.events.flatMap(event => event.type === 'ticket' ? [[event.ticketId, event] as const] : []))
         const extra = outcome.events.flatMap(event => event.type === 'codex_start' && event.newChat
           && !starts.has(origin.get(event.ticketId)?.messageId) ? [origin.get(event.ticketId)?.title ?? event.ticketId] : [])

@@ -68,7 +68,7 @@ function ReplayBanner() {
   const { data } = usePoll(() => call('GET evals').catch(() => undefined), [], 60_000)
   const latest = data?.runs[0]
   if (!latest || latest.status !== 'done' || latest.releasable) return null
-  return <p className="dt-banner dt-danger">{t('home.replayFailed', { code: latest.code, count: latest.fail })}{' '}
+  return <p className="dt-banner dt-danger">{t('home.replayFailed', { code: latest.code, count: latest.severe + latest.checks.fail })}{' '}
     <button type="button" className="dt-textlink" onClick={() => navigate({ page: 'replay', query: { run: latest.id } })}>{t('replay.openRun')}</button></p>
 }
 

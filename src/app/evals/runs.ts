@@ -4,7 +4,8 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { listCases, type EvalCase } from './cases.ts'
-import { judgeCase, summarize, type Judged } from './judge.ts'
+import { judgeCase, type Judged } from './judge.ts'
+import { report, scoreCase, type CaseScore } from './score.ts'
 import type { ReplayEvent, ReplayOutcome, WorkSnapshot } from './replay.ts'
 
 export interface CaseRun {
@@ -13,7 +14,10 @@ export interface CaseRun {
   endedAt?: string
   calls: number
   error?: string
+  /** The case's checks as judged when it ran; messages are scored again on every read. */
   judged: Judged[]
+  /** Each message scored against the case's labels as they are when the run is read. */
+  score?: CaseScore
   events: ReplayEvent[]
   works: WorkSnapshot[]
 }
@@ -48,13 +52,16 @@ export function readRun(directory: string, id: string): EvalRun | undefined {
   return existsSync(path(directory, id)) ? JSON.parse(readFileSync(path(directory, id), 'utf8')) as EvalRun : undefined
 }
 
-/** A run's totals; expectations still awaiting confirmation do not decide whether it can be released. */
+/**
+ * A run's report over its scored cases, and whether it can ship: every case replayed, no severe error and no failing check.
+ * Drafts and unlabeled messages are not scored, so they never decide a release.
+ */
 export function runSummary(run: EvalRun) {
-  const judged = Object.values(run.cases).flatMap(item => item.judged)
-  const totals = summarize(judged)
+  const scored = Object.entries(run.cases).flatMap(([id, entry]) => entry.score ? [{ id, score: entry.score }] : [])
+  const totals = report(scored)
   return { ...totals, calls: Object.values(run.cases).reduce((n, item) => n + item.calls, 0),
     failedCases: Object.entries(run.cases).filter(([, item]) => item.status === 'failed').map(([id]) => id),
-    releasable: run.status === 'done' && totals.fail === 0 && Object.values(run.cases).every(item => item.status === 'done') }
+    releasable: run.status === 'done' && Object.values(run.cases).every(item => item.status === 'done') && !totals.severe.length && !totals.checks.fail }
 }
 
 /** Runs replays one at a time in the background; a run is saved after every case, so a restart loses at most the current case. */
@@ -89,7 +96,7 @@ export class EvalRunner {
           save(this.host.directory, run)
           const outcome = await this.host.replay(kase, signal)
           Object.assign(entry, { status: outcome.error ? 'failed' : 'done', endedAt: new Date().toISOString(), calls: outcome.calls,
-            events: outcome.events, works: outcome.works, judged: judgeCase(kase, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
+            events: outcome.events, works: outcome.works, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
           save(this.host.directory, run)
         }
         run.status = signal.aborted ? 'stopped' : 'done'
