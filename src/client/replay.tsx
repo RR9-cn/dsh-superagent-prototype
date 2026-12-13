@@ -87,7 +87,7 @@ function ReplayHome() {
               <span className="dt-mono">{kase.from} – {kase.to.slice(-8)}</span>
               <span>{t('replay.caseLabels', { messages: kase.messages, confirmed: kase.confirmed })}</span>
               {kase.drafts + kase.unlabeled > 0 && <Tag tone="warning">{t('replay.toLabel', { count: kase.drafts + kase.unlabeled })}</Tag>}
-              {result?.total !== undefined && <Ratio value={{ pass: result.pass!, total: result.total }} />}
+              {!!result?.total && <Ratio value={{ pass: result.pass!, total: result.total }} />}
               {!!result?.severe && <Tag tone="danger">{t('replay.severeCount', { count: result.severe })}</Tag>}
               {!!result?.checksFailed && <Tag tone="danger">{t('replay.checksFailed', { count: result.checksFailed })}</Tag>}
               {result && result.status !== 'done' && <Tag tone={result.status === 'failed' ? 'danger' : 'quiet'}>{t(`replay.caseStatus.${result.status}`)}</Tag>}
