@@ -86,6 +86,23 @@ it('replays a case in a sandbox with the live judging code and records what it w
   expect(summarize(judged)).toEqual({ pass: 7, fail: 0, pending: 1, total: 8 })
 })
 
+it('replays recorded intake and follow decisions without invoking a model and rejects a mismatched receipt',async()=>{
+  const kase=zhongzhuan()
+  const recorded=await replayCase(host(),kase)
+  expect(recorded.error).toBeUndefined()
+  expect(recorded.recordedDecisions?.length).toBeGreaterThan(0)
+  const unavailable=vi.fn(async()=>{throw new Error('unexpected model call')})
+  const replay=await replayCase(host({intake:unavailable,follow:unavailable}),{...kase,recordedDecisions:recorded.recordedDecisions})
+  expect(replay.error).toBeUndefined()
+  expect(replay.calls).toBe(0)
+  expect(replay.works).toEqual(recorded.works)
+  expect(unavailable).not.toHaveBeenCalled()
+  const mismatched=await replayCase(host({intake:unavailable,follow:unavailable}),{...kase,
+    recordedDecisions:recorded.recordedDecisions!.map((entry,index)=>index===0?{...entry,fingerprint:'wrong'}:entry)})
+  expect(mismatched.error || mismatched.events.some(e=>e.type==='error')).toBeTruthy()
+  expect(unavailable).not.toHaveBeenCalled()
+})
+
 it('fails the expectations a wrong judgment breaks, with what actually happened', async () => {
   const kase = zhongzhuan()
   let created = 0
@@ -308,4 +325,25 @@ it('混剪 11:00 到 12:10 按轮次回流，部分进展不会消除编号问�
   expect(snapshots.filter(s=>s.at<=at(57)).at(-1)).toMatchObject({question:'请提供商户编号',following:false})
   expect(snapshots.filter(s=>s.at<=at(62)).at(-1)).toMatchObject({question:'请提供商户编号',following:true})
   expect(snapshots.at(-1)).toMatchObject({progress:'编号成为唯一阻塞',following:false})
+})
+
+
+it('uses the recorded Codex review disposition for related progress',async()=>{
+  const kase=zhongzhuan()
+  const chat={threadId:'chat-1',workspace:'/work/relay',role:'dsh' as const}
+  kase.codex=[chat]
+  const dispatch={...turn(5,'dispatch','', 'DSH_QUESTION {"question":"测试编号？"}'),...chat,kind:'codex' as const,by:'dsh'}
+  const related={...turn(10,'related','继续测试','已定位缺项'),...chat,kind:'codex' as const,revision:'revision-a'}
+  const unrelated={...turn(11,'unrelated','别的工作','无关成功'),...chat,kind:'codex' as const,revision:'revision-b'}
+  kase.signals=[{...message(4,'request','请验证测试编号') as DingTalkSignal,addressed:'mention'},dispatch as Signal,related as Signal,unrelated as Signal]
+  kase.codexReviews=[{id:'receipt',threadId:'chat-1',at:Date.parse(at(24)),batch:[{id:'related',revision:'revision-a'},{id:'unrelated',revision:'revision-b'}],
+    selected:['related'],decision:{outcome:'uncertain',reason:'需要继续核对',checks:[]}}]
+  const outcome=await replayCase(host({
+    projects:async()=>[{path:'/work/relay',label:'relay'}],
+    intake:async input=>!(input as {workspaces:unknown}).workspaces?{kind:'find_workspace',search_terms:['relay']}:
+      {kind:'accept',title:'验证测试编号',codex_workspace:'/work/relay',acknowledgement:'我来核对'},
+  }),kase)
+  expect(outcome.error).toBeUndefined()
+  expect(outcome.timeline?.at(-1)?.progress).toBe('已定位缺项')
+  expect(outcome.timeline?.some(item=>item.progress==='无关成功')).toBe(false)
 })

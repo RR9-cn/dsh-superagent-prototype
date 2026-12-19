@@ -25,6 +25,8 @@ export function operatorBatch(candidates: ThreadTurn[], cursor?: string) {
 export function selectOperatorTurns(batch: ReturnType<typeof operatorBatch>, input: AcceptanceRequest, decision: AcceptanceDecision) {
   const ids = decision.relatedTurnIds
   if (!ids || new Set(ids).size !== ids.length || ids.some(id=>!batch.turns.some(turn=>turn.id===id))) return
+  const discovery=decision.discoveryTurnIds??[]
+  if (new Set(discovery).size!==discovery.length || discovery.some(id=>ids.includes(id)||!batch.turns.some(turn=>turn.id===id))) return
   const selected = batch.turns.filter(turn=>ids.includes(turn.id))
   const allowed = batch.input.operator.filter(turn=>ids.includes(turn.id))
   const latestEvidenceIds = allowed.at(-1)?.evidenceIds ?? []
@@ -33,5 +35,5 @@ export function selectOperatorTurns(batch: ReturnType<typeof operatorBatch>, inp
   const result = !selected.length || batch.input.more || !latestEvidenceIds.length
     ? {outcome:'uncertain' as const,reason:'本批仅记录关联进展。',checks:[]}
     : validatedAcceptance({...input,evidence,latestEvidenceIds},decision)
-  return {selected,decision:result}
+  return {...(discovery.length?{discovery}:{}),selected,decision:result}
 }

@@ -108,7 +108,7 @@ it('shows local collection facts and keeps connection checks and readback separa
   expect(text()).toContain('未启用')
   expect(document.querySelector('.dt-collection-volume i')?.getAttribute('title')).toContain('17')
   await click(zh['collection.source.codex'])
-  expect(text()).toContain(zh['collection.consumerCollected'])
+  expect(text()).toContain(zh['collection.codex.legacy'])
   await click(zh['collection.source.superagent'])
   expect(text()).toContain(zh['collection.consumerReconcile'])
   await click(zh['collection.source.jenkins'])
@@ -268,4 +268,20 @@ it('shows shadow consumption, the authorized scope, backlog, comparisons and mes
   expect(next).toBeDefined()
   await click(next!)
   expect(server.requests.some(request => request.path.includes('consumptionOffset=30'))).toBe(true)
+})
+
+it('uses the shared metrics grid for live Codex consumption even before the first subscription', async () => {
+  server.collection.codexConsumption = {
+    mode: 'live', available: true, discovery: 'off', discoveryCounts: [], recent: [],
+    subscriptions: 0, threads: 0, candidates: 0, turns: 0, adopted: 0, excluded: 0,
+    failed: 0, gaps: 0, unavailable: 0, delegations: 0, last: 0,
+  }
+  await mount()
+  await click(zh['tab.collection'])
+  await click(zh['collection.source.codex'])
+  expect(text()).toContain(zh['collection.codex.empty'])
+  const card = document.querySelector('.dt-collection-consumer-card')!
+  expect(card.querySelectorAll(':scope > .dt-collection-metrics dd')).toHaveLength(4)
+  expect(card.querySelector('details')?.open).toBe(false)
+  expect(card.querySelector('details .dt-collection-metrics')?.textContent).toContain(zh['collection.codex.turns'])
 })

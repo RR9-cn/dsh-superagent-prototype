@@ -8,7 +8,8 @@ import { originalRollout, within } from '../../executor/codex-history.ts'
 import { loadVendor } from '../../executor/codex-desktop-client.ts'
 import { decodeDelegation, delegationVersion, previousDelegationVersion, ownsSession, type DelegationContext, type Evidence } from './codex-delegation.ts'
 import { putEvidence } from './codex-evidence.ts'
-import { turnOrigin } from '../../executor/codex-thread-log.ts'
+import { acceptanceEvidence, type AcceptanceEvidence } from '../../executor/codex-acceptance.ts'
+import { turnOrigin, localCodexThreadTurns, type ThreadTurn } from '../../executor/codex-thread-log.ts'
 import { redactSecrets } from '../../infra/text.ts'
 import { key } from '../../core/index.ts'
 import { canonical, readableDirectory, CodexScopeConflict, day, type CollectedRecord, type CollectionStore } from './store.ts'
@@ -36,6 +37,7 @@ interface Cursor {
   partition?: string
   upper?: number
   done?: boolean
+  turnSchema?: number
 }
 export function codexCollectionRoots(paths: readonly string[]) {
   return [...new Set(paths.flatMap(path => {
@@ -114,6 +116,38 @@ export class CodexCollection {
     if (canonical(this.home) !== home) return
     const principal = key('codex', home, codexFileId(identity), hostname(), verified ? account.fingerprint! : 'unverified')
     return { home, principal, verified, partition: key(principal, delegationVersion) }
+  }
+  async verifiedThread(workspace: string, threadId: string, principal: string) {
+    const context = await this.delegationPartition()
+    if (!context?.verified || context.principal !== principal || canonical(workspace) !== workspace ||
+      !readableDirectory(workspace) || !this.roots().some(root => within(root, workspace))) return
+    const cursor = this.journal.cursor<Cursor>(key('codex-rollout', context.home, threadId))
+    if (!cursor || cursor.scope !== key(workspace) ||
+      this.journal.cursor<string>(key('codex-evidence-account', context.home, threadId, cursor.file)) !== principal) return
+    const row = codexIndexRows(context.home, 0).find(row => row.id === threadId)
+    if (!row || typeof row.cwd !== 'string' || canonical(row.cwd) !== workspace || typeof row.rollout_path !== 'string') return
+    const file = await originalRollout(context.home, { id: threadId, cwd: row.cwd, rollout_path: row.rollout_path })
+    if (!file || !within(join(context.home, 'sessions'), file)) return
+    const metadata = await fileStat(file).catch(() => undefined)
+    if (!metadata?.isFile() || codexFileId(metadata) !== cursor.file) return
+    return { ...context, file:cursor.file, size:metadata.size, mtime:metadata.mtimeMs }
+  }
+  private evidenceCache=new Map<string,{version:string;at:number;turns:(Omit<ThreadTurn,'items'> & { evidence:AcceptanceEvidence[] })[]|undefined}>()
+  async evidenceTurns(workspace: string, threadId: string, principal: string) {
+    const access=await this.verifiedThread(workspace,threadId,principal)
+    if (!access) return
+    const version=key(access.file,String(access.size),String(access.mtime))
+    const id=key(principal,workspace,threadId)
+    const cached=this.evidenceCache.get(id)
+    if (cached?.version===version && Date.now()-cached.at<30_000) return cached.turns
+    const native = await localCodexThreadTurns(workspace, threadId, this.signal, { codexHome: this.home })
+    const turns=native?.map(({items,...turn})=>({...turn,text:turn.text&&redactSecrets(turn.text),
+      final:turn.final&&redactSecrets(turn.final),evidence:acceptanceEvidence(items,200)}))
+    const fresh=await this.verifiedThread(workspace,threadId,principal)
+    if (!fresh || key(fresh.file,String(fresh.size),String(fresh.mtime))!==version) return
+    if (this.evidenceCache.size>=16) this.evidenceCache.delete(this.evidenceCache.keys().next().value!)
+    if (turns && JSON.stringify(turns).length<2*1024*1024) this.evidenceCache.set(id,{version,at:Date.now(),turns})
+    return turns
   }
   roots() { return codexCollectionRoots(this.paths) }
   enabled() { return this.paths.length > 0 }
@@ -297,7 +331,13 @@ export class CodexCollection {
         await local(handle.read(tail, 0, tail.length, resume - tail.length))
         if (key(tail.toString('base64')) === previous.tail || tail.toString('base64') === (previous.tail ?? '')) cursor = previous
       }
-      const reset = !backfill && !!previous && previous !== cursor && previous.file === fileId &&
+      // Replay an existing, previously verified rollout once to materialize terminal text and account-tagged facts.
+      // An unbound or differently bound historical file is never retrospectively assigned to the current account.
+      const upgrading = !backfill && previous?.file === fileId && previous.turnSchema !== 1 &&
+        context?.verified && bound === context.principal && previous.scope === key(workspace)
+      if (upgrading) cursor = { offset: 0, file: fileId, scope: key(workspace) }
+      if (!backfill && (upgrading || !previous || previous.turnSchema === 1)) cursor.turnSchema = 1
+      const reset = !backfill && !upgrading && !!previous && previous !== cursor && previous.file === fileId &&
         (!previous.scope || previous.scope === key(workspace))
       const initial = cursor.skipTo ?? cursor.offset
       const limit = backfill ? cursor.upper ?? stat.size : stat.size
@@ -423,8 +463,8 @@ export class CodexCollection {
         cursor.scope = key(workspace)
         this.journal.store.atomic(() => {
           for (const record of items.values()) {
-            const previous = this.journal.latest('codex', this.account, record.id, workspace)
-            added += +this.journal.put('codex', this.account, reconcile(previous, record), workspace, record.at < now - 15_000, now)
+            const priorRecord = this.journal.latest('codex', this.account, record.id, workspace)
+            added += +this.journal.put('codex', this.account, reconcile(priorRecord, { ...record, detail: { ...record.detail, rolloutIdentity:fileId, principal: context?.verified && partition && cursor.delegation?.owns && (!bound ? !previous : bound === context.principal) && (!priorRecord?.detail?.principal || priorRecord.detail.principal === context.principal) ? context.principal : priorRecord?.detail?.principal } }), workspace, record.at < now - 15_000, now)
           }
           for (const gap of gaps) {
             const identity = gapKey(name, fileId, gap.from, gap.to)
@@ -440,7 +480,7 @@ export class CodexCollection {
                 this.journal.save(key('codex-delegation-backfill', partition, thread, workspace), null)
               }
               // Even when a rollout yields no evidence, its bytes keep their original account context.
-              if (!latest && cursor.delegation?.owns) this.journal.save(accountBinding, context.principal)
+              if (!latest && cursor.delegation?.owns && (!previous || backfill || previous.delegation?.owns)) this.journal.save(accountBinding, context.principal)
               putEvidence(this.journal, partition, thread, workspace, fileId, facts, now)
               for (const gap of explanations) {
                 if (this.journal.cursor<Gap>(gap)?.reason === 'unknown') this.journal.save('explained:' + gap, { partition })
@@ -514,7 +554,7 @@ function decodeLine(row: any, line: Buffer, cursor: Cursor, thread: string): (Co
   let identityConflict: boolean | undefined, messageOrigin: string | undefined
   let kind: string, text: string | undefined, direction: CollectedRecord['direction']
   let parts: { type: 'text' | 'unknown'; text?: string }[] | undefined
-  let partial: boolean | undefined, unsupported: boolean | undefined
+  let partial: boolean | undefined, unsupported: boolean | undefined, evidenceFingerprint: string | undefined
   if (row.type === 'event_msg' && starts.has(payload.type)) {
     kind = 'turn-started'
     cursor.ended = false
@@ -524,9 +564,12 @@ function decodeLine(row: any, line: Buffer, cursor: Cursor, thread: string): (Co
     cursor.origin = turnOrigin(trigger)
     cursor.ambiguous = turnIds.some(id => id !== turn) ||
       [payload.turn_trigger, metadata?.turn_trigger].some(value => typeof value === 'string' && value !== trigger)
+    identityConflict=cursor.ambiguous || undefined
+    partial=identityConflict
     cursor.inputItems = undefined
   } else if (row.type === 'event_msg' && (ends.has(payload.type) || interrupted.has(payload.type))) {
     kind = ends.has(payload.type) ? 'turn-completed' : 'turn-interrupted'
+    if (typeof payload.last_agent_message === 'string') text = redactSecrets(payload.last_agent_message)
     if (!turnIds.length || (cursor.turn && turnIds.includes(cursor.turn))) {
       cursor.ended = true
       cursor.inputItems = undefined
@@ -563,6 +606,12 @@ function decodeLine(row: any, line: Buffer, cursor: Cursor, thread: string): (Co
       : [...(text ? [{ type: 'text' as const, text }] : []), ...(unsupported ? [{ type: 'unknown' as const }] : [])]
     kind = payload.role === 'user' ? 'user-message' : 'assistant-message'
     direction = payload.role === 'user' ? 'in' : 'out'
+  } else if (row.type === 'event_msg' && payload.type === 'item_completed' &&
+    ['CommandExecution','McpToolCall'].includes(payload.item?.type)) {
+    const evidence = acceptanceEvidence([payload.item])[0]
+    if (!evidence) return
+    kind = 'turn-evidence'
+    evidenceFingerprint = key(JSON.stringify(evidence))
   } else if (row.type === 'event_msg' && (payload.type === 'user_message' ||
     (payload.type === 'item_completed' && payload.item?.type === 'UserMessage'))) {
     // item.id and client_id belong to other namespaces. Only an explicit response reference can bridge them.
@@ -580,10 +629,10 @@ function decodeLine(row: any, line: Buffer, cursor: Cursor, thread: string): (Co
   } else if (['event_msg', 'response_item'].includes(row.type)) return
   else throw new Error('Unknown Codex rollout record')
   const turn = turnIds[0] ?? cursor.turn
-  const nativeId = typeof payload.id === 'string' ? payload.id : typeof payload.call_id === 'string' ? payload.call_id : undefined
+  const nativeId = kind === 'turn-evidence' && typeof payload.item?.id === 'string' ? payload.item.id : typeof payload.id === 'string' ? payload.id : typeof payload.call_id === 'string' ? payload.call_id : undefined
   const identity = nativeId ?? createHash('sha256').update(line).digest('hex')
   const legacyTurn = typeof payload.turn_id === 'string' ? payload.turn_id : cursor.turn
   const legacyId = legacyTurn !== turn ? key(thread, legacyTurn ?? '', kind, identity) : undefined
   return { legacyId, messageOrigin, id: key(thread, turn ?? '', kind, identity), at, kind, direction, text, partial, group: thread,
-    detail: { thread, turn, nativeId, parts, unsupported, identityConflict } }
+    detail: { thread, turn, nativeId, parts, unsupported, identityConflict, evidenceFingerprint } }
 }

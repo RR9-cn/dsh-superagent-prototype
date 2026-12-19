@@ -82,6 +82,18 @@ export class CollectionStore {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
+  private codexEvidenceListeners=new Set<(threadId:string)=>void>()
+  subscribeCodexEvidence(listener:(threadId:string)=>void) {
+    this.codexEvidenceListeners.add(listener)
+    return ()=>{this.codexEvidenceListeners.delete(listener)}
+  }
+  notifyCodexEvidence(threadIds:readonly string[]) {
+    this.store.afterCommit(()=>{
+      for (const thread of new Set(threadIds)) for (const listener of this.codexEvidenceListeners) {
+        try {listener(thread)} catch {/* Collection is independent of consumers. */}
+      }
+    })
+  }
   private verifiedScopes = new Map<string, boolean>()
   constructor(readonly store: Store) {
     store.db.exec(`
@@ -212,6 +224,24 @@ export class CollectionStore {
     })
     return { filter: clauses.length ? `(${clauses.join(' OR ')}) AND (source!='codex' OR collection_within(scope,?))` : '0',
       args: clauses.length ? [...args, JSON.stringify(roots)] : args }
+  }
+  codexThreads(account: string, principal: string, roots: string[], from: number, to: number) {
+    const { filter,args } = this.access({codex:account},roots,'codex')
+    return this.store.db.prepare(`SELECT scope,value ->> '$.group' thread,max(at) at FROM collection_record
+      WHERE ${filter} AND value ->> '$.detail.principal'=? AND at>=? AND at<? AND thread IS NOT NULL
+      GROUP BY scope,thread ORDER BY at DESC LIMIT 100`).all(...args,principal,from,to)
+      .map(row => ({workspace:String(row.scope),threadId:String(row.thread),at:Number(row.at)}))
+  }
+  codexChanges(account: string, principal: string, roots: string[], after: number, through: number, limit: number, thread?: string) {
+    const { filter, args } = this.access({ codex: account }, roots, 'codex')
+    const rows = this.store.db.prepare(`SELECT seq,scope,added,recovered,value FROM collection_record
+      WHERE ${filter} AND value ->> '$.detail.principal'=? AND seq>? AND seq<=?
+      ${thread === undefined ? '' : "AND value ->> '$.group'=?"} ORDER BY seq LIMIT ?`)
+      .all(...args, principal, after, through, ...(thread === undefined ? [] : [thread]), limit + 1)
+    const items = rows.slice(0,limit).map(row => ({ seq: Number(row.seq), scope: String(row.scope), added: Number(row.added),
+      recovered: !!row.recovered, record: JSON.parse(String(row.value)) as CollectedRecord }))
+    const more = rows.length > limit
+    return { items, more, next: more ? items.at(-1)!.seq : through }
   }
   dingTalkPage(accounts: CollectionAccounts, group: string | undefined, after: number, through: number, limit: number, latestOnly = false) {
     const { filter, args } = this.access(accounts, [], 'dingtalk')

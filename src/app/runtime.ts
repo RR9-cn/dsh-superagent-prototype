@@ -1,3 +1,4 @@
+import { CodexConsumer } from './codex-consumer.ts'
 import { DiscoveryConsumer } from './discovery-consumer.ts'
 import type { DingTalkMessage } from '../sources/dingtalk.ts'
 /** Application composition root and lifecycle manager for dsh-superagent. */
@@ -34,7 +35,7 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
-import { localCodexActivity, type CodexActivity } from '../executor/codex-activity.ts'
+import { type CodexActivity } from '../executor/codex-activity.ts'
 import { dingTalkRoutingContext, DINGTALK_CONTEXT_LIMIT } from '../sources/dingtalk-context.ts'
 import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
@@ -68,7 +69,6 @@ import { ticketReminders } from './ticket-reminders.ts'
 import { FollowConsumer } from './follow-consumer.ts'
 import { followWork, forwardTo } from './work-followup.ts'
 import { announcedSteps, currentStep, holdRequest, holdStep, workSteps } from './work-steps.ts'
-import { localCodexThreadTurns } from '../executor/codex-thread-log.ts'
 import { evalDirectory } from './evals/cases.ts'
 import { routeIntake } from './intake-route.ts'
 import type { RecentChat } from './attribution.ts'
@@ -212,7 +212,7 @@ export class Runtime extends Service implements SourceHost {
         const from = Date.parse(`${day}T00:00:00+08:00`)
         if (!Number.isFinite(from)) throw new Error('Invalid Beijing date')
         const to = from + 86_400_000
-        const activities = await localCodexActivity([], this.lifetime, Date.now(), undefined, true, { from, to })
+        const activities = await this.collection?.codexActivities(from,to) ?? []
         this.lifetime.throwIfAborted()
         if (this.paused() || this.closing()) throw new Error('DSH is paused')
         return { scanned: activities.length, queued: observeCodexMatters(activities, true) }
@@ -388,7 +388,7 @@ export class Runtime extends Service implements SourceHost {
         const reviewModel = () => mainSessionModel(ctx, masterId)
         const roots = machine.codexProjectPaths ?? []
         const bindingOf = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
-        const turns = (chat: { workspace: string; threadId: string }) => !codex.accepts(chat.workspace) ? Promise.resolve(undefined) : localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true })
+        const turns = (chat: { workspace: string; threadId: string }) => !codex.accepts(chat.workspace) ? Promise.resolve(undefined) : this.collection?.codexBusinessTurns(chat.workspace,chat.threadId) ?? Promise.resolve(undefined)
         const propose = workSteps({ store, effects, engine, authorized, collectionValid: step =>
           !!step.collectionProof && !!this.followConsumer?.stepValid(step.workId, step.collectionProof),
           collectionReceiptAllowed: step => !!step.collectionProof && !!this.followConsumer?.receiptAllowed(step.collectionProof), paused: () => this.paused() || this.closing(), turns,
@@ -415,7 +415,7 @@ export class Runtime extends Service implements SourceHost {
             const row = bindingOf.get(ticket.id) as { workspace?: unknown; thread?: unknown } | undefined
             return typeof row?.workspace === 'string' && typeof row.thread === 'string' ? { workspace: row.workspace, threadId: row.thread } : undefined
           },
-          ...(roots.length ? { activities: () => localCodexActivity(roots, this.lifetime, Date.now(), undefined, true) } : {}) })
+          ...(roots.length ? { activities: () => this.collection?.codexActivities() ?? Promise.resolve([]) } : {}) })
         const directory = evalDirectory(machine.stateDir)
         const runner = new EvalRunner({ directory, lifetime: this.lifetime,
           version: () => ({ code: codeVersion(join(dirname(fileURLToPath(import.meta.url)), '..')), prompt: prompts.current().revision,
@@ -443,7 +443,8 @@ export class Runtime extends Service implements SourceHost {
             const { operator: id, selfChat } = operatorChat(store)
             return { id, selfChat }
           },
-          turns: (workspace, threadId, since) => localCodexThreadTurns(workspace, threadId, this.lifetime, { since }),
+          turns: (workspace, threadId, since) => this.collection?.codexBusinessTurns(workspace,threadId,since) ?? Promise.resolve(undefined),
+          codexReviews:(workspace,threadId,from,to)=>this.collection?.recordedCodexReviews(workspace,threadId,from,to)??Promise.resolve([]),
         })
       }
       if (direct) gmailReplies({ stateDir: machine.stateDir, store, effects, authorized, lifetime: this.lifetime,
@@ -548,7 +549,7 @@ export class Runtime extends Service implements SourceHost {
         ...(memory ? { memory } : {}),
         matters, syncTicketMatter, advanceMatter,
         ...(codexMemoryRoots?.length ? { codexMemory: async (signal: AbortSignal) => ({
-          activities: await localCodexActivity(codexMemoryRoots, AbortSignal.any([this.lifetime, signal])),
+          activities: await this.collection?.codexActivities() ?? [],
         }) } : {}),
         ...(memory && direct && machine.dingTalkMemoryPull !== false ? {
           decideMemory: (ticketId: string, evidenceId: string, action: 'continue' | 'close') => store.atomic(() => {
@@ -571,10 +572,25 @@ export class Runtime extends Service implements SourceHost {
         jenkins: new JenkinsCollection(journal, machine.collectionEnabled === false ? undefined : (machine.jenkins ?? machine.jenkinsCollection), this.lifetime,
           undefined, undefined, machine.codexProjectPaths?.length ? machine.codexProjectPaths : [joinPath(homedir(), 'coding'), joinPath(homedir(), '.codex', 'worktrees')]),
       }, this.lifetime, () => this.listenerStatus(), Date.now, machine.collectionEnabled !== false)
-      if (codex && machine.collectionEnabled !== false) this.disposers.push(journal.subscribe(hint => {
+      this.collection.codexTicketAuthorized=authorized
+      const hasLiveCodex=journal.cursor<boolean>('codex-live-owner-v1')===true
+      if (codex && hasLiveCodex && (machine.codexConsumptionMode==='legacy' || machine.codexConsumptionMode==='shadow'))
+        throw new Error('Codex live ownership requires a fresh isolated store for legacy or shadow comparison')
+      if (codex && machine.collectionEnabled !== false && machine.codexConsumptionMode === 'legacy') this.disposers.push(journal.subscribe(hint => {
         if (hint.source === 'codex' && !this.closing() && !this.paused())
           effects.enqueue('codex-operator-watch','scan',{})
       }))
+      if (codex && machine.codexConsumptionMode !== 'legacy') {
+        const consumer = new CodexConsumer(journal, this.collection, effects, () => this.paused() || this.closing(), authorized,
+          machine.codexConsumptionMode === 'shadow' ? undefined : thread => codex.watchOperator(Date.now(),thread),
+          machine.codexDiscoveryEnabled ? {apply:machine.codexDiscoveryApply===true,
+            judge:input=>this.reviewAgent.reviewMatters(mainSessionModel(ctx,masterId),input)} : undefined,
+          input=>this.reviewAgent.reviewMatters(mainSessionModel(ctx,masterId),input))
+        if (machine.codexConsumptionMode !== 'shadow') {codex.useCollection(this.collection);journal.save('codex-live-owner-v1',true)}
+        this.collection.codexDiagnostics = () => consumer.view()
+        this.collection.retryCodexConsumption=()=>consumer.retryFailed()
+        this.disposers.push(this.collection.subscribeCodex(thread => consumer.hint(thread)))
+      }
       const hadLiveFollow = journal.cursor<boolean>('follow-live-v1:ever') === true
       if ((machine.followConsumerEnabled || machine.followMode === 'live' || machine.followMode === 'shadow' || hadLiveFollow) && dingTalkCollection) {
         this.followConsumer = new FollowConsumer(journal, this.collection, () => this.paused() || this.closing(), authorized,
@@ -749,9 +765,9 @@ export class Runtime extends Service implements SourceHost {
     if (!roots.length) return Promise.resolve([])
     if (this.chatCache && Date.now() - this.chatCache.at < 60_000) return this.chatCache.chats
     const chats = (async () => {
-      const activities = (await localCodexActivity(roots, this.lifetime, Date.now(), undefined, true)).slice(0, 8)
+      const activities = (await this.collection?.codexActivities() ?? []).slice(0, 8)
       return (await Promise.all(activities.map(async activity => ({ threadId: activity.threadId, workspace: activity.workspace,
-        title: activity.title, turns: await localCodexThreadTurns(activity.workspace, activity.threadId, this.lifetime, { tail: true }) ?? [] }))))
+        title: activity.title, turns: await this.collection?.codexBusinessTurns(activity.workspace,activity.threadId) ?? [] }))))
     })()
     this.chatCache = { at: Date.now(), chats }
     return chats
@@ -835,7 +851,7 @@ export class Runtime extends Service implements SourceHost {
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
       evals: this.evals, collection: this.collection,
-      ...(machine.codexExecutor ? { codexTurns: (workspace: string, threadId: string) => !(this.executor instanceof CodexExecutor && this.executor.accepts(workspace)) ? Promise.resolve(undefined) : localCodexThreadTurns(workspace, threadId, this.lifetime, { tail: true }) } : {}),
+      ...(machine.codexExecutor ? { codexTurns: (workspace: string, threadId: string) => !(this.executor instanceof CodexExecutor && this.executor.accepts(workspace)) ? Promise.resolve(undefined) : this.collection?.codexBusinessTurns(workspace,threadId) ?? Promise.resolve(undefined) } : {}),
       get deployment() { return setup.deployment },
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),

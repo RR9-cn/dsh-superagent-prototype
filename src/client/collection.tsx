@@ -443,9 +443,46 @@ export function CollectionPage() {
       </section>}
         {(data.discovery || data.consumption) && <button className="dt-btn dt-btn-ghost" onClick={() => setDrawer('sync')}>{t('collection.pushPull')} ›</button>}
       </div> : <div className="dt-collection-consumer-card">
-        <strong>{names(consumer)}</strong>
-        <p>{t(consumer === 'jenkins' && data.sources.find(source => source.source === consumer)?.state === 'disabled'
-          ? 'collection.consumerDisabled' : consumer === 'superagent' ? 'collection.consumerReconcile' : 'collection.consumerCollected')}</p>
+        {consumer === 'codex' && data.codexConsumption ? <>
+          <div className="dt-collection-head">
+            <h2>{names(consumer)} · {t(data.codexConsumption.mode === 'live' ? 'collection.codex.follow' : 'collection.diagnostics')}</h2>
+            <span className="dt-hint">{t('collection.codex.discovery')} · {t(data.codexConsumption.discovery === 'live'
+              ? 'collection.codex.discoveryLive' : data.codexConsumption.discovery === 'shadow'
+              ? 'collection.codex.discoveryShadow' : 'collection.codex.discoveryOff')}</span>
+          </div>
+          <dl className="dt-collection-metrics">
+            <div><dt>{t('collection.codex.threads')}</dt><dd>{data.codexConsumption.threads}</dd></div>
+            <div><dt>{t('collection.codex.candidates')}</dt><dd>{data.codexConsumption.candidates}</dd></div>
+            <div><dt>{t('collection.codex.adopted')}</dt><dd>{data.codexConsumption.adopted}</dd></div>
+            <div><dt>{t('collection.codex.failed')}</dt><dd data-error={data.codexConsumption.failed > 0}>{data.codexConsumption.failed}</dd></div>
+          </dl>
+          <p className="dt-hint">{t(!data.codexConsumption.available ? 'collection.codex.scopeUnavailable'
+            : data.codexConsumption.mode === 'shadow' ? 'collection.codex.shadow'
+            : data.codexConsumption.subscriptions ? 'collection.codex.live' : 'collection.codex.empty')}</p>
+          <details className="dt-collection-consumer-details" open={!!(data.codexConsumption.gaps || data.codexConsumption.unavailable)}>
+            <summary>{t('collection.diagnostics')}</summary>
+            <dl className="dt-collection-metrics">
+              <div><dt>{t('collection.codex.subscriptions')}</dt><dd>{data.codexConsumption.subscriptions}</dd></div>
+              <div><dt>{t('collection.codex.turns')}</dt><dd>{data.codexConsumption.turns}</dd></div>
+              <div><dt>{t('collection.codex.excluded')}</dt><dd>{data.codexConsumption.excluded}</dd></div>
+              <div><dt>{t('collection.codex.delegationCandidates')}</dt><dd>{data.codexConsumption.delegations}</dd></div>
+            </dl>
+            <div className="dt-collection-incident">
+              <span>{t('collection.codex.gapsLabel')} · {data.codexConsumption.gaps}</span>
+              <span>{t('collection.codex.unavailable')} · {data.codexConsumption.unavailable}</span>
+              <span>{t('collection.codex.last')} · {time(data.codexConsumption.last || undefined)}</span>
+            </div>
+          </details>
+          {data.codexConsumption.recent.length > 0 && <details className="dt-collection-consumer-details"><summary>{t('collection.codex.recent')}</summary>
+            <ul className="dt-list dt-collection-records">{data.codexConsumption.recent.map(row=><li key={row.target+row.turn+row.revision}>
+              <details><summary>{time(row.at)} · {t('collection.codex.delivery.'+row.state as 'collection.codex.delivery.candidate')} · {row.turn}</summary>
+                <p>{row.target} · {row.thread}</p><p>{t('collection.codex.quiet')} · {time(row.due)}</p>{row.reason && <p>{row.reason}</p>}
+              </details></li>)}</ul></details>}
+        </> : <><strong>{names(consumer)}</strong>
+          <p>{t(consumer === 'codex' ? 'collection.codex.legacy'
+            : consumer === 'jenkins' && data.sources.find(source => source.source === consumer)?.state === 'disabled'
+              ? 'collection.consumerDisabled' : consumer === 'superagent' ? 'collection.consumerReconcile' : 'collection.consumerCollected')}</p>
+        </>}
       </div>}
       {drawer && <aside className="dt-collection-drawer" aria-label={t(drawer === 'logs' ? 'collection.logs' : drawer === 'trace' ? 'collection.trace' : 'collection.pushPull')}>
         <div className="dt-collection-head"><strong>{t(drawer === 'logs' ? 'collection.logs' : drawer === 'trace' ? 'collection.trace' : 'collection.pushPull')}</strong>

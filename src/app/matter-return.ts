@@ -18,7 +18,7 @@ const alternative = family<{question:string; at:string; reason:string}>('alterna
 export function needsApproval(ticket:Ticket) {
   return /授权|批准|审批|确认执行|允许|发布|合并|上线|权限|approve|permission/i.test(ticket.attention?.question ?? '')
 }
-export const turnVersion = (turn:ThreadTurn) => key(turn.id,turn.status,turn.final ?? '',JSON.stringify(turn.items))
+export const turnVersion = (turn:ThreadTurn) => turn.revision ?? key(turn.id,turn.status,turn.final ?? '',JSON.stringify(turn.items))
 export function following(store: Pick<Store,'get'>, ticket: Ticket) {
   const held = store.get(alternative(ticket.id))
   if (needsApproval(ticket)) return false
@@ -149,16 +149,16 @@ export function reconcileOperator(store: Store, ticket: Ticket, thread: string, 
 }
 
 export function returnIndependent(store:Store, snapshot:Matter, thread:string, turn:ThreadTurn) {
-  if (turn.status !== 'completed' || !related(turn,snapshot,snapshot.next)) return
+  if (turn.status !== 'completed' || !related(turn,snapshot,snapshot.next)) return false
   const at = new Date(turn.endedAt ?? turn.startedAt).toISOString()
   const name = item(snapshot.id)
-  store.atomic(()=>{
+  return store.atomic(()=>{
     const current = store.get(name)
-    if (!current || current.closed || current.ticketId || current.at > at || current.title !== snapshot.title) return
+    if (!current || current.closed || current.ticketId || current.at > at || current.title !== snapshot.title) return false
     const source = key('codex',thread,turn.id)
     const version = key(turn.final ?? '',JSON.stringify(turn.items))
     if (!store.db.prepare('INSERT OR IGNORE INTO matter_evidence VALUES (?,?,?,?,?)')
-      .run(snapshot.id,source,version,'关联的人工轮次',at).changes) return
+      .run(snapshot.id,source,version,'关联的人工轮次',at).changes) return false
     const result = checkRequestedTest({requests:[{id:current.id,text:current.title}],
       result:turn.final ?? '',evidence:acceptanceEvidence(turn.items)})
     const ref = {source:'Codex' as const,group:thread,reference:turn.id,at}
@@ -166,6 +166,7 @@ export function returnIndependent(store:Store, snapshot:Matter, thread:string, t
     const complete = result?.outcome === 'pass' && !current.entries?.some(e=>e.type==='question'&&!e.versions[0].resolution)
     store.set(name,{...current,at,progress,sources:[{...ref,content:''},...current.sources].slice(0,16),
       ...(complete ? {closed:ref,action:'none' as const,next:''} : {})})
+    return true
   })
 }
 

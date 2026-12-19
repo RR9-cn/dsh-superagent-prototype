@@ -32,7 +32,7 @@ import { policyHistory } from '../src/app/settings-history.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
-import * as codexActivity from '../src/executor/codex-activity.ts'
+import { Collection } from '../src/app/collection/index.ts'
 import * as codexThreadLog from '../src/executor/codex-thread-log.ts'
 import { codexTicket } from '../src/executor/codex-executor.ts'
 import { CodexConnection } from '../src/app/codex-connection.ts'
@@ -648,7 +648,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string, idle 
       result(id, { content: [], structuredContent: value })
     }
   `)
-  await restart({ dingTalkIsolatedRouting: false, ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
+  await restart({ codexConsumptionMode:'legacy', dingTalkIsolatedRouting: false, ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
   return workspace
@@ -697,7 +697,7 @@ it('reads Codex activity on demand and keeps manually imported matters in SQLite
   vi.spyOn(Date, 'now').mockReturnValue(now)
   const activity = { threadId: '61c4102d-7e8a-4bbb-9935-126ec5aee398', turnId: 'turn-1', workspace: directory,
     title: '核对视频尺寸', state: 'running' as const, at: new Date(now).toISOString(), progress: '已定位尺寸校验' }
-  vi.spyOn(codexActivity, 'localCodexActivity').mockResolvedValue([activity])
+  vi.spyOn(Collection.prototype, 'codexActivities').mockResolvedValue([activity])
   await restart({ memoryVaultPath: vault, codexProjectPaths: [directory] })
   await runtime.ready
   expect(runtime.effects.pending('codex-memory-pull')).toBe(false)
@@ -772,7 +772,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
   const conversationNote = (conversationId: string) =>
     join(vault, 'short-term/conversations', `${key('dingtalk-conversation-memory', conversationId)}.md`)
-  const machine = { memoryVaultPath: vault, dingTalkIsolatedRouting: false, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [codingRoot],
+  const machine = { codexConsumptionMode:'legacy' as const, memoryVaultPath: vault, dingTalkIsolatedRouting: false, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [codingRoot],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:codex-executor' } }
   await restart(machine)
   await runtime.ready
@@ -1421,6 +1421,54 @@ describe('DingTalk with direct Codex execution', () => {
     expect(readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8').trim().split('\n')).toHaveLength(before)
     expect(runtime.store.tickets.get(ticketId)?.undelivered).toHaveLength(1)
     expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
+  })
+
+  it.each([true,false])('consumes collected native turns through a durable live subscription with tool output=%s',async(verified)=>{
+    const home=join(directory,'codex-home'), root=join(realpathSync(directory),'coding')
+    mkdirSync(join(home,'sessions'),{recursive:true})
+    vi.stubEnv('CODEX_HOME',home)
+    const db=new DatabaseSync(join(home,'state_5.sqlite'))
+    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY,cwd TEXT,rollout_path TEXT,title TEXT,updated_at INTEGER,archived INTEGER,source TEXT)")
+    const file=join(home,'sessions',`rollout-${DIRECT_THREAD}.jsonl`)
+    writeFileSync(join(home,'auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{
+      account_id:'synthetic',id_token:`fake.${Buffer.from(JSON.stringify({sub:'fixture-operator'})).toString('base64url')}.fake`}}))
+    try {
+      const workspace=await startDirect({codexConsumptionMode:'live',codexProjectPaths:[root]},'待补充。\nDSH_QUESTION {"question":"测试编号？"}')
+      const ticketId=await acceptDirect(workspace,dingTalkMessage('live-codex',{text:'运行 `pnpm test`'}))
+      await runtime.idle()
+      const created=Date.parse(runtime.store.tickets.get(ticketId)!.createdAt), time=created+30*60_000
+      db.prepare("INSERT INTO threads VALUES(?,?,?,'fixture',?,0,'vscode')").run(DIRECT_THREAD,workspace,file,Math.floor(Date.now()/1000))
+      const line=(timestamp:number,type:string,payload:object)=>JSON.stringify({timestamp:new Date(timestamp).toISOString(),type,payload})
+      const dispatch=created+1000, operator=created+2000
+      writeFileSync(file,[
+        line(dispatch,'session_meta',{id:DIRECT_THREAD,cwd:workspace}),
+        line(dispatch,'event_msg',{type:'task_started',turn_attribution:{turn_id:'turn-0',turn_trigger:'app_tool_test'}}),
+        line(dispatch+10,'event_msg',{type:'task_complete',turn_id:'turn-0',last_agent_message:'待补充'}),
+        line(operator,'event_msg',{type:'task_started',turn_attribution:{turn_id:'operator-live',turn_trigger:'composer'}}),
+        line(operator+10,'response_item',{type:'message',role:'user',id:'user-live',content:[{text:'执行测试'}]}),
+        line(operator+20,'event_msg',{type:'user_message',turn_id:'operator-live',item_id:'user-live'}),
+        line(operator+30,'event_msg',{type:'item_completed',turn_id:'operator-live',item:{type:'CommandExecution',id:'cmd',command:'pnpm test',
+          status:'completed',exit_code:0,aggregated_output:verified?'Tests 3 passed':''}}),
+        line(operator+40,'event_msg',{type:'task_complete',turn_id:'operator-live',last_agent_message:'测试通过。'}),
+      ].join('\n')+'\n')
+      vi.spyOn(codexHistory,'localCodexTerminalTurn').mockResolvedValue({status:'completed',items:[]})
+      const review=vi.spyOn(ReviewAgent.prototype,'reviewAcceptance').mockImplementation(async(_model,input)=>({
+        relatedTurnIds:['operator-live'],outcome:'pass',reason:'测试已执行',
+        checks:[{requestId:input.requests[0]!.id,requirement:'运行测试',evidenceId:'0:cmd',quote:'3 passed'}],
+      }))
+      const collection=(runtime as unknown as {collection:Collection}).collection
+      await collection.run('pull','codex')
+      runtime.effects.enqueue('codex-consumption','scan',{})
+      await runtime.effects.idle('codex-consumption')
+      const watcher=runtime.executor as unknown as {watchOperator(now:number):Promise<void>}
+      await watcher.watchOperator(time)
+      await runtime.effects.idle('codex-acceptance')
+      await watcher.watchOperator(time)
+      await runtime.effects.idle('codex-acceptance')
+      expect(review).toHaveBeenCalledTimes(1)
+      expect(runtime.store.db.prepare("SELECT state FROM codex_delivery WHERE turn='operator-live'").get()).toMatchObject({state:'adopted'})
+      expect(runtime.store.tickets.get(ticketId)?.ended?.outcome).toBe(verified?'completed':undefined)
+    } finally { db.close();vi.unstubAllEnvs() }
   })
 
   it('waits for quiet, reviews mixed conversations once and only projects selected progress',async()=>{

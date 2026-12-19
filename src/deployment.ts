@@ -49,6 +49,9 @@ export const Config = s.object({
   discoveryLiveConversations: s.array(s.string()),
   followLiveWorkIds: s.array(s.string()),
   followMode: s.union(['legacy', 'shadow', 'live']).default('legacy'),
+  codexDiscoveryEnabled: s.boolean().default(false),
+  codexDiscoveryApply: s.boolean().default(false),
+  codexConsumptionMode: s.union(['legacy', 'shadow', 'live']).default('live'),
   collectionEnabled: s.boolean().default(true).description('Index messages and source coverage for the local Collection panel.'),
   jenkins: JenkinsConfigSchema,
   jenkinsCollection: s.object({
@@ -86,6 +89,9 @@ export interface Machine {
   dingTalkMemoryPull?: boolean
   dingTalkIsolatedRouting?: boolean
   codexProjectPaths?: string[]
+  codexDiscoveryEnabled?: boolean
+  codexDiscoveryApply?: boolean
+  codexConsumptionMode?: 'legacy' | 'shadow' | 'live'
   collectionEnabled?: boolean
   discoveryMode?: ConsumerMode
   discoveryMatterEnabled?: boolean
@@ -115,11 +121,11 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, dingTalkIsolatedRouting, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
-    codexProjectPaths, dingTalkCli, dingTalkProfile, collectionEnabled, followConsumerEnabled, followConsumerPush, discoveryMode, discoveryMatterEnabled, discoveryLiveConversations, followMode, followLiveWorkIds, jenkins, jenkinsCollection } = config
+    codexProjectPaths, dingTalkCli, dingTalkProfile, codexConsumptionMode, codexDiscoveryEnabled, codexDiscoveryApply, collectionEnabled, followConsumerEnabled, followConsumerPush, discoveryMode, discoveryMatterEnabled, discoveryLiveConversations, followMode, followLiveWorkIds, jenkins, jenkinsCollection } = config
   if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
     throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
   }
-  return { stateDir, ...(discoveryMode !== 'legacy' && { discoveryMode }), ...(discoveryMatterEnabled && { discoveryMatterEnabled }),
+  return { stateDir, ...(codexConsumptionMode && codexConsumptionMode !== 'live' && { codexConsumptionMode }), ...(codexDiscoveryEnabled && { codexDiscoveryEnabled }), ...(codexDiscoveryApply && { codexDiscoveryApply }), ...(discoveryMode !== 'legacy' && { discoveryMode }), ...(discoveryMatterEnabled && { discoveryMatterEnabled }),
     ...(discoveryLiveConversations?.length && { discoveryLiveConversations }), ...(followMode !== 'legacy' && { followMode }),
     ...(followLiveWorkIds?.length && { followLiveWorkIds }), ...(followConsumerEnabled ? { followConsumerEnabled } : {}), ...(followConsumerPush === false ? { followConsumerPush } : {}), ...(collectionEnabled === false ? { collectionEnabled } : {}),
     ...(jenkins?.instances?.length ? { jenkins } : jenkinsCollection?.enabled === true ? { jenkinsCollection } : {}), ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),

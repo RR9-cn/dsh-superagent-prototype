@@ -49,12 +49,15 @@ export function putEvidence(journal: CollectionStore, partition: string, owner: 
   const insert = journal.store.db.prepare(`INSERT INTO collection_codex_evidence
     (partition_key,event_key,version,owner_thread,owner_turn,owner_scope,file_identity,peer_thread,peer_turn,kind,operation,occurred_at,observed_at,detail)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+  const changed=new Set<string>()
   for (const fact of facts) {
     const { at, ...detail } = fact
     const serialized = JSON.stringify(detail)
-    insert.run(partition, evidenceKey(fact), key(serialized), owner, fact.turn, workspace, file, fact.peer ?? null,
+    const result=insert.run(partition, evidenceKey(fact), key(serialized), owner, fact.turn, workspace, file, fact.peer ?? null,
       fact.peerTurn ?? null, fact.kind, fact.operation ?? null, at, now, serialized)
+    if (result.changes) {changed.add(owner);if(fact.peer)changed.add(fact.peer)}
   }
+  if(changed.size)journal.notifyCodexEvidence([...changed])
 }
 
 export function evidenceWaterline(journal: CollectionStore) {

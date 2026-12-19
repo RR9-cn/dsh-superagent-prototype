@@ -326,6 +326,7 @@ The app still has a few channel-specific integrations:
 | `src/app/dingtalk-notify.ts` | Notices about Codex Tickets sent from the operator's DWS account to their DingTalk self-chat, the map from a sent notice to its Ticket, and the operator's self-chat identity |
 | `src/app/ticket-waiting.ts` | What a Codex Ticket waits for from someone else, when to look again, and the messages since in its conversation |
 | `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
+| `src/app/codex-consumer.ts` | Per-thread Codex subscriptions, delivery records and scheduling |
 | `src/app/discovery-consumer.ts` | Connection-wide discovery checkpoints, trusted admissions, route dispositions and recovery |
 | `src/app/follow-consumer.ts` | Optional read-only follow-up consumption, authorized pagination, dispositions and old-path comparison |
 | `src/app/work-followup.ts` | Follows each open piece of work in one place: its new messages, the judgment with its state and Codex chat, matter updates, and the step it proposes |
@@ -377,6 +378,7 @@ The app still has a few channel-specific integrations:
 | `src/app/collection/codex-delegation.ts` | Parse structured local Desktop and parent agent events into allowlisted evidence |
 | `src/app/collection/codex-delegation-read.ts` | Authorize and assemble one-hop delegations, exact dispatch links, and result observations |
 | `src/app/collection/codex-evidence.ts` | Rebuildable evidence table, lookups, and historical dispatch indexes |
+| `src/app/collection/codex-turns.ts` | Fold versioned collected records into scoped turn facts |
 | `src/app/collection/codex.ts` | Scoped original rollout reads with persistent complete-line offsets |
 | `src/app/collection/superagent.ts` | Transactional references to domain state changes and channel receipts |
 | `src/app/collection/jenkins.ts` | Jenkins transport, instance selection, and local link resolution |
@@ -702,3 +704,9 @@ Point `DSH_HOME` at a temporary directory and create a new profile there. Copy t
 运行库从空目录创建，应用标识和协议版本独立校验，禁止导入旧库。
 
 运行入口在 Runtime 取得目录锁后开启 Store 的事项模式。在启动建表与写入前校验 SQLite application_id 0x4d415431 和 user_version 1。部署必须配置独立空目录，禁止复制旧库。普通 Store 构造还服务历史测试和部分旧评测。工单的 matterId 由派工决定绑定，外键引用 matter.id。matter_change 保存每次快照，matter_evidence 记录证据版本，matter_turn 记录人工轮次，matter_action 对应派工，matter_dispatch 对应实际桥接请求。发送前记录 unknown，发现同一请求轮次后更新回执。跟进订阅仍用 follow_binding 和 follow_consumption。消息中心以提交后的唤醒通知降低延迟，Codex 的证据由授权工作区的本地轮次日志复核。
+
+### Codex collection-backed follow-up
+
+The Codex adapter records start, waiting, terminal, input and tool-evidence fingerprints. A terminal final is taken from the terminal event. Account principal and rollout identity constrain the typed turn reads. The consumer creates per-binding subscriptions and schedules thread-specific reconciliation on commit notifications, with a periodic scan to recover missed notifications. Delivery records distinguish candidate, evidence gap, adopted, excluded, discoverable and superseded versions. The existing operator acceptance review validates current evidence and commits selected progress, delivery receipts, and the recorded decision together under the active subscription epoch. A later revision is a new candidate. A competing target prevents automatic passing on shared evidence.
+
+Linked matter follow-up uses the same collection facts, batches explicit target attribution through the matter reviewer, and commits only updates to that subscribed matter. New discovery has an installation-time boundary; delayed collection of a new turn can still enter discovery. Discovery stores decisions separately, retries failed candidates independently, and applies only source-backed ongoing matter updates when explicitly enabled. Delegation candidates require a matched relationship to the subscribed dispatch and remain context. The panel and case builder consume collection reads; case construction can record committed review batches and replay their dispositions, and intake/follow replay can use recorded decisions keyed by their input fingerprint.

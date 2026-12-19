@@ -22,6 +22,7 @@ export interface CaseRun {
   attempts?: { calls: number; events: ReplayEvent[]; works: WorkSnapshot[]; error?: string }[]
   events: ReplayEvent[]
   works: WorkSnapshot[]
+  recordedDecisions?: ReplayOutcome['recordedDecisions']
 }
 export interface EvalRun {
   id: string
@@ -100,7 +101,7 @@ export class EvalRunner {
           save(this.host.directory, run)
           const outcome = await this.host.replay(kase, signal)
           Object.assign(entry, { status: outcome.error ? 'failed' : 'done', endedAt: new Date().toISOString(), calls: outcome.calls,
-            events: outcome.events, works: outcome.works, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
+            events: outcome.events, works: outcome.works, recordedDecisions:outcome.recordedDecisions, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
           save(this.host.directory, run)
           for (let attempt = 1; attempt < repeat && !signal.aborted && !outcome.error; attempt++) {
             const again = await this.host.replay(kase, signal)

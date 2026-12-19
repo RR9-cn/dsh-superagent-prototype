@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, write
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { AcceptanceDecision } from '../../executor/codex-acceptance.ts'
 import type { ThreadTurn } from '../../executor/codex-thread-log.ts'
 
 const BEIJING = 8 * 3_600_000
@@ -72,6 +73,7 @@ export const CaseSpec = z.object({
   labels: z.array(Label).default([]),
   /** Expectations about the whole case, such as how many pieces of work or Codex chats it should have. */
   checks: z.array(Expectation).default([]),
+  recordedDecisions: z.array(z.object({kind:z.enum(['intake','follow']),fingerprint:z.string(),decision:z.unknown()})).optional(),
   note: z.string().optional(),
   /** Where it came from, such as a decision a person said was wrong. */
   origin: z.string().optional(),
@@ -84,13 +86,17 @@ export interface DingTalkSignal {
 }
 export interface CodexSignal {
   kind: 'codex'; at: string; threadId: string; workspace: string; role: 'operator' | 'dsh'; turnId: string; by: string; status: string
-  endedAt?: string; text?: string; final?: string; tools: number
+  endedAt?: string; text?: string; final?: string; tools: number; revision?: string
 }
 export type Signal = DingTalkSignal | CodexSignal
+export const RecordedCodexReview=z.object({id:z.string(),threadId:z.string(),at:z.number(),batch:z.array(z.object({id:z.string(),revision:z.string()})),
+  selected:z.array(z.string()),decision:AcceptanceDecision})
+export type RecordedCodexReview=z.infer<typeof RecordedCodexReview>
 export interface EvalCase extends CaseSpec {
   operator: { selfChat?: string; id?: string }
   builtAt: string
   signals: Signal[]
+  codexReviews?: RecordedCodexReview[]
 }
 
 export const localTime = (value: string) => Date.parse(`${value.replace(' ', 'T')}+08:00`)
@@ -165,7 +171,8 @@ export function listCases(directory: string): EvalCase[] {
     const built = existsSync(path) ? readJson(path) as Partial<EvalCase> : {}
     // The spec is the person's; the case file only contributes what was read from DingTalk and Codex.
     const signals = built.signals ?? []
-    return [{ ...withLabels(spec, signals, built.operator?.selfChat), operator: built.operator ?? {}, builtAt: built.builtAt ?? '', signals }]
+    return [{ ...withLabels(spec, signals, built.operator?.selfChat), operator: built.operator ?? {}, builtAt: built.builtAt ?? '', signals,
+      ...(built.codexReviews ? {codexReviews:z.array(RecordedCodexReview).parse(built.codexReviews)} : {}) }]
   }).sort((a, b) => a.id.localeCompare(b.id))
 }
 export function readCase(directory: string, id: string): EvalCase | undefined { return listCases(directory).find(item => item.id === id) }
@@ -181,6 +188,7 @@ export interface CaseReads {
   live(conversationId: string, messageId: string): { addressed?: 'mention' | 'direct'; quotedMessageId?: string } | undefined
   operator(): { selfChat?: string; id?: string }
   turns(workspace: string, threadId: string, since: number): Promise<ThreadTurn[] | undefined>
+  codexReviews?(workspace:string,threadId:string,from:number,to:number):Promise<RecordedCodexReview[]>
 }
 
 /** Every message of a conversation inside the window, read backwards from its end page by page. */
@@ -208,6 +216,7 @@ export async function buildCase(directory: string, spec: CaseSpec, reads: CaseRe
   const from = localTime(spec.from), to = localTime(spec.to)
   const me = reads.operator()
   const signals: Signal[] = []
+  const codexReviews:RecordedCodexReview[]=[]
   for (const conversationId of spec.conversations) {
     for (const row of await history(reads, conversationId, from, to)) {
       const live = reads.live(conversationId, row.messageId!)
@@ -219,19 +228,20 @@ export async function buildCase(directory: string, spec: CaseSpec, reads: CaseRe
   }
   for (const chat of spec.codex) {
     const turns = await reads.turns(chat.workspace, chat.threadId, from - 6 * 3_600_000)
+    if (reads.codexReviews) codexReviews.push(...await reads.codexReviews(chat.workspace,chat.threadId,from,to+20*60_000))
     if (!turns) throw new Error(`No readable rollout for Codex chat ${chat.threadId} in ${chat.workspace}`)
     for (const turn of turns) {
       if (turn.startedAt > to) continue
       const ended = turn.endedAt !== undefined && turn.endedAt <= to
       signals.push({ kind: 'codex', at: new Date(turn.startedAt).toISOString(), threadId: chat.threadId, workspace: chat.workspace,
-        role: chat.role, turnId: turn.id, by: turn.by, status: ended ? turn.status : 'running',
+        role: chat.role, turnId: turn.id, revision:turn.revision, by: turn.by, status: ended ? turn.status : 'running',
         ...(ended ? { endedAt: new Date(turn.endedAt!).toISOString() } : {}), ...(turn.text ? { text: turn.text } : {}),
         ...(turn.final && ended ? { final: turn.final.slice(0, 4000) } : {}), tools: turn.items.length })
     }
   }
   signals.sort((a, b) => a.at.localeCompare(b.at))
   saveSpec(directory, spec)
-  const built: EvalCase = { ...CaseSpec.parse(spec), operator: me, builtAt: new Date().toISOString(), signals }
-  writeJson(join(directory, 'cases', `${spec.id}.json`), { operator: me, builtAt: built.builtAt, signals })
+  const built: EvalCase = { ...CaseSpec.parse(spec), operator: me, builtAt: new Date().toISOString(), signals,...(reads.codexReviews?{codexReviews}: {}) }
+  writeJson(join(directory, 'cases', `${spec.id}.json`), { operator: me, builtAt: built.builtAt, signals,...(reads.codexReviews?{codexReviews}: {}) })
   return built
 }

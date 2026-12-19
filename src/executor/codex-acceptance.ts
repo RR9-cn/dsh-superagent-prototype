@@ -13,6 +13,8 @@ export interface AcceptanceRequest {
   /** Untrusted candidate turns, in chronological order. */
   operator?: { id: string; at: string; text: string; reply: string; evidenceIds: string[] }[]
   more?: boolean
+  /** Matched delegation references are context only, never acceptance evidence. */
+  delegations?: { relation: string; threadId: string; turnId: string; state: string }[]
 }
 
 const commandText = z.union([z.string(), z.array(z.string()).min(1)]).transform(value => {
@@ -82,6 +84,7 @@ export const AcceptanceDecision = z.object({
   reason: z.string().trim().min(1).max(2000),
   checks: z.array(citation).max(12),
   relatedTurnIds: z.array(z.string()).max(12).nullish(),
+  discoveryTurnIds: z.array(z.string()).max(12).nullish(),
   reassessment: z.object({
     kind: z.enum(['goal_met','question_obsolete']),
     evidenceId: z.string(), quote: z.string().trim().min(4).max(300), next: z.string().max(500),

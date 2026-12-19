@@ -1,5 +1,7 @@
+import { redactSecrets } from '../../infra/text.ts'
+import { foldCodexTurns, codexDiscoveryInput } from './codex-turns.ts'
 import { key } from '../../core/index.ts'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DingTalkListenerStatus } from '../../sources/dingtalk-listener.ts'
 import type { CodexCollection, CodexScan } from './codex.ts'
 import type { DingTalkCollection } from './dingtalk.ts'
@@ -40,6 +42,165 @@ export class Collection {
     }))
   }
   private reading() { return this.reader ??= new CollectionRead(this.journal, this.now) }
+  async codexAccess() {
+    const accounts = this.accounts(true)
+    if (accounts.codex === undefined) {
+      this.journal.save('codex-business-access',null)
+      return
+    }
+    const identity = await this.adapters.codex.delegationPartition()
+    if (!identity?.verified || this.accounts(true).codex !== accounts.codex) {
+      this.journal.save('codex-business-access',null)
+      return
+    }
+    const permission=this.reading().observeAccounts(accounts,this.adapters.codex.roots())
+    const state=key(identity.principal,permission)
+    const generation=this.journal.store.atomic(()=>{
+      const prior=this.journal.cursor<{state:string;generation:string}>('codex-business-access')
+      if (prior?.state===state) return prior.generation
+      const next=key(state,randomUUID())
+      this.journal.save('codex-business-access',{state,generation:next})
+      return next
+    })
+    return { connection: connectionId('codex', accounts.codex), principal: identity.principal, generation,
+      waterline: this.journal.waterline() }
+  }
+  private async checkCodexAccess(access: { connection: string; principal: string; generation: string }, through?: number) {
+    const current = await this.codexAccess()
+    if (!current || current.connection !== access.connection || current.principal !== access.principal ||
+      current.generation !== access.generation || (through !== undefined && through > current.waterline))
+      throw new Error('Codex collection scope unavailable')
+    return current
+  }
+  subscribeCodex(listener: (threadId: string) => void) {
+    const records=this.journal.subscribe(hint => {
+      if (hint.source === 'codex' && hint.account === this.accounts(true).codex) listener(hint.group)
+    })
+    const evidence=this.journal.subscribeCodexEvidence(thread=>{
+      if (this.accounts(true).codex!==undefined) listener(thread)
+    })
+    return ()=>{records();evidence()}
+
+  }
+  async readCodexChangesPage(access: { connection: string; principal: string; generation: string }, after: number, through: number, limit = 100) {
+    await this.checkCodexAccess(access, through)
+    if (!Number.isSafeInteger(after) || !Number.isSafeInteger(through) || after < 0 || after > through) throw new Error('Invalid Codex waterline')
+    const page = this.journal.codexChanges(this.accounts(true).codex!, access.principal, this.adapters.codex.roots(), after, through, Math.max(1,Math.min(100,limit)))
+    const permitted = new Map<string,string | undefined>()
+    for (const item of page.items) {
+      if (!item.record.group) continue
+      const id = key(item.scope,item.record.group)
+      if (!permitted.has(id)) permitted.set(id,(await this.adapters.codex.verifiedThread(item.scope,item.record.group,access.principal))?.file)
+    }
+    await this.checkCodexAccess(access,through)
+    return {...page,items:page.items.filter(item=>item.record.group && permitted.get(key(item.scope,item.record.group))!==undefined && permitted.get(key(item.scope,item.record.group))===item.record.detail?.rolloutIdentity)}
+  }
+  async codexThreadChanged(access:{connection:string;principal:string;generation:string},workspace:string,threadId:string,after:number,through:number) {
+    await this.checkCodexAccess(access,through)
+    const thread=await this.adapters.codex.verifiedThread(workspace,threadId,access.principal)
+    if (!thread) throw new Error('Codex thread unavailable')
+    let next=after
+    while(next<through){
+      const page=this.journal.codexChanges(this.accounts(true).codex!,access.principal,this.adapters.codex.roots(),next,through,100,threadId)
+      if(page.items.some(item=>item.scope===workspace&&item.record.detail?.rolloutIdentity===thread.file)) return true
+      next=page.next
+    }
+    return false
+  }
+  async readCodexTurns(access: { connection: string; principal: string; generation: string }, workspace: string, threadId: string, through: number) {
+    if (!Number.isSafeInteger(through) || through<0) throw new Error('Invalid Codex waterline')
+    await this.checkCodexAccess(access, through)
+    const thread = await this.adapters.codex.verifiedThread(workspace, threadId, access.principal)
+    if (!thread) throw new Error('Codex thread unavailable')
+    const changes = []
+    let after = 0
+    while (after < through) {
+      const page = this.journal.codexChanges(this.accounts(true).codex!, access.principal, this.adapters.codex.roots(), after, through, 100, threadId)
+      changes.push(...page.items.filter(item => item.scope === workspace && item.record.detail?.rolloutIdentity === thread.file))
+      after = page.next
+    }
+    await this.checkCodexAccess(access, through)
+    if ((await this.adapters.codex.verifiedThread(workspace,threadId,access.principal))?.file!==thread.file) throw new Error('Codex rollout changed')
+    return foldCodexTurns(changes)
+  }
+  async recordedCodexReviews(workspace:string,threadId:string,from:number,to:number) {
+    const access=await this.codexAccess()
+    if (!access || !await this.adapters.codex.verifiedThread(workspace,threadId,access.principal) ||
+      !this.journal.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_review'").get()) return []
+    const scope=key(access.connection,access.principal,access.generation)
+    return this.journal.store.db.prepare(`SELECT r.* FROM codex_review r JOIN codex_subscription s ON s.id=r.subscription
+      WHERE s.workspace=? AND s.thread=? AND s.access=? AND r.epoch=s.epoch AND r.at>=? AND r.at<=? ORDER BY r.at,r.id`)
+      .all(workspace,threadId,scope,from,to).map(row=>({id:String(row.id),threadId,at:Number(row.at),
+        batch:JSON.parse(String(row.batch)),selected:JSON.parse(String(row.selected)),decision:JSON.parse(String(row.decision))}))
+  }
+  async codexActivities(from = this.now()-2*day,to = this.now()+1): Promise<import('../../executor/codex-activity.ts').CodexActivity[]> {
+    const access = await this.codexAccess()
+    if (!access) return []
+    const threads = this.journal.codexThreads(this.accounts(true).codex!,access.principal,this.adapters.codex.roots(),from,to)
+    const activities: import('../../executor/codex-activity.ts').CodexActivity[] = []
+    for (const thread of threads) {
+      const turns = await this.readCodexTurns(access,thread.workspace,thread.threadId,access.waterline).catch(()=>undefined)
+      const turn = turns?.filter(item => (item.endedAt ?? item.startedAt ?? 0)>=from && (item.startedAt ?? 0)<to).at(-1)
+      if (!turn) continue
+      const goal = codexDiscoveryInput(turn)?.text.slice(0,260)
+      activities.push({threadId:thread.threadId,workspace:thread.workspace,title:goal ?? thread.threadId,turnId:turn.id,
+        at:new Date(turn.endedAt ?? turn.startedAt ?? thread.at).toISOString(),goal,progress:turn.final?.slice(0,260),
+        state:turn.status==='completed'?'finished':turn.status==='waiting'?'waiting':turn.status==='running'?'running':'unknown'})
+    }
+    return activities
+  }
+  codexTicketAuthorized?: (ticket: import('../../core/index.ts').Ticket) => boolean
+  private codexBindingAuthorized(ticketId: string,workspace:string,threadId:string) {
+    const ticket=this.journal.store.tickets.get(ticketId)
+    return !!ticket && !ticket.ended && ticket.executionTarget==='codex' && this.codexTicketAuthorized?.(ticket)===true &&
+      !!this.journal.store.db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE ticket=? AND value ->> '$.workspace'=? AND value ->> '$.threadId'=?`).get(ticketId,workspace,threadId)
+  }
+  /** Business history uses the collected revision. Tool results are fetched once, only for an authorized bound ticket. */
+  async codexBusinessTurns(workspace: string, threadId: string, since = 0, authorizedTicket?: string) {
+    const access = await this.codexAccess()
+    if (!access) return
+    const turns = await this.readCodexTurns(access,workspace,threadId,access.waterline).catch(() => undefined)
+    if (!turns) return
+    const selected = turns.filter(turn => (turn.startedAt ?? 0) >= since)
+    const permitsTicket = () => !authorizedTicket || this.codexBindingAuthorized(authorizedTicket,workspace,threadId)
+    if (!permitsTicket()) return
+    const native = authorizedTicket ? await this.adapters.codex.evidenceTurns(workspace,threadId,access.principal) : undefined
+    if (authorizedTicket && !native) return
+    if (native?.some(raw=>raw.startedAt>=since && !selected.some(turn=>turn.id===raw.id))) return
+    const current = await this.checkCodexAccess(access)
+    const fresh = await this.readCodexTurns(access,workspace,threadId,current.waterline).catch(() => undefined)
+    if (!permitsTicket() || !fresh || JSON.stringify(fresh.map(turn => turn.revision)) !== JSON.stringify(turns.map(turn => turn.revision))) return
+    return selected.map((turn): import('../../executor/codex-thread-log.ts').ThreadTurn => {
+      const raw = native?.find(item => item.id === turn.id)
+      const evidence = raw?.evidence ?? []
+      const evidenceMatches = JSON.stringify(evidence.map(item => key(JSON.stringify(item))).sort()) === JSON.stringify([...turn.evidence].sort())
+      const completed = turn.status === 'completed' && !turn.gaps.length && (!authorizedTicket ||
+        raw?.status === 'completed' && redactSecrets(raw.final ?? '') === turn.final && evidenceMatches)
+      const items = completed ? evidence.map(item => item.command !== undefined
+        ? {type:'CommandExecution',id:item.id,command:item.command,status:item.exitCode===0?'completed':'failed',exitCode:item.exitCode,aggregatedOutput:item.output}
+        : {type:'McpToolCall',id:item.id,tool:item.tool,status:'completed',readOnlyHint:true,result:{content:[{type:'text',text:item.output}]}}) : []
+      return {id:turn.id,revision:turn.revision,startedAt:turn.startedAt ?? 0,endedAt:turn.endedAt,
+        by:turn.origin==='operator'?'operator':turn.origin==='superagent'?'dsh':'other',
+        status:completed?'completed':turn.status==='interrupted'?'aborted':'running',
+        text:codexDiscoveryInput(turn)?.text,
+        final:completed?turn.final:undefined,items}
+    })
+  }
+  async readCodexEvidence(access: { connection: string; principal: string; generation: string }, workspace: string, threadId: string, turnId: string, revision: string, ticketId?:string) {
+    const current = await this.checkCodexAccess(access)
+    const turn = (await this.readCodexTurns(access, workspace, threadId, current.waterline)).find(item => item.id === turnId)
+    if (!turn || turn.revision !== revision || turn.status !== 'completed') return { reason: 'revision-unavailable' as const }
+    if (!ticketId || !this.codexBindingAuthorized(ticketId,workspace,threadId)) return { reason: 'binding-unavailable' as const }
+    const native = (await this.adapters.codex.evidenceTurns(workspace, threadId, access.principal))?.find(item => item.id === turnId)
+    const latest = await this.checkCodexAccess(access)
+    const fresh=(await this.readCodexTurns(access,workspace,threadId,latest.waterline)).find(item=>item.id===turnId)
+    if (!this.codexBindingAuthorized(ticketId,workspace,threadId) || fresh?.revision!==revision || !native || native.status !== 'completed' || !turn.final ||
+      redactSecrets(native.final ?? '') !== turn.final) return { reason: 'evidence-unavailable' as const }
+    const evidence = native.evidence
+    if (JSON.stringify(evidence.map(item => key(JSON.stringify(item))).sort()) !== JSON.stringify([...turn.evidence].sort()))
+      return { reason: 'evidence-version-mismatch' as const }
+    return { evidence }
+  }
   dingTalkAccess() {
     const accounts = this.accounts(true)
     const generation = this.reading().observeAccounts(accounts, this.adapters.codex.roots())
@@ -89,6 +250,8 @@ export class Collection {
       current.generation !== access.generation) throw new Error('Collection scope unavailable')
     return this.journal.dingTalkBacklog(this.accounts(true), group, after)
   }
+  retryCodexConsumption?: () => Promise<void>
+  codexDiagnostics?: () => ReturnType<import('../codex-consumer.ts').CodexConsumer['view']>
   discoveryDiagnostics?: () => ReturnType<import('../discovery-consumer.ts').DiscoveryConsumer['view']>
   followDiagnostics?: (offset: number) => import('../follow-consumer.ts').ConsumerView
   private linkMessage(message: NormalizedMessage, jenkins: boolean) {
@@ -150,10 +313,11 @@ export class Collection {
         ...(stats && { codex: { ...stats, ...(latestInsert !== undefined && { latest: latestInsert }) } }), source: name, state, listener, check, history, next: activity.next, busy: this.running.get(name)?.mode,
         ...coverage, ...counts, last: latest?.at, blocked: !!activity.blocked }
     })
-    return { now, sources, ...(this.discoveryDiagnostics ? { discovery: this.discoveryDiagnostics() } : {}), ...(this.followDiagnostics ? { consumption: this.followDiagnostics(consumptionOffset) } : {}), logs: this.journal.logs(enabled, source, offset, 5) }
+    return { now, sources, ...(this.codexDiagnostics ? { codexConsumption: this.codexDiagnostics() } : {}), ...(this.discoveryDiagnostics ? { discovery: this.discoveryDiagnostics() } : {}), ...(this.followDiagnostics ? { consumption: this.followDiagnostics(consumptionOffset) } : {}), logs: this.journal.logs(enabled, source, offset, 5) }
   }
   async run(mode: Mode, source?: CollectionSource, manual = true) {
     await Promise.all((source ? [source] : COLLECTION_SOURCES).map(name => this.one(name, mode, manual)))
+    if (manual && mode==='pull' && (!source || source==='codex')) await this.retryCodexConsumption?.()
   }
   private async one(source: CollectionSource, mode: Mode, manual: boolean): Promise<void> {
     const adapter = this.adapters[source]

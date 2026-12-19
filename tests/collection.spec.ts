@@ -4,6 +4,11 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { CodexConsumer } from '../src/app/codex-consumer.ts'
+import { Effects } from '../src/app/effects.ts'
+import { HealthBoard } from '../src/infra/health.ts'
+import { workChats } from '../src/app/work-keys.ts'
+import { MatterMemory } from '../src/app/matter-memory.ts'
 import { Collection } from '../src/app/collection/index.ts'
 import { CollectionCursorExpired, CollectionRead } from '../src/app/collection/read.ts'
 import { connectionId } from '../src/app/collection/normalize.ts'
@@ -22,11 +27,11 @@ afterEach(() => {
   cleanup.clear()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
-function fixture() {
+function fixture(matterMode=false) {
   const path = realpathSync(mkdtempSync(join(tmpdir(), 'sa-collection-')))
   dirs.push(path)
   const open = () => {
-    const store = new Store(join(path, 'store.sqlite'))
+    const store = new Store(join(path, 'store.sqlite'),undefined,matterMode)
     cleanup.add(store)
     return new CollectionStore(store)
   }
@@ -174,13 +179,14 @@ describe('collection', () => {
     expect(await codex.pull(now + 2000)).toMatchObject({ added: 0, issues: 0 })
     const result = journal.records({ codex: 'local' }, [workspace], query).items
     expect(result).toHaveLength(5)
-    expect(result.filter(item => item.text === 'Full answer')).toHaveLength(1)
+    expect(result.filter(item => item.kind === 'assistant-message' && item.text === 'Full answer')).toHaveLength(1)
+    expect(result.find(item => item.kind === 'turn-completed')?.text).toBe('Full answer')
     const normalized = journal.records({ codex: 'local' }, [workspace], { ...query, normalized: true }).items
     expect(normalized.find(item => item.text === 'First message')).toMatchObject({
       detail: { nativeId: 'm1', origin: 'operator' }, normalized: { role: 'user', self: true, sentBy: 'operator' },
     })
     expect(normalized.find(item => item.text === 'Second message')).toMatchObject({ normalized: { role: 'user', self: null } })
-    expect(normalized.find(item => item.text === 'Full answer')).toMatchObject({ normalized: { role: 'assistant', self: false } })
+    expect(normalized.find(item => item.kind==='assistant-message' && item.text === 'Full answer')).toMatchObject({ normalized: { role: 'assistant', self: false } })
     expect(normalized.find(item => item.kind === 'turn-started')).toMatchObject({ normalized: { kind: 'turn', state: 'started' } })
     const toolTurn = [
       line('event_msg', { type: 'task_started', turn_attribution: { turn_id: 'tool-turn', turn_trigger: 'app_tool_create_thread' } }),
@@ -735,8 +741,8 @@ describe('isolated Codex reconciliation', () => {
 describe('Codex delegation evidence', () => {
   const uid = (n: number) => `01234567-1234-7123-8123-${String(n).padStart(12, '0')}`
   const old = now - minute
-  function nativeFixture() {
-    const f = fixture(), journal = f.open()
+  function nativeFixture(matterMode=false) {
+    const f = fixture(matterMode), journal = f.open()
     const home = join(f.path, 'codex'), directory = join(home, 'sessions')
     const sender = join(f.path, 'sender'), receiver = join(f.path, 'receiver')
     for (const path of [directory, sender, receiver]) mkdirSync(path, { recursive: true })
@@ -783,6 +789,115 @@ describe('Codex delegation evidence', () => {
     }
     return { journal, sender, receiver, add, start, line, index, auth, home }
   }
+
+  it('reads verified turn revisions at a fixed waterline, handles late evidence and revokes account access', async () => {
+    const f=nativeFixture()
+    try {
+      const thread=uid(101), turn=uid(102), source=f.add(thread,f.sender)
+      source.append(...source.turn(turn),f.line('response_item',{type:'message',role:'user',id:'u',content:[{text:'check tests'}]}),
+        f.line('event_msg',{type:'user_message',turn_id:turn,item_id:'u'}),
+        f.line('response_item',{type:'message',role:'assistant',id:'a',content:[{text:'interim'}]}))
+      const {codex,service}=f.start()
+      await codex.pull(now)
+      const access=(await service.codexAccess())!
+      expect(access).toBeDefined()
+      const first=await service.readCodexTurns(access,f.sender,thread,access.waterline)
+      expect(first).toHaveLength(1)
+      expect(first[0]).toMatchObject({status:'running',origin:'operator',inputs:[{text:'check tests',sentBy:'operator'}]})
+      source.append(f.line('event_msg',{type:'task_complete',turn_id:turn,last_agent_message:'final'}))
+      await codex.pull(now)
+      const complete=(await service.codexAccess())!
+      const done=await service.readCodexTurns(complete,f.sender,thread,complete.waterline)
+      expect(done[0]).toMatchObject({status:'completed',final:'final',gaps:[]})
+      expect(done[0]?.revision).not.toBe(first[0]?.revision)
+      expect(await service.readCodexTurns(access,f.sender,thread,access.waterline)).toEqual(first)
+      source.append(f.line('event_msg',{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',id:'cmd',
+        command:'pnpm test',status:'completed',exitCode:0,aggregatedOutput:'all passed'}}))
+      await codex.pull(now)
+      const next=(await service.codexAccess())!
+      const revised=await service.readCodexTurns(next,f.sender,thread,next.waterline)
+      expect(revised[0]?.revision).not.toBe(done[0]?.revision)
+      expect(revised[0]?.evidence).toHaveLength(1)
+      expect(await service.readCodexEvidence(next,f.sender,thread,turn,revised[0]!.revision)).toEqual({reason:'binding-unavailable'})
+      const pages=await service.readCodexChangesPage(next,0,next.waterline,1)
+      expect(pages.more).toBe(true)
+      expect(pages.items).toHaveLength(1)
+      f.auth('other-user')
+      await expect(service.readCodexTurns(access,f.sender,thread,access.waterline)).rejects.toThrow('scope')
+      const other=(await service.codexAccess())!
+      await expect(service.readCodexTurns(other,f.sender,thread,other.waterline)).rejects.toThrow('thread')
+    } finally { f.index.close() }
+  })
+
+  it('reviews an independently linked matter through the live collection and retains one adopted delivery',async()=>{
+    const f=nativeFixture(true)
+    const thread=uid(501),turn=uid(502),source=f.add(thread,f.sender)
+    const memory=new MatterMemory(f.journal.store)
+    memory.observe('seed',{source:'DingTalk',group:'group',reference:'seed',at:new Date(now-3_600_000).toISOString(),content:'验证样本'})
+    const target=memory.save({evidence_id:'seed',title:'验证样本',background:'',progress:'待验证',next:'继续收集',action:'wait',reason:'本人推进'})
+    const at=new Date(now-3_600_000).toISOString()
+    f.journal.store.set(workChats(target),[{workspace:f.sender,threadId:thread,at,by:'operator'}])
+    source.append(...source.turn(turn),f.line('response_item',{type:'message',role:'user',id:'input',content:[{text:'核对样本'}]}),
+      f.line('event_msg',{type:'task_complete',turn_id:turn,last_agent_message:'样本已收到'}))
+    const {codex,service}=f.start(),clock=vi.spyOn(Date,'now').mockReturnValue(now+20*60_000)
+    const effects=new Effects(f.journal.store,new HealthBoard())
+    const judge=vi.fn(async(input:object)=>{
+      const evidence=(input as {evidence:{id:string}[]}).evidence[0]!
+      return {decisions:[{kind:'update' as const,id:target,evidence_id:evidence.id,title:'验证样本',background:'',progress:'样本已收到',next:'继续核对',action:'wait' as const,reason:'本人推进'}]}
+    })
+    try {
+      await codex.pull(Date.now())
+      const consumer=new CodexConsumer(f.journal,service,effects,()=>false,()=>true,async()=>{},undefined,judge)
+      effects.start()
+      await effects.idle('codex-consumption')
+      consumer.hint(thread)
+      await effects.idle('codex-consumption')
+      expect(judge).toHaveBeenCalledTimes(1)
+      expect(memory.list()).toMatchObject([{id:target,progress:'样本已收到'}])
+      expect(f.journal.store.db.prepare('SELECT state FROM codex_delivery WHERE turn=?').get(turn)).toMatchObject({state:'adopted'})
+      expect(f.journal.store.tickets.open()).toHaveLength(0)
+    } finally {await effects.drain();clock.mockRestore();f.index.close()}
+  })
+
+  it('recovers post-enablement turns after an outage and lets interrupted discovery candidates yield to later work',async()=>{
+    const f=nativeFixture(true), clock=vi.spyOn(Date,'now')
+    let time=now
+    clock.mockImplementation(()=>time)
+    const {codex,service}=f.start()
+    const effects=new Effects(f.journal.store,new HealthBoard(),()=>time)
+    const judge=vi.fn(async (input:object)=>{
+      const evidence=(input as {evidence:{id:string}[]}).evidence[0]!
+      return {decisions:[{kind:'update' as const,evidence_id:evidence.id,title:'后续验证',background:'测试',progress:'准备完成',next:'继续验证样本',action:'wait' as const,reason:'本人推进'}]}
+    })
+    try {
+      const consumer=new CodexConsumer(f.journal,service,effects,()=>false,()=>true,async()=>{}, {apply:true,judge})
+      effects.start()
+      await effects.idle('codex-consumption')
+      const t=uid(200), source=f.add(t,f.sender)
+      const line=(at:number,type:string,payload:unknown)=>JSON.stringify({timestamp:new Date(at).toISOString(),type,payload})+'\n'
+      for(let index=0;index<25;index++){
+        const turn=uid(300+index),at=now+index+100
+        source.append(line(at,'event_msg',{type:'task_started',turn_attribution:{turn_id:turn,turn_trigger:'composer'}}),
+          line(at+1,'event_msg',{type:'turn_aborted',turn_id:turn}))
+      }
+      const valid=uid(400),at=now+1000
+      source.append(line(at,'event_msg',{type:'task_started',turn_attribution:{turn_id:valid,turn_trigger:'composer'}}),
+        line(at+1,'response_item',{type:'message',role:'user',id:'verified',content:[{text:'接下来验证样本'}]}),
+        line(at+2,'response_item',{type:'message',role:'user',id:'system',content:[{text:'<environment_context>private context</environment_context>'}]}),
+        line(at+3,'event_msg',{type:'task_complete',turn_id:valid,last_agent_message:'已有样本，之后验证'}))
+      time+=20*60_000
+      await codex.pull(time)
+      consumer.hint(t)
+      await effects.idle('codex-consumption')
+      consumer.hint(t)
+      await effects.idle('codex-consumption')
+      expect(judge).toHaveBeenCalledTimes(1)
+      expect(judge.mock.calls[0]![0]).toMatchObject({evidence:[{authorConfidence:'composer-context',contextOnly:true}]})
+      expect(JSON.stringify(judge.mock.calls[0])).not.toContain('private context')
+      expect(new MatterMemory(f.journal.store).list()).toMatchObject([{title:'后续验证'}])
+      expect(f.journal.store.db.prepare('SELECT state FROM codex_discovery WHERE turn=?').get(valid)).toMatchObject({state:'applied'})
+    } finally {await effects.drain();clock.mockRestore();f.index.close()}
+  })
 
   it('keeps each same-turn receipt, inherits one execution, and attributes only observations after its own delivery', async () => {
     const f = nativeFixture()

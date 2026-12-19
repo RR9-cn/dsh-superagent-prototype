@@ -15,14 +15,14 @@ import type { ThreadTurn } from '../../executor/codex-thread-log.ts'
 import type { CodexActivity } from '../../executor/codex-activity.ts'
 import { isOwnNotice, sentNotice } from '../dingtalk-notify.ts'
 import { Effects } from '../effects.ts'
-import type { IntakeReview } from '../intake-review.ts'
+import { IntakeReviewSchema, type IntakeReview } from '../intake-review.ts'
 import { routeIntake } from '../intake-route.ts'
 import { attribution, workChats, type RecentChat } from '../attribution.ts'
 import { candidateCard, candidateTrigger } from '../links.ts'
-import { following, operatorCandidates, related, observeTurn } from '../matter-return.ts'
+import { following, operatorCandidates, related, observeTurn, needsApproval, reconcileOperator, returnEvidence, turnVersion } from '../matter-return.ts'
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
-import { followWork, forwardTo, type FollowDecision, type FollowInput } from '../work-followup.ts'
+import { followWork, forwardTo, FollowDecision, type FollowInput } from '../work-followup.ts'
 import { workStep, workSteps } from '../work-steps.ts'
 import type { MainToolsHost } from '../tools/main.ts'
 import type { CodexSignal, DingTalkSignal, EvalCase } from './cases.ts'
@@ -48,7 +48,8 @@ export type ReplayEvent = { at: string } & (
 export interface WorkSnapshot { kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string }
 export interface ReplayOutcome {
   timeline?: {at:string;matterId:string;ticketId:string;question?:string;following:boolean;progress:string}[]
-  events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string }
+  events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string
+  recordedDecisions?: EvalCase['recordedDecisions'] }
 
 export interface ReplayHost {
   sandboxRoot: string
@@ -69,6 +70,19 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
   const timeline:NonNullable<ReplayOutcome['timeline']>=[]
   const events: ReplayEvent[] = []
   let calls = 0
+  const captured: NonNullable<EvalCase['recordedDecisions']> = []
+  let receiptIndex=0
+  const judge=async(kind:'intake'|'follow',input:object)=>{
+    const fingerprint=key(JSON.stringify(input))
+    const replay=kase.recordedDecisions?.[receiptIndex++]
+    if (kase.recordedDecisions && (!replay || replay.kind!==kind || replay.fingerprint!==fingerprint))
+      throw new Error('Recorded decision does not match the replay input')
+    if (!replay) calls++
+    const raw=replay?.decision ?? (kind==='intake'?await host.intake(input):await host.follow(input as FollowInput))
+    const decision=kind==='intake'?IntakeReviewSchema.parse(raw):FollowDecision.parse(raw)
+    captured.push({kind,fingerprint,decision})
+    return decision
+  }
   const dingtalk = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk')
   const codex = kase.signals.filter((item): item is CodexSignal => item.kind === 'codex')
   let clock = Date.parse(kase.signals[0]?.at ?? new Date().toISOString()) - 60_000
@@ -88,9 +102,10 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const dshChats = [...new Set(codex.filter(turn => turn.role === 'dsh').map(turn => turn.threadId))]
     const boundChat = new Map<string, string>()
     const reported = new Set<string>()
+    const reviewed=new Set<string>()
     const turnsOf = (threadId: string): ThreadTurn[] => codex.filter(turn => turn.threadId === threadId && Date.parse(turn.at) <= clock).map(turn => {
       const ended = turn.endedAt !== undefined && Date.parse(turn.endedAt) <= clock
-      return { id: turn.turnId, by: turn.by as ThreadTurn['by'], startedAt: Date.parse(turn.at), status: ended ? turn.status as ThreadTurn['status'] : 'running',
+      return { id: turn.turnId, revision:turn.revision, by: turn.by as ThreadTurn['by'], startedAt: Date.parse(turn.at), status: ended ? turn.status as ThreadTurn['status'] : 'running',
         ...(ended ? { endedAt: Date.parse(turn.endedAt!) } : {}), ...(turn.text ? { text: turn.text } : {}),
         ...(ended && turn.final ? { final: turn.final } : {}), items: [] }
     })
@@ -169,7 +184,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       const card = await candidateCard(links, candidate, context)
       const routed = await routeIntake({ engine, store, toolHost, signal: host.signal, now: () => clock,
         live: () => engine.candidate(triggerId)?.evalId === evalId,
-        review: async input => { calls++; return host.intake(input) }, projects: () => host.projects(), localWorkspace: host.localWorkspace,
+        review: async input => judge('intake',input) as Promise<IntakeReview>, projects: () => host.projects(), localWorkspace: host.localWorkspace,
         chats: async () => recentChats() }, candidate, card)
       if (routed) log({ type: 'intake', ...routed })
     }, { limit: () => 1 })
@@ -188,7 +203,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       ticketChat: ticket => (threadId => threadId ? { threadId, workspace: codex.find(turn => turn.threadId === threadId)?.workspace ?? '' } : undefined)(boundChat.get(ticket.id)),
       operatorActive: ticket => operatorActiveIn(boundChat.get(ticket.id)),
       activities: async () => activities(),
-      judge: async input => { calls++; const decision = await host.follow(input)
+      judge: async input => { const decision = await judge('follow',input) as FollowDecision
         log({ type: 'followup', workId: input.work.work_id, kind: input.work.kind, decision, evidence: input.new_evidence.map(item => item.id),
           ...(input.codex_chat ? { chat: input.codex_chat.thread_id } : {}) }); return decision } })
 
@@ -222,9 +237,29 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         const dispatch=turns.findLast(t=>t.by==='dsh' && t.status==='completed')
         if (!dispatch) continue
         const request=store.triggers.get(ticket.origin.triggerId)?.text??''
-        // Offline fixtures without a reviewer use only explicitly linked turns.
-        for (const turn of operatorCandidates(turns,dispatch.id,Date.parse(ticket.createdAt)).filter(t=>related(t,ticket,request)))
-          observeTurn(store,ticket,thread,turn)
+        if (kase.codexReviews) {
+          for (const receipt of kase.codexReviews.filter(r=>r.threadId===thread && r.at<=clock && !reviewed.has(r.id))) {
+            const batch=receipt.batch.map(item=>turns.find(turn=>turn.id===item.id && turnVersion(turn)===item.revision && turn.status==='completed'))
+            if (batch.some(turn=>!turn) || receipt.selected.some(id=>!batch.some(turn=>turn?.id===id))) continue
+            if (needsApproval(ticket)) continue
+            reviewed.add(receipt.id)
+            const selected=batch.flatMap(turn=>turn && receipt.selected.includes(turn.id)?[turn]:[])
+            store.atomic(()=>{
+              for (const turn of selected) observeTurn(store,ticket,thread,turn,true)
+              const last=selected.at(-1)
+              if (!last) return
+              if (receipt.decision.outcome==='pass') {
+                const reported=engine.report(ticket.id,{state:'ready',summary:receipt.decision.reason})
+                returnEvidence(store,ticket,reported.updatedAt,receipt.decision.reason,'等待事项目标确认','录制验收 '+last.id)
+                reconcileOperator(store,reported,thread,last.id,receipt.decision)
+              } else reconcileOperator(store,ticket,thread,last.id,receipt.decision)
+            })
+          }
+        } else {
+          // Historical fixtures without a recorded review preserve their explicit relation checks.
+          for (const turn of operatorCandidates(turns,dispatch.id,Date.parse(ticket.createdAt)).filter(t=>related(t,ticket,request)))
+            observeTurn(store,ticket,thread,turn)
+        }
         const progress=matters.list(true).find(m=>m.id===ticket.matterId)?.progress??''
         const snapshot={matterId:ticket.matterId,ticketId,question:ticket.attention?.question,following:following(store,ticket),progress}
         const previous=timeline.findLast(t=>t.ticketId===ticketId)
@@ -279,7 +314,8 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         ...(matter.ticketId ? { ended: `ticket:${matter.ticketId}` } : matter.closed ? { ended: 'closed' } : {}) })),
     ]
     await effects.drain()
-    return { events, works, calls, timeline }
+    if (kase.recordedDecisions && receiptIndex!==kase.recordedDecisions.length) throw new Error('Unused recorded decisions')
+    return { events, works, calls, recordedDecisions:captured, timeline }
   } catch (error) {
     return { events, works: [], calls, error: error instanceof Error ? error.message : String(error) }
   } finally {

@@ -1,3 +1,4 @@
+import type { Collection } from '../app/collection/index.ts'
 import { operatorBatch, selectOperatorTurns } from './operator-review.ts'
 import { MatterMemory } from '../app/matter-memory.ts'
 import { workChats } from '../app/work-keys.ts'
@@ -87,6 +88,8 @@ export class CodexExecutor implements Executor {
   private readonly catalog: CodexTicketBridge
   private readonly roots: string[]
   private readonly quietMs: number
+  private collection?: Collection
+  useCollection(collection: Collection) { this.collection = collection; this.effects.cancel('codex-operator-watch','scan') }
 
   constructor(private readonly store: Store, private readonly effects: Effects,
     config: NonNullable<Machine['codexExecutor']>, private readonly engine: () => EngineForExecutor,
@@ -106,7 +109,7 @@ export class CodexExecutor implements Executor {
     effects.handle('codex-acceptance', ({ ticketId, turnId, operatorTurn }) => this.acceptance(ticketId, turnId, operatorTurn),
       { limit: () => this.paused() ? 0 : 1 })
     effects.handle('codex-operator-watch', async () => {
-      await this.watchOperator()
+      if (!this.collection) await this.watchOperator()
       throw new PollAgain('Next look at the operator\'s Codex turns', WATCH_MS)
     }, { limit: () => this.paused() ? 0 : 1 })
     if (!effects.pending('codex-operator-watch', 'scan')) effects.enqueue('codex-operator-watch', 'scan', {})
@@ -114,10 +117,28 @@ export class CodexExecutor implements Executor {
 
   /** When the operator last worked in each open ticket's chat, as the latest watch saw it. */
   private readonly activity = new Map<string, number>()
-  private readTurns(binding: Binding, options: { since?: number; tail?: boolean }): Promise<ThreadTurn[] | undefined> {
+  private readTurns(binding: Binding, options: { since?: number; tail?: boolean }, ticketId?: string): Promise<ThreadTurn[] | undefined> {
+    if (this.collection && binding.threadId && ticketId) {
+      if (!this.open(ticketId)) return Promise.resolve(undefined)
+      return this.collection.codexBusinessTurns(binding.workspace,binding.threadId,options.since,ticketId)
+    }
     return binding.threadId ? localCodexThreadTurns(binding.workspace, binding.threadId, this.signal, options) : Promise.resolve(undefined)
   }
 
+  private subscription(ticketId: string, binding: Binding) {
+    if (!this.collection) return
+    const id=key(ticketId,binding.workspace,binding.threadId ?? '',binding.turnId ?? '')
+    const row=this.store.db.prepare('SELECT epoch,access FROM codex_subscription WHERE id=? AND active=1').get(id)
+    if (row) return {id,epoch:Number(row.epoch),access:String(row.access)}
+  }
+  private pendingTurns(ticketId: string, binding: Binding, turns: ThreadTurn[]) {
+    if (!this.collection) return turns
+    const sub=this.subscription(ticketId,binding)
+    if (!sub) return []
+    const rows=this.store.db.prepare("SELECT turn,revision FROM codex_delivery WHERE subscription=? AND epoch=? AND state='candidate'").all(sub.id,sub.epoch)
+    const pending=new Set(rows.map(row=>key(String(row.turn),String(row.revision))))
+    return turns.filter(turn=>pending.has(key(turn.id,turnVersion(turn))))
+  }
   /** When the operator last typed in the ticket's Codex chat, or worked there now; undefined when DSH has not seen them there. */
   operatorActiveAt(ticketId: string): number | undefined { return this.activity.get(ticketId) }
   /** Whether the operator worked in the ticket's chat within `withinMs`, so the ticket is theirs to look at. */
@@ -130,14 +151,13 @@ export class CodexExecutor implements Executor {
    * Records the operator's activity in each open ticket's chat. Once they stop for `OPERATOR_ACTIVE_MS` after working there
    * on a ticket waiting for review, checks the whole chat again, so what they finished themselves can complete the ticket.
    */
-  private async watchOperator(now = Date.now()) {
-    if (this.store.matterMode) {
+  async watchOperator(now = Date.now(), threadId?: string) {
+    if (this.store.matterMode && !this.collection) {
       for (const matter of new MatterMemory(this.store).list()) {
         if (matter.ticketId || matter.dismissed) continue
         for (const chat of this.store.get(workChats(matter.id)) ?? []) {
-          if (!this.accepts(chat.workspace) || this.paused()) continue
-          const turns = await localCodexThreadTurns(chat.workspace,chat.threadId,this.signal,
-            {since:Date.parse(chat.at),tail:true}).catch(()=>undefined)
+          if (!this.accepts(chat.workspace) || this.paused() || threadId && chat.threadId !== threadId) continue
+          const turns = await localCodexThreadTurns(chat.workspace,chat.threadId,this.signal,{since:Date.parse(chat.at),tail:true}).catch(()=>undefined)
           if (!turns || this.paused() || !this.accepts(chat.workspace) ||
               !this.store.get(workChats(matter.id))?.some(c=>c.threadId===chat.threadId && c.workspace===chat.workspace)) continue
           for (const turn of turns) if (turn.startedAt > Date.parse(chat.at)) returnIndependent(this.store,matter,chat.threadId,turn)
@@ -147,18 +167,19 @@ export class CodexExecutor implements Executor {
     for (const ticket of this.store.tickets.open()) {
       if (ticket.executionTarget !== 'codex' || !this.authorized(ticket)) continue
       const binding = readBinding(this.store, ticket.id)
-      if (!binding?.threadId || !binding.turnId || binding.current || !this.accepts(binding.workspace)) continue
-      const turns = await this.readTurns(binding, { since: Date.parse(ticket.createdAt), tail: true }).catch(() => undefined)
+      if (!binding?.threadId || threadId && binding.threadId !== threadId || !binding.turnId || binding.current || !this.accepts(binding.workspace)) continue
+      const turns = await this.readTurns(binding, { since: Date.parse(ticket.createdAt), tail: true }, ticket.id).catch(() => undefined)
       if (!turns) continue
       if (!this.open(ticket.id) || readBinding(this.store,ticket.id)?.turnId !== binding.turnId) continue
       const mine = operatorCandidates(turns,binding.turnId,binding.sentAt ?? Date.parse(ticket.createdAt))
       const at = operatorActivity(mine, now)
       if (at === undefined) this.activity.delete(ticket.id); else this.activity.set(ticket.id, at)
-      const latest = mine.at(-1)
+      const pending = this.pendingTurns(ticket.id,binding,mine)
+      const latest = pending.at(-1)
       if (!latest || latest.status !== 'completed' || turns.some(turn => turn.status === 'running') || at === undefined
-        || now - at < OPERATOR_ACTIVE_MS || binding.operatorTurn === turnVersion(latest) || !binding.turnId) continue
+        || now - at < OPERATOR_ACTIVE_MS || (!this.collection && binding.operatorTurn === turnVersion(latest)) || !binding.turnId) continue
       if (!this.canReviewOperator(ticket, binding, binding.turnId)) continue
-      const id = key(ticket.id, binding.turnId, turnVersion(latest))
+      const id = key(ticket.id, binding.turnId, ...pending.map(turnVersion))
       if (!this.effects.pending('codex-acceptance', id)) {
         this.effects.enqueue('codex-acceptance', id, { ticketId: ticket.id, turnId: binding.turnId, operatorTurn: turnVersion(latest) })
       }
@@ -248,7 +269,7 @@ export class CodexExecutor implements Executor {
   }
 
   private applyAcceptance(ticketId: string, turnId: string, assignmentId: string | undefined, decision: AcceptanceDecision,
-    operatorTurn?: string, reviewed?: { version?: string; selected: ThreadTurn[]; cursor?: string }) {
+    operatorTurn?: string, reviewed?: { version?: string; selected: ThreadTurn[]; cursor?: string; batch?: ThreadTurn[]; discovery?: string[]; owner?: {id:string;epoch:number;access:string} }) {
     if (this.paused()) return
     this.store.atomic(() => {
       const ticket = this.open(ticketId, assignmentId)
@@ -257,6 +278,36 @@ export class CodexExecutor implements Executor {
       if (reviewed) {
         if (!saved.threadId || saved.operatorTurn !== reviewed.cursor ||
             reviewContext(this.store,ticket)?.version !== reviewed.version) return
+        if (this.collection) {
+          const owner=this.subscription(ticketId,saved)
+          if (!reviewed.owner || JSON.stringify(owner)!==JSON.stringify(reviewed.owner) || !reviewed.batch?.length) return
+          const selected=new Set(reviewed.selected.map(turn=>turn.id))
+          for (const turn of reviewed.batch) {
+            if (!this.store.db.prepare("SELECT 1 FROM codex_delivery WHERE subscription=? AND epoch=? AND turn=? AND revision=? AND state='candidate'")
+              .get(owner!.id,owner!.epoch,turn.id,turnVersion(turn))) return
+          }
+          if (decision.outcome==='pass' && reviewed.selected.some(turn=>!!this.store.db.prepare(`SELECT 1 FROM codex_delivery d
+            JOIN codex_subscription s ON s.id=d.subscription AND s.epoch=d.epoch
+            WHERE s.thread=? AND s.target<>? AND d.turn=? AND d.revision=? AND d.state IN ('candidate','adopted')`)
+            .get(saved.threadId!,ticketId,turn.id,turnVersion(turn)))) {
+            decision={outcome:'uncertain',reason:'同一轮次与多个目标关联，暂缓验收。',checks:[]}
+          }
+          if (decision.outcome==='pass' && reviewed.selected.length) {
+            const last=reviewed.selected.at(-1)!
+            const later=!!this.store.db.prepare(`SELECT 1 FROM codex_delivery d JOIN codex_turn_revision r
+              ON r.turn=d.turn AND r.revision=d.revision AND r.access=? AND r.workspace=? AND r.thread=?
+              WHERE d.subscription=? AND d.epoch=? AND d.state='adopted' AND r.value ->> '$.startedAt'>?`)
+              .get(owner!.access,saved.workspace,saved.threadId!,owner!.id,owner!.epoch,last.startedAt)
+            if (later) decision={outcome:'uncertain',reason:'较早轮次订正，仍需核对最近相关结果。',checks:[]}
+          }
+          const reviewedAt=Date.now()
+          const batch=reviewed.batch.map(turn=>({id:turn.id,revision:turnVersion(turn)}))
+          this.store.db.prepare('INSERT OR IGNORE INTO codex_review VALUES(?,?,?,?,?,?,?)')
+            .run(key(owner!.id,String(owner!.epoch),JSON.stringify(batch)),owner!.id,owner!.epoch,reviewedAt,
+              JSON.stringify(batch),JSON.stringify([...selected]),JSON.stringify(decision))
+          for (const turn of reviewed.batch) this.store.db.prepare('UPDATE codex_delivery SET state=?,reason=? WHERE subscription=? AND epoch=? AND turn=? AND revision=?')
+            .run(selected.has(turn.id)?'adopted':reviewed.discovery?.includes(turn.id)?'discoverable':'excluded',decision.reason,owner!.id,owner!.epoch,turn.id,turnVersion(turn))
+        }
         for (const turn of reviewed.selected) observeTurn(this.store,ticket,saved.threadId,turn,true)
       }
       const last = reviewed?.selected.at(-1)
@@ -288,10 +339,14 @@ export class CodexExecutor implements Executor {
     const binding = readBinding(this.store, ticketId)
     const rerun = !!operatorTurn
     if (!ticket || !binding?.threadId || !(rerun ? this.canReviewOperator(ticket,binding,turnId) : this.canAccept(ticket,binding,turnId))) return
-    if (rerun ? binding.operatorTurn === operatorTurn : binding.acceptanceTurn === turnId) return
+    if (rerun ? !this.collection && binding.operatorTurn === operatorTurn : binding.acceptanceTurn === turnId) return
     const assignment = latestAssignment(ticket)
-    const hold = (reason: string) => this.applyAcceptance(ticketId, turnId, assignment?.id, { outcome: 'uncertain', reason, checks: [] },
-      operatorTurn)
+    const owner=rerun?this.subscription(ticketId,binding):undefined
+    if (rerun && this.collection && !owner) return
+    const hold = (reason: string) => {
+      if (rerun && this.collection) throw new Error(reason)
+      this.applyAcceptance(ticketId, turnId, assignment?.id, { outcome: 'uncertain', reason, checks: [] },operatorTurn)
+    }
     try {
       const observed = await localCodexTerminalTurn(binding.workspace, binding.threadId, turnId, this.signal)
       if (observed?.status !== 'completed') {
@@ -299,12 +354,17 @@ export class CodexExecutor implements Executor {
         hold('未读到同一工单原轮次的完成记录。')
         return
       }
-      const history = await this.readTurns(binding, { since: Date.parse(ticket.createdAt) - 60_000 }).catch(() => undefined)
+      const history = await this.readTurns(binding, { since: Date.parse(ticket.createdAt) - 60_000 }, ticket.id).catch(() => undefined)
+      if (this.collection && (!history || !history.some(turn=>turn.id===turnId && turn.status==='completed'))) {
+        throw new PollAgain('等待消息中心原派工轮次及证据',30_000)
+      }
       const sentAt = binding.sentAt ?? Date.parse(ticket.createdAt)
       const candidates = operatorCandidates(history ?? [],turnId,sentAt)
-      const latest = candidates.at(-1)
+      const pending = this.pendingTurns(ticketId,binding,candidates)
+      const latest = pending.at(-1)
+      if (this.collection && rerun && !history) throw new Error('中心会话版本不可读取')
       if (rerun && (!latest || turnVersion(latest) !== operatorTurn || history?.some(t=>t.status==='running'))) return
-      const batch = rerun ? operatorBatch(candidates,binding.operatorTurn) : undefined
+      const batch = rerun ? operatorBatch(pending,this.collection?undefined:binding.operatorTurn) : undefined
       const dispatched = history?.filter(t=>t.by==='dsh' && t.status==='completed')
       const evidence = batch?.input.evidence ?? (dispatched?.length
         ? chatEvidence(dispatched.map(t=>t.items)) : acceptanceEvidence(observed.items ?? []))
@@ -328,7 +388,10 @@ export class CodexExecutor implements Executor {
       }
       const snapshot = batch ? reviewContext(this.store,ticket) : undefined
       if (batch && this.store.matterMode && ticket.matterId && !snapshot) return
-      const input: AcceptanceRequest = { requests, evidence, ...batch?.input,
+      const delegations=owner?this.store.db.prepare(`SELECT relation,child_thread,child_turn,state FROM codex_delegation_candidate
+        WHERE subscription=? AND epoch=? ORDER BY at DESC LIMIT 12`).all(owner.id,owner.epoch).map(row=>({
+          relation:String(row.relation),threadId:String(row.child_thread),turnId:String(row.child_turn),state:String(row.state)})):undefined
+      const input: AcceptanceRequest = { requests, evidence, ...batch?.input,...(delegations?.length?{delegations}:{}),
         ...(snapshot ? {context:{goal:snapshot.goal,background:snapshot.background,progress:snapshot.progress,question:snapshot.question,
           notes:snapshot.notes,supplements:snapshot.supplements}} : {}),
         result: redactSecrets(assignment?.report?.summary ?? '').slice(0,1200) }
@@ -337,12 +400,12 @@ export class CodexExecutor implements Executor {
         if (!end || !this.reviewAcceptance) return
         const review = selectOperatorTurns(batch,input,await this.reviewAcceptance(input))
         if (!review) throw new Error('人工轮次归属结果缺失或引用了无效轮次。')
-        const fresh = await this.readTurns(binding,{since:Date.parse(ticket.createdAt)-60_000})
+        const fresh = await this.readTurns(binding,{since:Date.parse(ticket.createdAt)-60_000},ticket.id)
         if (!fresh || fresh.some(t=>t.status==='running')) return
         const current = operatorCandidates(fresh,turnId,sentAt)
         if (current.length !== candidates.length || current.some((t,i)=>turnVersion(t)!==turnVersion(candidates[i]!))) return
         this.applyAcceptance(ticketId,turnId,assignment?.id,review.decision,turnVersion(end),
-          {version:snapshot?.version,selected:review.selected,cursor:binding.operatorTurn})
+          {version:snapshot?.version,selected:review.selected,cursor:binding.operatorTurn,batch:batch.turns,discovery:review.discovery,owner})
         return
       }
       const deterministic = checkRequestedTest(input)
@@ -362,7 +425,15 @@ export class CodexExecutor implements Executor {
       const decision = validatedAcceptance(input, await this.reviewAcceptance(input))
       this.applyAcceptance(ticketId, turnId, assignment?.id, decision)
     } catch (error) {
-      if (rerun) throw error
+      if (rerun || error instanceof PollAgain) {
+        if (rerun && owner && !(error instanceof PollAgain)) {
+          this.store.db.prepare(`UPDATE codex_delivery SET attempts=attempts+1,state=CASE WHEN attempts>=7 THEN 'failed' ELSE state END,
+            reason='operator review unavailable' WHERE subscription=? AND epoch=? AND state='candidate'
+            AND EXISTS(SELECT 1 FROM codex_subscription s WHERE s.id=codex_delivery.subscription AND s.epoch=codex_delivery.epoch AND s.active=1)`)
+            .run(owner.id,owner.epoch)
+        }
+        throw error
+      }
       hold(unavailableAcceptance)
     }
   }

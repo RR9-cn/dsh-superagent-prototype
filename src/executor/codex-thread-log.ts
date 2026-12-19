@@ -14,6 +14,7 @@ import { originalRollout } from './codex-history.ts'
 export type TurnOrigin = 'operator' | 'dsh' | 'other'
 export interface ThreadTurn {
   id: string
+  revision?: string
   by: TurnOrigin
   startedAt: number
   endedAt?: number
@@ -59,19 +60,19 @@ function turnFold() {
     const payload = record?.payload
     const at = Date.parse(record?.timestamp)
     if (!payload || !Number.isFinite(at)) return
-    if (record.type === 'event_msg' && payload.type === 'task_started') {
+    if (record.type === 'event_msg' && ['task_started','turn_started'].includes(payload.type)) {
       const id = payload.turn_attribution?.turn_id ?? payload.turn_id
       if (typeof id !== 'string') return
-      current = { id, by: turnOrigin(payload.turn_attribution?.turn_trigger), startedAt: at, status: 'running', items: [] }
+      current = { id, by: turnOrigin(payload.turn_attribution?.turn_trigger ?? payload.turn_trigger), startedAt: at, status: 'running', items: [] }
       turns.set(id, current)
       return
     }
     const turn = typeof payload.turn_id === 'string' ? turns.get(payload.turn_id) : current
     if (!turn) return
-    if (record.type === 'event_msg' && payload.type === 'task_complete') {
+    if (record.type === 'event_msg' && ['task_complete','task_completed','turn_complete','turn_completed'].includes(payload.type)) {
       turn.status = 'completed'; turn.endedAt = at
       if (typeof payload.last_agent_message === 'string') turn.final = payload.last_agent_message
-    } else if (record.type === 'event_msg' && payload.type === 'turn_aborted') {
+    } else if (record.type === 'event_msg' && ['turn_aborted','task_aborted','turn_failed','task_failed'].includes(payload.type)) {
       turn.status = 'aborted'; turn.endedAt = at
     } else if (record.type === 'event_msg' && payload.type === 'item_completed'
       && ['CommandExecution', 'McpToolCall'].includes(payload.item?.type)) {
