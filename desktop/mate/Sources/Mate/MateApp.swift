@@ -8,7 +8,7 @@ final class MateState {
     var setLevel: (String) async throws -> Void = { _ in throw URLError(.notConnectedToInternet) }
     var approve: (Ticket) async throws -> Void = { _ in throw URLError(.notConnectedToInternet) }
     var picked: [String:Date] = [:]
-    var notes: [Ticket] { (feed.tickets.filter(\.canConfirmCompletion) + feed.results).filter { picked[$0.id] != $0.updatedAt } }
+    var notes: [Ticket] { feed.tickets.filter { $0.canConfirmCompletion && picked[$0.id] != $0.updatedAt } }
     var feed = TicketFeed.empty
     var connected = false
     var selected: Ticket?
@@ -30,9 +30,6 @@ final class MateState {
     var holdFailed = false
     var holdingSteps: Set<String> = []
     var panelOpen = false
-    /// Set for about two seconds after a ticket ends, so it shows that something just finished.
-    var finishedAt: Date?
-
     var attention: [Ticket] { feed.tickets.filter { ticket in (ticket.needsYou || ticket.step != nil) && !heldTickets.contains { $0.id == ticket.id } } }
     var working: [Ticket] { feed.tickets.filter { $0.stage == .working && $0.step == nil } }
     /// Waiting on someone else and not yet overdue.
@@ -48,7 +45,6 @@ final class MateState {
     var baseMood: Face.Mood {
         if !connected { return .offline }
         if quiet { return .holding }
-        if finishedAt != nil { return .done }
         if blocked != nil { return .blocked }
         if !attention.isEmpty || countingDown != nil || countingMatter != nil { return .wants }
         return working.contains(where: { $0.action != "queued" }) ? .working : .idle
@@ -110,8 +106,6 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Tickets whose pending notice is a reminder. A desktop note does not replace it, so the bubble still appears.
     private var reminders = Set<String>()
     private var previousReminders: [String: Date]?
-    private var previousResults: Set<String>?
-    private var finishFlash: Task<Void, Never>?
     private var presented: Ticket?
     private var presentedReminder = false
 
@@ -270,16 +264,6 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.toolTip = "Mate · " + model.statusText(mood)
     }
 
-    /// Shows for about two seconds that a ticket just ended.
-    private func flashDone() {
-        model.finishedAt = .now
-        finishFlash?.cancel()
-        finishFlash = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.2))
-            if !Task.isCancelled { self?.model.finishedAt = nil }
-        }
-    }
-
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func refresh() async {
@@ -306,9 +290,6 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previousReminders = reminded
             if let presented, current[presented.id] != presented.noticeKey { clearNotice() }
             previous = current
-            let finished = Set(feed.results.map(\.id))
-            if let previousResults, !finished.subtracting(previousResults).isEmpty { flashDone() }
-            previousResults = finished
             model.connected = true
             model.feed = feed
             let steps = Set(feed.tickets.compactMap(\.step?.id) + feed.matters.compactMap(\.step?.id))
