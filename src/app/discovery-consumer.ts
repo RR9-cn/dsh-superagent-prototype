@@ -5,7 +5,8 @@ import { attribution, openWorks, recordAttribution, type Work } from './attribut
 import type { Collection } from './collection/index.ts'
 import type { CollectionStore, CollectedRecord } from './collection/store.ts'
 import { isOwnNotice, operatorChat, stopRequest } from './dingtalk-notify.ts'
-import { memorySignal, routineAcknowledgement } from './dingtalk-memory-signal.ts'
+import { imageMarker, safeBody } from './dingtalk-image.ts'
+import { shortAddition, memorySignal, routineAcknowledgement } from './dingtalk-memory-signal.ts'
 import type { DiscoveryReview } from './intake-review.ts'
 import { MatterMemory } from './matter-memory.ts'
 import { holdRequest } from './work-steps.ts'
@@ -18,6 +19,8 @@ type Route = { group: string; id: string; seq: number; state: string; admission:
 type Options = { matterEnabled?: boolean; groups?: readonly string[]; projects?(): string[] | Promise<string[]> }
 const digest = (body: string) => createHash('sha256').update(body.trim()).digest('hex')
 const QUIET = 120_000, MAX_WAIT = 600_000, DAILY_REVIEWS = 48
+const discoverySignal = (text:string) => memorySignal(text) ||
+  /明天|明早|今晚|截止|负责|需要|请|麻烦|安排|跟进|对账|变更|新增|调整/.test(text)
 const ROUTE_FIELDS = "group_id AS 'group',message_id AS id,seq,state,admission,updated,owner,retry_at,failures"
 
 /** Within a single authorized conversation, group references first. Topic hints never grant authority. */
@@ -134,7 +137,7 @@ export class DiscoveryConsumer {
       updated=CASE WHEN message_route.admission IS excluded.admission THEN message_route.updated ELSE excluded.updated END,
       retry_at=0,failures=0`)
       .run(...this.partition(access), message.conversationId, message.messageId, state, encoded, this.now())
-    this.journal.store.db.prepare(`UPDATE message_route SET state='candidate',retry_at=0 WHERE connection=? AND generation=? AND mode=?
+    if (old?.admission !== encoded) this.journal.store.db.prepare(`UPDATE message_route SET state='candidate',retry_at=0 WHERE connection=? AND generation=? AND mode=?
       AND group_id=? AND message_id!=? AND state='deferred-context' AND admission IS NOT NULL`)
       .run(...this.partition(access),message.conversationId,message.messageId)
     this.wake()
@@ -378,8 +381,11 @@ export class DiscoveryConsumer {
       const placed = store.get(attribution(triggerId))
       if (placed && placed.via !== 'conversation') { this.transition(access, row, 'existing', placed.workId); return }
       const operator=operatorChat(store).operator
-      const signal=memorySignal(trigger.text)||admission.replyToMessageId||record.direction==='out'||trigger.actor.id===operator||
-        /明天|明早|今晚|截止|负责|需要|请|麻烦|安排|跟进|对账|变更|新增|调整/.test(trigger.text)
+      const fragment = shortAddition(trigger.text) || imageMarker(trigger.text)
+      const signal = discoverySignal(trigger.text) || admission.replyToMessageId || record.direction==='out' ||
+        trigger.actor.id===operator || fragment && (this.works().some(work=>work.conversations.includes(row.group)) ||
+          store.read.dingTalkConversation(row.group,8,trigger.at).some(item=>dingTalkMeta(item.meta)?.senderId===trigger.actor.id &&
+            Date.parse(trigger.at)-Date.parse(item.at)<MAX_WAIT && discoverySignal(item.text)))
       if (routineAcknowledgement(trigger.text) || !signal) { this.transition(access,row,'background'); return }
       this.transition(access, row, 'candidate')
     })
@@ -389,11 +395,11 @@ export class DiscoveryConsumer {
     if (!access) return []
     return openWorks(this.journal.store, this.now()).filter(work => {
       if (!work.conversations.length || !work.conversations.every(group => this.collection.canReadDingTalkConversation(group))) return false
-      if (!work.conversations.some(group=>work.messages.some(message=>{
+      if (!work.references?.some(({group,message})=>{
         const record=this.collection.readDingTalkLatest(access,group,message)
         const trigger=this.journal.store.triggers.get(key('dingtalk',group,message))
         return record && trigger && this.usable(record) && record.detail?.sender===trigger.actor.id && record.text?.trim()===trigger.text.trim()
-      }))) return false
+      })) return false
       const ticket = work.ticketId && this.journal.store.tickets.get(work.ticketId)
       return work.kind === 'matter' || !!ticket && !!this.host.authorized?.(ticket)
     })
@@ -416,18 +422,27 @@ export class DiscoveryConsumer {
     const works = this.works(), operator = operatorChat(store).operator
     const group = batch[0]!.row.group
     const ids = new Set(batch.map(item=>item.trigger.id))
-    const nearby = store.read.dingTalkConversation(group,30,batch[0]!.trigger.at).filter(item => {
+    const context = (works: Work[]) => store.read.dingTalkConversation(group,30+batch.length,new Date(Date.parse(batch.at(-1)!.trigger.at)+1).toISOString()).filter(item => {
       if (ids.has(item.id) || store.triggers.disposition(item.id)?.filtered) return false
       const meta = dingTalkMeta(item.meta), record = meta && this.collection.readDingTalkLatest(access,group,meta.messageId)
       return record && this.usable(record) && record.detail?.sender === meta?.senderId && record.text?.trim() === item.text.trim()
-    }).map(item => ({ message_id:item.id,at:item.at,text:item.text.slice(0,400) }))
-    const messages = batch.map(({ row, trigger, verified }) => ({ message_id:row.id,text:trigger.text,
+    }).slice(0,30).reverse().map(item => {
+      const meta = dingTalkMeta(item.meta)!
+      const placed = store.get(attribution(item.id))
+      const linked = works.filter(w=>w.references?.some(ref=>ref.group===group && ref.message===meta.messageId))
+      const owner = placed && placed.via !== 'conversation' ? placed.workId : !placed && linked.length===1 ? linked[0]?.id : undefined
+      return { message_id:meta.messageId,conversation:group,sender:meta.senderId,quote:meta.quotedMessageId,
+        work_id:owner && works.some(w=>w.id===owner) ? owner : undefined,at:item.at,text:safeBody(item.text).slice(0,400) }
+    })
+    const nearby = context(works)
+    const messages = batch.map(({ row, trigger, verified }) => ({ message_id:row.id,conversation:group,text:safeBody(trigger.text),
       at:trigger.at,sender:trigger.actor.id,operator_wrote:trigger.actor.id === operator || verified.record.direction==='out',
       quote:verified.admission.replyToMessageId }))
     const groups = discoveryTopics(messages, [...projects, ...works.map(work => work.title)])
     const decision = await this.host.judge({ messages, groups, context:nearby, known_projects:projects,
-      open_work:works.map(work=>({work_id:work.id,title:work.title,kind:work.kind})) })
+      open_work:works.map(work=>({work_id:work.id,title:work.title,kind:work.kind,here:work.conversations.includes(group),next:work.next})) })
     if (!this.current(access) || !this.collection.canReadDingTalkConversation(group)) return
+    if (JSON.stringify(context(this.works())) !== JSON.stringify(nearby)) return
     const decisions = new Map(decision.decisions.map(item=>[item.message_id,item]))
     if (decisions.size !== batch.length || decisions.size !== decision.decisions.length || batch.some(item=>!decisions.has(item.row.id)))
       throw new Error('Incomplete discovery batch result')
@@ -455,6 +470,21 @@ export class DiscoveryConsumer {
           this.transition(access,row,'existing',existing); owners.set(row.id,existing); continue
         }
         const currentWorks = this.works()
+        if (shortAddition(trigger.text) || imageMarker(trigger.text)) {
+          // A judgment must agree with a unique recent referent. Never create work from a fragment.
+          const anchors = [...nearby.filter(m=>m.at<trigger.at && !routineAcknowledgement(m.text)),
+            ...messages.slice(0,batch.findIndex(item=>item.row===row)).map(m=>({...m,work_id:owners.get(m.message_id)}))]
+            .filter(m=>m.message_id!==row.id && m.at<=trigger.at && (verified.admission.replyToMessageId
+              ? m.message_id===verified.admission.replyToMessageId
+              : m.sender===trigger.actor.id && Date.parse(trigger.at)-Date.parse(m.at)<=MAX_WAIT))
+            .sort((a,b)=>a.at.localeCompare(b.at)).slice(-6)
+          const possible = new Set(anchors.map(m=>m.work_id).filter(Boolean))
+          const chosen = result.kind==='existing' && (result.work_id ?? owners.get(result.same_as_message_id ?? ''))
+          if (!chosen || possible.size!==1 || !possible.has(chosen) || anchors.at(-1)?.work_id!==chosen) {
+            if (result.kind!=='background') this.transition(access,row,'deferred-context')
+            continue
+          }
+        }
         if (result.kind==='deferred') { this.transition(access,row,'deferred-context'); continue }
         if (result.kind==='existing') {
           const owner = result.work_id ?? (result.same_as_message_id ? owners.get(result.same_as_message_id) : undefined)

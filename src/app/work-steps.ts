@@ -3,7 +3,9 @@
  * to that work's Codex chat two minutes later unless they say 「等等」. A ticket's step goes to its chat as a note Input, so
  * it stays inside the ticket's original Mandate and the usual delivery and acceptance apply. Unassigned work cannot send to Codex. Each piece of work counts down at most one step at a time.
  */
-import { relatedAfterDispatch } from './matter-return.ts'
+import type { DingTalkOrigin } from './dingtalk-origin.ts'
+import type { ImageReading } from './dingtalk-image.ts'
+import { operatorCandidates, turnVersion } from './matter-return.ts'
 import { ticketStage } from '../core/index.ts'
 import { family,record } from '../kv.ts'
 import { type ThreadTurn, operatorActivity } from '../executor/codex-thread-log.ts'
@@ -22,7 +24,15 @@ const RECHECK_MS = 60_000
 const BEIJING = 8 * 3_600_000
 
 /** A message cited for a step or a judgment; `from` says whether the operator, the requester or someone else wrote it. */
-export interface WorkEvidence { id: string; at: string; from: 'operator' | 'requester' | 'other'; sender?: string; text: string }
+export interface WorkEvidence {
+  id: string
+  at: string
+  from: 'operator' | 'requester' | 'other'
+  sender?: string
+  text: string
+  origin?: DingTalkOrigin
+  image?: ImageReading
+}
 /** A Codex chat a piece of work is pushed in: DSH's own chat for a ticket, the operator's own chat for a matter. */
 export interface WorkChat { threadId: string; workspace: string; title: string; owner: 'dsh' | 'operator' }
 
@@ -189,11 +199,13 @@ export function workSteps(host: StepHost): (step: Omit<WorkStep, 'proposedAt' | 
     const observed = step.chat ? await host.turns?.(step.chat) ?? [] : []
     const binding=ticket?.matterId ? store.db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(ticket.id) : undefined
     const dispatch=binding && JSON.parse(String(binding.value))
-    const turns=ticket?.matterId ? (dispatch?.turnId ? relatedAfterDispatch([...observed],ticket,
-      store.triggers.get(ticket.origin.triggerId)?.text??'',dispatch.turnId,dispatch.sentAt??Date.parse(ticket.createdAt)):[]) : observed
-    // The operator acting in the chat after the message that unlocked the step has taken it themselves.
+    const turns = ticket?.matterId ? (dispatch?.turnId ? operatorCandidates([...observed],dispatch.turnId,
+      dispatch.sentAt ?? Date.parse(ticket.createdAt)) : []) : observed
+    // Pause while the chat is active. Only attributed work can cancel the step.
     const since = Math.min(Date.parse(step.proposedAt), ...step.evidence.map(item => Date.parse(item.at)))
-    if (turns.some(turn => turn.by === 'operator' && turn.startedAt > since)) { drop('你已经在这个 Codex 会话里接着做了'); return }
+    if (turns.some(turn => turn.by === 'operator' && turn.startedAt > since && (!ticket?.matterId ||
+        store.db.prepare('SELECT 1 FROM matter_turn WHERE ticket=? AND turn=? AND version=?')
+          .get(ticket.id,turn.id,turnVersion(turn))))) { drop('你已经在这个 Codex 会话里接着做了'); return }
     const active = operatorActivity(turns, time)
     if ((ticket && host.operatorActive?.(ticket)) || (active !== undefined && time - active < OPERATOR_ACTIVE_MS)) {
       throw new PollAgain('The operator is working in this Codex chat', RECHECK_MS)

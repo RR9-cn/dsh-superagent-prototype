@@ -201,9 +201,11 @@ it('puts steps about to run first with their hold, and a failing replay as a ban
 it('opens one matter from home with two linked tickets and readable evidence',async()=>{
   const at='2026-12-19T03:00:00Z'
   server.matters=[{kind:'matter',id:'mix',title:'混剪排查',group:'you',at,action:'wait',next:'核对编号',ticketCount:2,people:1,messages:1,chats:[]}]
-  server.works.mix={kind:'matter',id:'mix',title:'混剪排查',group:'you',events:[],chats:[],
+  server.works.mix={kind:'matter',id:'mix',title:'混剪排查',group:'you',events:[{kind:'message',id:'m',at,actor:{source:'dingtalk',id:'li'},operator:false,
+      origin:{conversationId:'c',messageId:'m',senderId:'li'},senderName:'小李',conversationName:'产品讨论',direct:false,text:'1.1.13'}],chats:[],
     matter:{at,action:'wait',progress:'正在查',next:'等原片',background:'',reason:''},
-    aggregate:{mine:false,sources:[],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
+    aggregate:{mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
+      {source:'Codex',group:'session',reference:'session',at,conversationName:'下载检查'}],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
       tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,summary:'已开始',question:undefined})),
       entries:[{id:'fact1',type:'fact',latest:{id:'v1',text:'机型已核实',at,sources:[]}}],
       changes:[{revision:1,progress:'正在查',next:'等原片',at,reason:'收到机型'}],evidence:[],actions:[],turns:[]}}
@@ -211,6 +213,10 @@ it('opens one matter from home with two linked tickets and readable evidence',as
   expect(text().match(/混剪排查/g)).toHaveLength(1)
   await click(find('混剪排查'))
   expect(text()).toContain('正在查')
+  expect(text()).toContain('钉钉群聊 · 产品讨论 · 小李')
+  await click('关联信息')
+  expect(text()).toContain('钉钉私聊 · 李工 · 小李 · 图片未能识别')
+  expect(text()).toContain('Codex · 下载检查')
   await click('认知与记忆')
   expect(text()).toContain('机型已核实')
   await click('工单 2')

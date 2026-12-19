@@ -91,6 +91,8 @@ it.each(['dingtalk', 'feishu', 'another-source'])('verifies requester follow-ups
   h.engine.receive(trigger('8', { source, actor: owner, addressed: 'direct', threads: [{ source, id: 'filtered' }], meta: { blocked: true } }))
   h.engine.attach(id, '8')
   h.engine.receive(trigger('9', { source, actor: owner, addressed: 'mention', threads: [{ source, id: 'evidence' }] }))
+  expect(()=>h.engine.attach(id,'9',undefined,false,false,'message')).toThrow('Invalid context excerpt')
+  expect(()=>h.engine.attach(id,'9',undefined,false,true,'invented')).toThrow('Invalid context excerpt')
   const attached = h.engine.attach(id, '9', undefined, false, true)
   expect(attached.inputs.at(-1)).toMatchObject({ kind: 'trigger', triggerId: '9', context: true })
   h.setVersion('revoked')

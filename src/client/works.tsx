@@ -575,6 +575,7 @@ function EventLine({ event }: { event: Event }) {
               {event.operator ? t('replay.you') : (event.senderName ?? actorName(t, event.actor))}
             </strong>
           </div>
+          {event.origin && <div>{provenance(event,event.origin.conversationId)}</div>}
           <ClampText text={event.text || t('empty')} />
           {event.intake && (
             <div className="dt-work-dsh">
@@ -645,6 +646,11 @@ function EventLine({ event }: { event: Event }) {
   }
 }
 
+function provenance(item: {direct?:boolean; conversationName?:string; imageStatus?:string}, group:string, sender?:string) {
+  const image = item.imageStatus === 'uncertain' ? '图片文字待核实' : item.imageStatus === 'unavailable' ? '图片未能识别' : item.imageStatus ? '图片未识别' : ''
+  return [item.direct===undefined ? '钉钉' : item.direct ? '钉钉私聊' : '钉钉群聊', item.conversationName || group, sender, image].filter(Boolean).join(' · ')
+}
+
 function Course({ events }: { events: Event[] }) {
   const { t } = usePanel()
   return (
@@ -687,7 +693,9 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
   const events = [
     ...detail.events.map((e) => ({
       at: e.at,
-      title: e.kind === 'turn' || e.kind === 'report' ? 'Codex' : e.kind === 'message' ? (e.origin ? '钉钉' : '消息') : '事项',
+      id: e.kind==='message' ? e.id : undefined,
+      title: e.kind === 'turn' ? `Codex · ${e.chat} · ${e.by==='operator'?'你':'DSH'}` : e.kind === 'report' ? 'Codex' :
+        e.kind === 'message' ? (e.origin ? provenance(e,e.origin.conversationId,e.operator?'你':e.senderName || e.origin.senderId) : '消息') : '事项',
       text:
         e.kind === 'turn'
           ? [e.asked, e.replied].filter(Boolean).join('\n')
@@ -705,7 +713,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
   ]
     .filter(
       (e, i, all) =>
-        all.findIndex((other) => other.at === e.at && (other.text === e.text || (!!e.text && other.text?.endsWith('\n' + e.text)))) ===
+        ('id' in e && e.id) || all.findIndex((other) => other.at === e.at && (other.text === e.text || (!!e.text && other.text?.endsWith('\n' + e.text)))) ===
         i,
     )
     .sort((a, b) => b.at.localeCompare(a.at))
@@ -757,7 +765,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
                 {events.map((e, i) => (
                   <div key={i} className="event">
                     <span className="node">
-                      <Icon name={e.title === 'Codex' ? 'session' : e.title === '事项' ? 'pull' : 'message'} />
+                      <Icon name={e.title.startsWith('Codex') ? 'session' : e.title === '事项' ? 'pull' : 'message'} />
                     </span>
                     <div className="grow">
                       <div className="meta">
@@ -778,7 +786,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
                     <p>{detail.matter?.background}</p>
                     {sources.map((s, i) => (
                       <p key={i}>
-                        {s.source === 'DingTalk' ? '钉钉' : s.source} · <When at={s.at} />
+                        {s.source === 'DingTalk' ? provenance(s,s.group,s.senderName || s.senderId) : `Codex · ${s.conversationName || s.group}`} · <When at={s.at} />
                       </p>
                     ))}
                     <Course events={detail.events} />
@@ -830,7 +838,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
             </div>
           )}
           <div className="pad fine">
-            关联来源 · {sources[0]?.source === 'DingTalk' ? '钉钉' : sources[0]?.source || '暂无'}
+            关联来源 · {sources.length} 处
             <br />
             最近更新 {stamp(detail.matter!.at)}
           </div>

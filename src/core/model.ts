@@ -241,6 +241,8 @@ export type TicketInput =
   | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
     /** Background evidence from a context subscription or a partial answer. Carries no authority. */
     context?: true
+    /** Exact prefix safe for worker delivery. The source trigger retains the full message. */
+    contextExcerpt?: string
     /** The host verified the requester and linked this follow-up to this ticket. */
     requesterFollowup?: true
     /**

@@ -13,6 +13,8 @@
 import { key, type Candidate, type Engine } from '../core/index.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import { attribute, attribution, attributionCard, recordAttribution, type RecentChat, type Work } from './attribution.ts'
+import { imageMarker, safeBody } from './dingtalk-image.ts'
+import { shortAddition } from './dingtalk-memory-signal.ts'
 import { operatorChat } from './dingtalk-notify.ts'
 import { intakeWorkspaces, type IntakeReview } from './intake-review.ts'
 import { candidateTrigger, completedDingTalkWork, openDingTalkWork } from './links.ts'
@@ -69,7 +71,15 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
     ? { candidates: [found.work,...found.candidates] } : found
   host.engine.candidateDelivered(evalId)
   const { next_action: _mainSessionInstructions, ...evidence } = card
-  const input = { candidate: { ...evidence, attribution: attributionCard(placed, chats) }, workspaces: null }
+  const passive = imageMarker(trigger.text) || shortAddition(trigger.text)
+  const sameRequester = passive ? placed.candidates.filter(work=>{
+    const ticket = work.ticketId && host.store.tickets.get(work.ticketId)
+    return ticket && ticket.mandate.actor.source==='dingtalk' && ticket.mandate.actor.id===meta.senderId
+  }).map(work=>work.id) : []
+  const candidateData = { ...evidence, attribution: attributionCard(placed, chats),
+    ...(passive && { same_requester_work_ids:sameRequester }) }
+  const input = { candidate: JSON.parse(JSON.stringify(candidateData, (_key,value)=>
+    typeof value === 'string' ? safeBody(value) : value)), workspaces: null }
   // Recorded before the route so the host lets the route attach the message to its ticket in any thread.
   if (placed.work) recordAttribution(host.store, trigger, placed, new Date(host.now()).toISOString())
   let route = await host.review(input)
@@ -86,8 +96,9 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   const decided = trimmed(route) as Exclude<IntakeReview, { kind: 'find_workspace' }>
   const { selfChat, operator } = operatorChat(host.store)
   const now = new Date(host.now()).toISOString()
-  const text = trigger.text.replace(/\s+/g, ' ').trim()
+  const text = safeBody(trigger.text).replace(/\s+/g, ' ').trim()
   let judged: Exclude<IntakeReview, { kind: 'find_workspace' }> = decided
+  if (passive && judged.kind !== 'existing' && judged.kind !== 'manual') judged = {kind:'ignore',reason:'补充证据不构成独立请求'}
   // The operator's own message to someone else is their work, never a request to DSH.
   if (judged.kind === 'accept' && trigger.actor.id === operator && meta.conversationId !== selfChat) {
     judged = placed.work ? { kind: 'existing', reason: '操作者发给同事的消息，归到这件事' }
@@ -121,7 +132,7 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
         recordAttribution(host.store, trigger, { work, via: 'judgment', detail: '由入口判断选定', candidates: [] }, now)
       }
       const completed = !work && chosen ? completedDingTalkWork(host.store, trigger).find(ticket => ticket.ticket_id === chosen) : undefined
-      if (completed && !(trigger.actor.id === operator && meta.conversationId !== selfChat)) {
+      if (!passive && completed && !(trigger.actor.id === operator && meta.conversationId !== selfChat)) {
         // Asking again about a completed ticket resumes it under its Mandate.
         delivered = true
         item = { kind: 'attach', ticket_id: completed.ticket_id, note: '同一会话里对已完成工单的后续消息' }
@@ -154,7 +165,7 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
     const matter = memory.list().find(item => item.id === placed.work!.id)
     if (matter) memory.applyFollowup(matter.id, { title: matter.title, progress: matter.progress, next: matter.next, action: matter.action },
       [{ evidenceId: key('matter-dingtalk', trigger.id), source: 'DingTalk', at: trigger.at, group: meta.conversationId, reference: meta.messageId,
-        content: trigger.text.slice(0, 1000), triggerId: trigger.id, sender: trigger.actor.id, ...(trigger.addressed ? { addressed: trigger.addressed } : {}) }])
+        content: safeBody(trigger.text).slice(0, 1000), triggerId: trigger.id, sender: trigger.actor.id, ...(trigger.addressed ? { addressed: trigger.addressed } : {}) }])
   }
   return { messageId: meta.messageId, route: item.kind, judged: decided.kind, ...(delivered && !refused ? { delivered: true } : {}),
     ...(decision?.ticketId ? { ticketId: decision.ticketId } : {}),

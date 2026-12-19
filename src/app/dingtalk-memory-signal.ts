@@ -37,3 +37,10 @@ export function waitingDingTalkResult(store: Pick<Store, 'read' | 'triggers'>, m
   const state = latestAssignment(ticket)?.report?.state
   return ticket.attention || state === 'waiting' || state === 'review' || state === 'blocked' || state === 'ready' ? ticket : undefined
 }
+
+/** Fragments need a referent. They carry neither a request nor a result. */
+export function shortAddition(text: string) {
+  const value = text.normalize('NFKC').trim()
+  if (/请|帮我|麻烦|安排|执行|发布|上线|部署|验收|完成|失败|成功|[?？]/u.test(value)) return false
+  return value.length <= 40 && /^(?:(?:版本号?|更正|改成|纠正|应该是|不对|补充|写错了)[ ,:]*.{1,24}|v?\d+(?:\.\d+){1,4}(?:[-+]\w+)?|(?:iOS|安卓|Android|官网|测试环境|正式环境)(?:端|的)?)$/iu.test(value)
+}

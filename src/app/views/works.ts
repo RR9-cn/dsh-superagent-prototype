@@ -3,6 +3,7 @@
  * of work's course: the DingTalk messages that belong to it with what DSH did with each, its follow-up judgments, its step,
  * its Codex reports and the turns of its Codex chats, in time order.
  */
+import { imageMarker, safeBody, type ImageReading } from '../dingtalk-image.ts'
 import { primaryTickets, following,nextForMatter,operatorWorking } from '../matter-return.ts'
 import { matterProtocol } from '../matter-schema.ts'
 import { canRetry, key, ticketStage, type Ticket, type WorkerReport } from '../../core/index.ts'
@@ -138,23 +139,25 @@ function intakeOf(store: Store, triggerId: string) {
     ...(placed ? { via: placed.via } : {}) } : undefined
 }
 
+type Provenance = { conversationName?: string; senderName?: string; direct?: boolean; imageStatus?: ImageReading['status'] | 'pending' }
+type LinkedSource = Provenance & { source: string; imageReference?:string; group: string; reference: string; at: string; senderId?: string }
 export type WorkEvent = { at: string } & (
-  | { kind: 'message'; id: string; actor: ActorView; operator: boolean; text: string; intake?: ReturnType<typeof intakeOf>
-      origin?: { conversationId: string; messageId: string; senderId: string }; senderName?: string }
+  | Provenance & { kind: 'message'; id: string; actor: ActorView; operator: boolean; text: string; intake?: ReturnType<typeof intakeOf>
+      origin?: { conversationId: string; messageId: string; senderId: string } }
   | { kind: 'turn'; chat: string; by: string; status: string; asked?: string; replied?: string }
   | { kind: 'followup'; decision: FollowDecision['kind']; reason?: string; step?: string; cited: number }
   | { kind: 'step'; text: string; state: WorkStep['state']; why?: string; settledAt?: string }
   | { kind: 'report'; state: WorkerReport['state']; summary: string })
 
 /** The Codex chats a piece of work is pushed in: DSH's own chat for a Ticket and the operator's chats it picked up. */
-export function chatsOf(store: Store, workId: string): { threadId: string; workspace: string; title: string; owner: 'dsh' | 'operator' }[] {
+export function chatsOf(store: Store, workId: string): { threadId: string; workspace: string; title: string; owner: 'dsh' | 'operator'; at?:string }[] {
   const children = store.matterMode && !store.tickets.get(workId) ? store.tickets.list().filter(t=>t.matterId===workId) : []
   const row = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
     .get(workId) as { workspace?: unknown; thread?: unknown } | undefined
   const bound = typeof row?.workspace === 'string' && typeof row.thread === 'string'
-    ? [{ threadId: row.thread, workspace: row.workspace, title: store.tickets.get(workId)?.title ?? row.thread.slice(0, 8), owner: 'dsh' as const }] : []
+    ? [{ threadId: row.thread, workspace: row.workspace, title: store.tickets.get(workId)?.title ?? row.thread.slice(0, 8), owner: 'dsh' as const, at:store.tickets.get(workId)?.createdAt }] : []
   const picked = (store.get(workChats(workId)) ?? []).filter(chat => !bound.some(item => item.threadId === chat.threadId))
-    .map(chat => ({ threadId: chat.threadId, workspace: chat.workspace, title: chat.title ?? '关联会话', owner: 'operator' as const }))
+    .map(chat => ({ threadId: chat.threadId, workspace: chat.workspace, title: chat.title ?? '关联会话', owner: 'operator' as const, at:chat.at }))
   const linked=children.flatMap(child=>chatsOf(store,child.id))
   return [...new Map([...bound,...picked,...linked].map(chat=>[chat.threadId,chat])).values()]
 }
@@ -173,17 +176,32 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   for (const name of store.keys(attribution)) {
     if (store.get(name)?.workId === id || store.get(name)?.ticketId === id) messages.add(name.slice(attribution.prefix.length))
   }
+  if (matter && store.matterMode) {
+    for (const row of store.db.prepare('SELECT DISTINCT source FROM matter_evidence WHERE matter=?').iterate(id)) {
+      if (store.triggers.get(String(row.source))?.source==='dingtalk') messages.add(String(row.source))
+    }
+  }
   const record = store.get(workFollowup(id))
-  for (const entry of record?.decisions ?? []) for (const item of entry.evidence) messages.add(item.id)
+  const readings = new Map<string,ImageReading['status']>()
+  for (const entry of record?.decisions ?? []) for (const item of entry.evidence) {
+    if (item.image) readings.set(item.id,item.image.status)
+    if (!store.matterMode || store.get(attribution(item.id))?.workId===id || entry.decision.evidence_ids?.includes(item.id)) messages.add(item.id)
+  }
   const events: WorkEvent[] = []
   for (const triggerId of messages) {
     const trigger = store.triggers.get(triggerId)
     if (!trigger) continue
+    const placement = store.get(attribution(triggerId))
+    if (store.matterMode && placement && placement.workId!==id && placement.ticketId!==id &&
+        placement.workId!==(ticket?.matterId ?? '') && store.tickets.get(placement.workId)?.matterId!==id) continue
     const intake = intakeOf(store, triggerId)
     const meta = dingTalkMeta(trigger.meta)
-    events.push({ kind: 'message', at: trigger.at, id: trigger.id, actor: view.actor(trigger.actor, trigger.human),
+    const actor=view.actor(trigger.actor,trigger.human)
+    events.push({ kind: 'message', at: trigger.at, id: trigger.id, actor,
       ...(meta ? { origin: { conversationId: meta.conversationId, messageId: meta.messageId, senderId: meta.senderId } } : {}),
-      operator: !!operator && trigger.actor.id === operator, text: preview(trigger.text, 600), ...(intake ? { intake } : {}) })
+      ...(meta && {direct:trigger.addressed==='direct',senderName:actor.name?.zh}),
+      ...(imageMarker(trigger.text) && { imageStatus:readings.get(triggerId) ?? 'pending' }),
+      operator: !!operator && trigger.actor.id === operator, text: preview(safeBody(trigger.text), 600), ...(intake ? { intake } : {}) })
   }
   for (const entry of record?.decisions ?? []) {
     events.push({ kind: 'followup', at: entry.at, decision: entry.decision.kind, cited: entry.decision.evidence_ids?.length ?? 0,
@@ -206,15 +224,44 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   const children=store.matterMode && matter ? store.tickets.list().filter(t=>t.matterId===matter.id) : []
   for(const child of children) {
     for(const event of workDetail(host,child.id)?.events ?? []) {
-      if(event.kind==='message' && events.some(e=>e.kind==='message' && e.id===event.id)) continue
+      if(event.kind==='message') {
+        const prior=events.find(e=>e.kind==='message' && e.id===event.id)
+        if(prior?.kind==='message') {
+          if(event.imageStatus && event.imageStatus!=='pending') prior.imageStatus=event.imageStatus
+          continue
+        }
+      }
       events.push(event)
     }
   }
   events.sort((a, b) => a.at.localeCompare(b.at))
   const owner = ticket?.matterId ?? matter?.id
   const aggregate = store.matterMode ? matter : undefined
+  const linked = new Map<string,LinkedSource>()
+  for (const {source,group,at,reference,sender} of aggregate?.sources ?? []) {
+    const name=key(source,group)
+    if (!linked.has(name)) linked.set(name,{source,group,at,reference,senderId:sender})
+  }
+  for (const event of events) {
+    if (event.kind!=='message' || !event.origin) continue
+    const {conversationId:group,messageId:reference,senderId}=event.origin
+    const name=key('DingTalk',group)
+    const source=linked.get(name) ?? {source:'DingTalk',group,reference,at:event.at,senderId}
+    if (source.reference===reference) Object.assign(source,{senderId,direct:event.direct,senderName:event.senderName,imageStatus:event.imageStatus})
+    if (event.imageStatus) {
+      source.imageStatus=event.imageStatus
+      source.imageReference=reference
+    }
+    linked.set(name,source)
+  }
+  if (aggregate) for (const chat of chats) {
+    const name=key('Codex',chat.threadId)
+    const at=turns[chat.threadId]?.[0]?.startedAt
+    linked.set(name,{...(linked.get(name) ?? {source:'Codex',group:chat.threadId,reference:chat.threadId,
+      at:chat.at ?? (at ? new Date(at).toISOString() : aggregate.at)}),conversationName:chat.title})
+  }
   const main=primaryTickets(store,children.filter(t=>!t.ended))[0]
-  return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:aggregate.sources.map(({source,group,at,reference})=>({source,group,at,reference})),
+  return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:[...linked.values()],
     primary:main?.id,mine:operatorWorking(store,main),
     revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
     progress:aggregate.progress, next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,

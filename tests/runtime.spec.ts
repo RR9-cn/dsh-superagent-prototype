@@ -1423,6 +1423,84 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
   })
 
+  it('waits for quiet, reviews mixed conversations once and only projects selected progress',async()=>{
+    const workspace=await startDirect({},'需要查询回执。\nDSH_QUESTION {"question":"请补充订单编号"}')
+    const id=await acceptDirect(workspace,dingTalkMessage('payment',{text:'请确认这笔退款的实际结果'}),'核对退款')
+    await runtime.idle()
+    await runtime.effects.idle('codex-acceptance')
+    const now=Date.now()+30*60_000
+    const turns: Awaited<ReturnType<typeof codexThreadLog.localCodexThreadTurns>> = [
+      {id:'receipt',by:'operator',startedAt:now-13*60_000,status:'completed',text:'再看下',final:'银行正在处理',items:[]},
+      {id:'other',by:'operator',startedAt:now-12*60_000,status:'completed',text:'还有这个',final:'商户已入网',items:[]},
+    ]
+    vi.spyOn(codexHistory,'localCodexTerminalTurn').mockResolvedValue({status:'completed',items:[]})
+    vi.spyOn(codexThreadLog,'localCodexThreadTurns').mockResolvedValue(turns)
+    const review=vi.spyOn(ReviewAgent.prototype,'reviewAcceptance').mockResolvedValueOnce({
+      relatedTurnIds:['receipt'],outcome:'uncertain',reason:'等待银行回执',checks:[],
+    }).mockResolvedValueOnce({relatedTurnIds:[],outcome:'uncertain',reason:'其他话题',checks:[]})
+    const watch=async(time:number)=>{
+      await (runtime.executor as unknown as {watchOperator(now:number):Promise<void>}).watchOperator(time)
+      await runtime.effects.idle('codex-acceptance')
+    }
+    const selected=()=>runtime.store.db.prepare('SELECT turn FROM matter_turn WHERE ticket=?').all(id).map(r=>r.turn)
+    await watch(now-9*60_000)
+    expect(review).not.toHaveBeenCalled()
+    expect(selected()).toEqual([])
+    await watch(now)
+    await watch(now)
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(review.mock.calls[0]![1].operator?.map(t=>t.reply)).toEqual(['银行正在处理','商户已入网'])
+    expect(selected()).toEqual(['receipt'])
+    turns.push({id:'another',by:'operator',startedAt:now,status:'completed',text:'继续',final:'已导出',items:[]})
+    await watch(now+11*60_000)
+    await watch(now+12*60_000)
+    expect(review).toHaveBeenCalledTimes(2)
+    expect(review.mock.calls[1]![1].operator?.map(t=>t.id)).toEqual(['another'])
+    expect(selected()).toEqual(['receipt'])
+    expect(new MatterMemory(runtime.store).list()[0]?.progress).toBe('银行正在处理')
+    expect(runtime.store.tickets.get(id)?.attention?.question).toBe('请补充订单编号')
+  })
+
+  it.each(['goal_met','question_obsolete','stale','unsupported'] as const)('reassesses bound short replies with verified latest results (%s)', async mode => {
+    const title = '官网扫码下载页更新 iOS 版本'
+    const workspace = await startDirect({}, '等待登录。\nDSH_QUESTION {"question":"请登录以核实 1.1.13 审核状态"}')
+    const id = await acceptDirect(workspace,dingTalkMessage('ios-flow',{text:title}),title)
+    await runtime.idle()
+    await runtime.effects.idle('codex-acceptance')
+    const ticket = runtime.store.tickets.get(id)!
+    const note = () => new MatterMemory(runtime.store).list(true).find(m=>m.id===ticket.matterId)
+    const now = Date.now()+21*60_000
+    const output = mode === 'question_obsolete' ? '已上架 1.1.13，官网未更新' : '官网生效 1.1.13 Build 32'
+    const command = (value:string) => ({type:'CommandExecution',id:'cmd',command:'check',status:'completed',exit_code:0,aggregated_output:value})
+    vi.spyOn(codexHistory,'localCodexTerminalTurn').mockResolvedValue({status:'completed',items:[]})
+    const turns: Awaited<ReturnType<typeof codexThreadLog.localCodexThreadTurns>> = [
+      {id:'turn-0',by:'dsh',startedAt:now-1200000,status:'completed',items:[],final:'1.1.13 Build 32'},
+      {id:'early',by:'operator',startedAt:now-1100000,status:'completed',text:'官网扫码下载页更新',final:'仍为旧版本',items:[command('旧版本 1.1.11')]},
+      {id:'latest',by:'operator',startedAt:now-950000,status:'completed',text:'再试一下',final:'1.1.13 Build 32',items:[command(output)]},
+    ]
+    vi.spyOn(codexThreadLog,'localCodexThreadTurns').mockResolvedValue(turns)
+    const review = vi.spyOn(ReviewAgent.prototype,'reviewAcceptance').mockImplementation(async (_model,input)=>{
+      if(mode==='stale') turns.push({id:'later',by:'operator',startedAt:now,status:'running',items:[],text:'先等等'})
+      return {relatedTurnIds:['early','latest'],outcome:mode==='question_obsolete'?'uncertain':'pass',reason:output,
+        checks:[{requestId:input.requests[0]!.id,requirement:title,evidenceId:'1:cmd',quote:output}],
+        reassessment:{kind:mode==='question_obsolete'?'question_obsolete':'goal_met',evidenceId:'1:cmd',
+          quote:mode==='unsupported'?'不存在的引用':output,next:mode==='question_obsolete'?'等待官网更新':''}}
+    })
+    vi.useFakeTimers({toFake:['Date'],now})
+    try {
+      await (runtime.executor as unknown as {watchOperator(now:number):Promise<void>}).watchOperator(now)
+      await runtime.effects.idle('codex-acceptance')
+      expect(review).toHaveBeenCalledTimes(1)
+      expect(review.mock.calls[0]![1].evidence.map(e=>e.output)).toEqual(['旧版本 1.1.11',output])
+      expect(!!runtime.store.tickets.get(id)?.ended).toBe(mode==='goal_met'||mode==='unsupported')
+      expect(!!note()?.closed).toBe(mode==='goal_met')
+      if(mode==='question_obsolete') {
+        expect(note()?.next).toBe('等待官网更新')
+        expect((await api('GET','works')).body).toMatchObject({items:[{group:'waiting',next:'等待官网更新'}]})
+      }
+    } finally { vi.useRealTimers() }
+  })
+
   it.each([false,true])('checks an operator result without DingTalk, pending question %s', async waiting => {
     const workspace = await startDirect({}, waiting ? '待补充。\nDSH_QUESTION {"question":"测试编号？"}' : '已提交改动。')
     const ticketId = await acceptDirect(workspace, dingTalkMessage('run-tests', { text: '运行 `pnpm test`' }))
@@ -1437,6 +1515,10 @@ describe('DingTalk with direct Codex execution', () => {
       { id: 'operator-turn', by: 'operator', startedAt: now - 15 * minute, endedAt: now - 12 * minute, status: 'completed',
         text: '跑一下测试', final: '测试通过。', items: [{ type: 'CommandExecution', id: 'cmd-1', command: 'pnpm test', status: 'completed',
           exit_code: 0, aggregated_output: 'Tests  3 passed (3)' }] }])
+    vi.spyOn(ReviewAgent.prototype,'reviewAcceptance').mockImplementationOnce(async (_model,input)=>({
+      relatedTurnIds:['operator-turn'],outcome:'pass',reason:'测试已执行',
+      checks:[{requestId:input.requests[0]!.id,requirement:'运行测试',evidenceId:'0:cmd-1',quote:'3 passed'}],
+    }))
     await (runtime.executor as unknown as { watchOperator(now:number): Promise<void> }).watchOperator(now)
     await runtime.effects.idle('codex-acceptance')
     expect(runtime.store.tickets.get(ticketId)?.ended).toMatchObject({ outcome: 'completed' })
@@ -1714,20 +1796,31 @@ describe('DingTalk with direct Codex execution', () => {
   })
 })
 
-it('delivers a mobile waiting reply through live discovery, follow and the existing Codex bridge once', async () => {
+it.each(['','已登录后台','App Store Connect 已登录','已登录 App Store Connect'])(
+  'delivers a waiting reply through live discovery, follow and the existing Codex bridge once (login %s)', async login => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/mobile-waiting-evidence.json',import.meta.url),'utf8'))
+  if(login){
+    fixture.signals[0].text='核实网站 iOS 下载版本'
+    fixture.signals[1].final='DSH_QUESTION {"question":"请登录已打开的 App Store Connect，完成后告知我，以便核实 1.1.13 审核状态并继续更新官网扫码下载配置。"}'
+    fixture.signals[3].text='后台登录好了吗？'
+    const reply=fixture.signals.find((s:{messageId:string})=>s.messageId==='reply')
+    reply.senderId='pilot-alice'
+    reply.text=login+'，请继续核实版本'
+  }
   const time = vi.spyOn(Date,'now').mockReturnValue(Date.now())
   const workspace = await startDirect({discoveryMode:'live',followMode:'live',dingTalkIsolatedRouting:true},fixture.signals[1].final,true)
   const review = vi.spyOn(ReviewAgent.prototype,'reviewIntake')
     .mockResolvedValueOnce({kind:'find_workspace',search_terms:['fixture']})
-    .mockResolvedValueOnce({kind:'accept',title:'视频切片',acknowledgement:'我来排查',codex_workspace:workspace})
+    .mockResolvedValueOnce({kind:'accept',title:login?'核实网站版本':'视频切片',acknowledgement:'我来排查',codex_workspace:workspace})
     .mockResolvedValueOnce({kind:'ignore',reason:'补充信息'})
-  vi.spyOn(ReviewAgent.prototype,'reviewFollow').mockResolvedValue({kind:'record',constraints:[],unresolved:[]})
+  vi.spyOn(ReviewAgent.prototype,'reviewFollow').mockImplementation(async (_model,input)=>login
+    ? {kind:'forward',evidence_ids:input.new_evidence.map(e=>e.id),constraints:[],unresolved:[]}
+    : {kind:'record',constraints:[],unresolved:[]})
   const origin=dingTalkMessage('request',{text:fixture.signals[0].text,at:new Date().toISOString()})
   runtime.receiveDingTalk(origin)
   await runtime.idle()
   const ticket=runtime.store.tickets.open()[0]!
-  expect(ticket.attention?.question).toContain('型号')
+  expect(ticket.attention?.question).toContain(login?'登录':'型号')
   const at = Date.parse(ticket.assignments.at(-1)!.report!.at)+1000
   const parent=dingTalkMessage('op1',{text:fixture.signals[3].text,at:new Date(at).toISOString(),addressed:undefined,senderId:'me'})
   runtime.receiveDingTalk(parent)
@@ -1764,7 +1857,13 @@ it('delivers a mobile waiting reply through live discovery, follow and the exist
   expect(current.inputs.filter(input=>input.kind==='trigger' && input.triggerId===triggerId)).toMatchObject([{context:true}])
   expect(current.undelivered).toEqual([])
   const prompts=readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line).prompt)
-  expect(prompts.filter(prompt=>prompt.includes(reply.text))).toHaveLength(1)
+  if(login){
+    expect(runtime.store.triggers.get(triggerId)?.text).toBe(reply.text)
+    expect(prompts.filter(prompt=>prompt.includes(login))).toHaveLength(1)
+    expect(prompts.join('\n')).not.toContain('请继续核实版本')
+    const payload=JSON.parse(prompts.at(-1)!.split('\n\n').find((part:string)=>part.startsWith('{"request"'))!)
+    expect(payload.inputs).toMatchObject([{context:true,evidence:{id:triggerId,text:login}}])
+  } else expect(prompts.filter(prompt=>prompt.includes(reply.text))).toHaveLength(1)
   expect(prompts.at(-1)).toContain('"context":true')
   expect(prompts.at(-1)).not.toContain('"requesterFollowup":true')
 })

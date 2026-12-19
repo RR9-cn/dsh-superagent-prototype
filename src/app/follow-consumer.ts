@@ -294,8 +294,9 @@ export class FollowConsumer {
     }
     if (!scope.targets && placement && placement.workId !== scope.work.id && (!scope.work.ticketId || placement.ticketId !== scope.work.ticketId))
       return result('excluded', 'other-work')
-    if (!placement && !scope.work.messages.includes(message as string) && this.scopes.some(other =>
-      other.work.id !== scope.work.id && other.work.messages.includes(message as string))) return result('excluded', 'other-work')
+    const hasMessage = (work:Work)=>work.references?.some(ref=>ref.group===scope.group && ref.message===message)
+    if (!placement && !hasMessage(scope.work) && this.scopes.some(other =>
+      other.work.id !== scope.work.id && hasMessage(other.work))) return result('excluded', 'other-work')
     if (scope.live) {
       const disposition = store.triggers.disposition(triggerId)
       if (!trigger || !disposition?.recordedOnly && !disposition?.decisionId) return result('deferred', 'business-route-pending')
@@ -487,7 +488,7 @@ export class FollowConsumer {
       const from = sender === operator ? 'operator' as const : ticket && sender === ticket.mandate.actor.id ? 'requester' as const : 'other' as const
       const body = trigger.text.trim()
       return [{ id: trigger.id, at: trigger.at, from, ...(from === 'other' && { sender }), text: body.length > 800 ? body.slice(0,800)+'…' : body }]
-    }).sort((a,b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
+    }).sort((a,b) => a.at.localeCompare(b.at))
     if (evidence.length !== selected.length) return undefined
     const version = JSON.stringify(scopes.map(s => [s.id,s.work,s.targets]))
     const policy = JSON.stringify(store.settings())

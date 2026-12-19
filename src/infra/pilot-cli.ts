@@ -2,12 +2,12 @@
 import { spawn } from 'node:child_process'
 
 export interface PilotCliResult { code: number | null; stdout: string; stderr: string }
-export interface PilotCommandOptions { signal: AbortSignal; input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }
+export interface PilotCommandOptions { signal: AbortSignal; cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }
 export type PilotCommand = (binary: string, args: string[], options: PilotCommandOptions) => Promise<PilotCliResult>
 
-export const pilotCommand: PilotCommand = (binary, args, { signal, input, env, timeoutMs }) => new Promise((resolve, reject) => {
+export const pilotCommand: PilotCommand = (binary, args, { signal, input, env, timeoutMs, cwd }) => new Promise((resolve, reject) => {
   const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs ?? 15_000)])
-  const child = spawn(binary, args, { signal: timeout, stdio: ['pipe', 'pipe', 'pipe'], ...(env ? { env: { ...process.env, ...env } } : {}) })
+  const child = spawn(binary, args, { cwd, signal: timeout, stdio: ['pipe', 'pipe', 'pipe'], ...(env ? { env: { ...process.env, ...env } } : {}) })
   let stdout = '', stderr = ''
   let tooLarge = false
   child.stdout.setEncoding('utf8').on('data', (text: string) => {

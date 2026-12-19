@@ -17,7 +17,9 @@ import type { CodexActivity } from '../executor/codex-activity.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { attribution, openWorks, plain, workChats, type Work } from './attribution.ts'
 import { isOwnNotice, operatorChat, stopRequest } from './dingtalk-notify.ts'
-import { routineAcknowledgement } from './dingtalk-memory-signal.ts'
+import { imageMarker, safeBody, type ImageReading } from './dingtalk-image.ts'
+import type { DingTalkOrigin } from './dingtalk-origin.ts'
+import { shortAddition, routineAcknowledgement } from './dingtalk-memory-signal.ts'
 import { PollAgain, type Effects } from './effects.ts'
 import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
@@ -133,8 +135,8 @@ export function workEvidence(store: Store, work: Work, works: readonly Work[], n
   const ticket = work.ticketId ? store.tickets.get(work.ticketId) : undefined
   const reached = new Set(ticket ? [ticket.origin.triggerId, ...ticket.origin.triggerIds,
     ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])] : [])
-  const elsewhere = new Set(works.filter(other => other.id !== work.id).flatMap(other => other.messages))
-  const mine = new Set(work.messages)
+  const elsewhere = new Set(works.filter(other => other.id !== work.id).flatMap(other => other.references?.map(ref=>key(ref.group,ref.message)) ?? []))
+  const mine = new Set(work.references?.map(ref=>key(ref.group,ref.message)))
   const ticketOf = (workId: string) => memory.list(true).find(item => item.id === workId)?.ticketId
   const ours = (record: { workId: string; ticketId?: string }) => record.workId === work.id || (!!work.ticketId
     && (record.ticketId === work.ticketId || ticketOf(record.workId) === work.ticketId))
@@ -148,7 +150,7 @@ export function workEvidence(store: Store, work: Work, works: readonly Work[], n
       const placed = store.get(attribution(message.id))
       if (store.matterMode && ticket && works.some(other=>other.id!==work.id && other.conversations.includes(conversation))
         && placed?.ticketId!==ticket.id) continue
-      if (placed ? !ours(placed) : meta && elsewhere.has(meta.messageId) && !mine.has(meta.messageId)) continue
+      if (placed ? !ours(placed) : meta && elsewhere.has(key(conversation,meta.messageId)) && !mine.has(key(conversation,meta.messageId))) continue
       const body = message.text.trim()
       if (!body || isOwnNotice(body) || routineAcknowledgement(body)) continue
       const sender = meta?.senderId
@@ -178,6 +180,8 @@ export function followInput(store: Pick<Store, 'triggers' | 'get'>, work: Work, 
   evidence: readonly WorkEvidence[], record: FollowRecord | undefined, others: readonly Work[],
   chat?: { chat: WorkChat; turns: readonly ThreadTurn[] }) {
   const { ticket, matter } = state
+  const deliveredFacts = new Map(ticket?.inputs.flatMap(input=>input.kind==='trigger' && input.contextExcerpt
+    ? [[input.triggerId,input.contextExcerpt] as const] : []))
   const open = (type: 'decision' | 'question') => (matter?.entries ?? [])
     .filter(entry => entry.type === type && !entry.versions[0].resolution).slice(-6).map(entry => clip(entry.versions[0].text, 200))
   const stage = ticket ? ticketStage(ticket) : undefined
@@ -190,12 +194,12 @@ export function followInput(store: Pick<Store, 'triggers' | 'get'>, work: Work, 
         next: clip(matter?.next ?? '', 300), action: matter?.action ?? 'wait', updated_at: work.updatedAt,
         decisions: open('decision'), open_questions: open('question') },
     ...(ticket ? { requests: ticket.origin.triggerIds.slice(0, 6).flatMap(id => (trigger => trigger?.text.trim()
-      ? [{ id, at: trigger.at, text: clip(trigger.text.trim(), 600) }] : [])(store.triggers.get(id))),
+      ? [{ id, at: trigger.at, text: clip(safeBody(trigger.text.trim()), 600) }] : [])(store.triggers.get(id))),
     latest_report: report ? { state: report.state, at: report.at, summary: clip(report.summary, 1500) } : null,
     ...(waiting ? { waiting: { for: waiting.for, what: waiting.what, ...(waiting.until ? { until: waiting.until } : {}) } } : {}) } : {}),
     other_work_here: others.map(other => ({ work_id: other.id, kind: other.kind, title: other.title })),
     earlier_evidence: (record?.decisions ?? []).flatMap(entry => entry.evidence).slice(-8)
-      .map(({ id, at, from, text: body }) => ({ id, at, from, text: clip(body, 300) })),
+      .map(({ id, at, from, origin, image, text: body }) => ({ id, at, from, origin, image, text: clip(deliveredFacts.get(id) ?? safeBody(body), 300) })),
     previous_decisions: (record?.decisions ?? []).slice(-3).map(entry => ({ at: entry.at, kind: entry.decision.kind,
       ...(entry.decision.step ? { step: entry.decision.step } : {}) })),
     new_evidence: evidence,
@@ -205,6 +209,7 @@ export function followInput(store: Pick<Store, 'triggers' | 'get'>, work: Work, 
   }
 }
 export type FollowInput = ReturnType<typeof followInput> & {
+  context_only?: { id:string; at:string; origin?:DingTalkOrigin; kind:'image'|'fragment'; status?:ImageReading['status'] }[]
   pending_question?: { text: string; quoted_questions: Record<string,string> }
   collection_batch?: { more: boolean; prior: readonly FollowDecision[]; evidence_ids: readonly string[] }
 }
@@ -226,7 +231,8 @@ export interface FollowBatch {
  */
 export function groundedDecision(decision: FollowDecision, evidence: readonly WorkEvidence[], kind: Work['kind'] = 'ticket'): FollowDecision {
   if (decision.kind === 'record') return decision
-  const ids = new Set(evidence.filter(item => decision.kind !== 'forward' || (kind === 'ticket' && item.from !== 'operator')).map(item => item.id))
+  const ids = new Set(evidence.filter(item => !passiveEvidence(item) &&
+    (decision.kind !== 'forward' || (kind === 'ticket' && item.from !== 'operator'))).map(item => item.id))
   const cited = [...new Set((decision.evidence_ids ?? []).filter(id => ids.has(id)))]
   if (!cited.length || (decision.kind === 'advance' && !decision.step)) {
     return { ...decision, kind: 'record', reason: `未引用本次消息：${decision.reason ?? ''}`.slice(0, 300) }
@@ -235,6 +241,7 @@ export function groundedDecision(decision: FollowDecision, evidence: readonly Wo
 }
 
 export interface FollowHost {
+  readImage?(origin: DingTalkOrigin): Promise<ImageReading>
   store: Store
   effects: Pick<Effects, 'handle' | 'enqueue' | 'pending'>
   judge(input: FollowInput): Promise<FollowDecision>
@@ -249,7 +256,7 @@ export interface FollowHost {
   /** Whether the operator works in a ticket's chat. */
   operatorActive?(ticket: Ticket): boolean
   /** Sends a person's messages to a ticket's Codex chat as they were written; returns the IDs that reached it. */
-  forward?(ticket: Ticket, triggerIds: readonly string[], contextOnly?: boolean): string[]
+  forward?(ticket: Ticket, triggerIds: readonly string[], contextOnly?: boolean, excerpts?: ReadonlyMap<string,string>): string[]
   /** Announces a step; returns false when the work already counts one down. */
   propose?(step: Omit<WorkStep, 'proposedAt' | 'dueAt' | 'state'>): boolean
   now?(): number
@@ -269,7 +276,7 @@ async function chatOf(host: FollowHost, work: Work, ticket: Ticket | undefined, 
   if (picked) return { threadId: picked.threadId, workspace: picked.workspace, title: picked.title ?? picked.threadId.slice(0, 8), owner: 'operator' as const }
   if (!host.activities || !host.turns) return undefined
   const earlier = (host.store.get(workFollowup(work.id))?.decisions ?? []).flatMap(entry => entry.evidence)
-  const found = await findOperatorChat([...earlier, ...evidence], await host.activities(),
+  const found = await findOperatorChat([...earlier.filter(item=>!passiveEvidence(item)), ...evidence], await host.activities(),
     activity => host.turns!({ workspace: activity.workspace, threadId: activity.threadId }))
   if (found) {
     host.store.set(workChats(work.id), [...host.store.get(workChats(work.id)) ?? [], { threadId: found.threadId, workspace: found.workspace,
@@ -319,6 +326,24 @@ function observation(text: string, question: string, anchored: boolean, quoted?:
   return anchored && tested.test(text) && outcome.test(text)
 }
 
+// Only a literal affirmative login report followed by a bounded verification request.
+// Never infer the account or treat the trailing request as part of an answer.
+function loginFact(text:string, question:string) {
+  if (!/登录/.test(question) || /批准|授权|允许|同意|合并|上线|部署|发布|密码|验证码/.test(question)) return
+  const fact = /^([^，,。；;!?！？\n]{1,64})[，,。；;]\s*请(?:继续)?(?:核实|核对|检查|确认)(?:一下)?(?:版本号?|下载版本)[。！!]?$/u.exec(text)?.[1]
+  if (!fact) return
+  const login = /^(?:我)?(?:已经?登录了?\s*(后台|App Store Connect)|(后台|App Store Connect)\s*已经?登录)(?:成功)?$/iu.exec(fact)
+  if (!login) return
+  const target = login[1] ?? login[2]
+  // A named service must itself be the login target, not merely mentioned elsewhere.
+  if (target !== '后台' && !/(?:登录\s*(?:已打开的\s*)?App Store Connect(?=\s*(?:[，,。；;！!？?]|后|并|$))|\bApp Store Connect\s*(?:是否)?(?:已经?)?登录)/iu.test(question)) return
+  return fact
+}
+
+function passiveEvidence(item: WorkEvidence) {
+  return !!item.image || imageMarker(item.text) || shortAddition(item.text)
+}
+
 /** Resolve evidence from admitted triggers. Only quotes in this conversation
  * of a question belonging to this ticket let a third party supply a fact. */
 function waitingEvidence(store: Store, work: Work, ticket: Ticket, evidence: readonly WorkEvidence[],
@@ -329,13 +354,16 @@ function waitingEvidence(store: Store, work: Work, ticket: Ticket, evidence: rea
     return placement && (placement.workId === work.id || placement.ticketId === ticket.id)
   }
   const quotes: Record<string,string> = {}
+  const excerpts: [string,string][] = []
   const eligible: string[] = [], observed: string[] = []
   const stopped = evidence.some(({text}) => control(text))
-  const corroborated = evidence.filter(item => item.from === 'operator' && asking.test(item.text) &&
+  // Keep the stop check batch-wide, but only independent messages may answer or corroborate.
+  const answers = evidence.filter(item=>!passiveEvidence(item))
+  const corroborated = answers.filter(item => item.from === 'operator' && asking.test(item.text) &&
     sharedTerm(item.text,window.question) && !store.get(attribution(item.id)) && item.at >= window.since &&
     store.triggers.get(item.id)?.actor.id === operator && !store.triggers.disposition(item.id)?.filtered)
     .map(item => dingTalkMeta(store.triggers.get(item.id)?.meta)?.conversationId)
-  for (const item of evidence) {
+  for (const item of answers) {
     const trigger = store.triggers.get(item.id)
     const meta = dingTalkMeta(trigger?.meta)
     const disposition = store.triggers.disposition(item.id)
@@ -363,7 +391,16 @@ function waitingEvidence(store: Store, work: Work, ticket: Ticket, evidence: rea
       quotes[item.id] = clip(parent.text,300)
     } else if ((trigger.actor.id !== operator && trigger.actor.id !== ticket.mandate.actor.id) ||
       (!linked(item.id) && ambiguous)) continue
-    if (stopped || routineAcknowledgement(item.text) || asking.test(item.text) || instruction.test(item.text)) continue
+    if (stopped || routineAcknowledgement(item.text) || asking.test(item.text)) continue
+    if (instruction.test(item.text)) {
+      const excerpt = trigger.actor.id === ticket.mandate.actor.id && ticket.mandate.actor.source === trigger.actor.source
+        ? loginFact(item.text,window.question) : undefined
+      if (excerpt) {
+        eligible.push(item.id)
+        excerpts.push([item.id,excerpt])
+      }
+      continue
+    }
     const anchored = !!linked(item.id) || !!quotes[item.id] || (!ambiguous && corroborated.includes(meta.conversationId) && item.from === 'operator')
     const related = sharedTerm(item.text,window.question) || sharedTerm(item.text,ticket.title)
     const fact = observation(item.text,window.question,anchored,quotes[item.id])
@@ -373,7 +410,7 @@ function waitingEvidence(store: Store, work: Work, ticket: Ticket, evidence: rea
       if (related && (linked(item.id) || quote || prior)) eligible.push(item.id)
     } else if (fact || linked(item.id) || quote || related) eligible.push(item.id)
   }
-  return { eligible, observed, quotes, stopped }
+  return { eligible, observed, quotes, stopped, excerpts }
 }
 
 /**
@@ -436,9 +473,9 @@ export function followWork(host: FollowHost): void {
     const batch = live ? host.liveEvidence?.(work) : undefined
     if (live && !batch) throw new PollAgain('Collection evidence is catching up', SCAN_MS)
     const candidates = batch?.evidence ?? workEvidence(store, work, works, time)
-    const evidence = batch ? candidates : candidates.filter(item => item.at <= through).slice(-FOLLOW_EVIDENCE_LIMIT)
-    try { host.observeEvidence?.(work, works, time, live ? workEvidence(store,work,works,time) : candidates, evidence) } catch { /* Diagnostic only. */ }
-    if (!evidence.length) return
+    const selected = batch ? candidates : candidates.filter(item => item.at <= through).slice(-FOLLOW_EVIDENCE_LIMIT)
+    try { host.observeEvidence?.(work, works, time, live ? workEvidence(store,work,works,time) : candidates, selected) } catch { /* Diagnostic only. */ }
+    if (!selected.length) return
     if (batch && time - batch.latest < FOLLOW_QUIET_MS) throw new PollAgain('Waiting for conversation quiet', FOLLOW_QUIET_MS)
     const ticket = ticketOf(work)
     const matter = work.kind === 'matter' ? memory.list().find(item => item.id === work.id) : undefined
@@ -446,25 +483,60 @@ export function followWork(host: FollowHost): void {
     const revision = () => store.matterMode && owner ?
       store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner)?.rev : undefined
     const basedOn = revision()
-    const chat = await chatOf(host, work, ticket, evidence, time)
+    const evidence: WorkEvidence[] = []
+    let remaining = 2
+    for (const item of selected) {
+      const trigger = store.triggers.get(item.id)
+      const meta = dingTalkMeta(trigger?.meta)
+      const origin = meta && { conversationId:meta.conversationId, messageId:meta.messageId, senderId:meta.senderId }
+      const copy = { ...item, ...(origin && { origin }) }
+      if (imageMarker(trigger?.text ?? item.text)) {
+        copy.text = '[图片]'
+        copy.image = { status:'unavailable' }
+        if (batch && !batch.rollback && origin && host.readImage && remaining-- > 0 && batch.valid() && eligible(work) && !host.paused()) {
+          copy.image = await host.readImage(origin).catch((): ImageReading => ({status:'unavailable'}))
+          if (!batch.valid() || !eligible(work) || host.paused()) throw new PollAgain('Image scope changed',SCAN_MS)
+        }
+      }
+      evidence.push(copy)
+    }
+    const actionable = evidence.filter(item=>!passiveEvidence(item))
+    const actionableIds = new Set(actionable.map(item=>item.id))
+    // A mixed batch has one action review. Keep OCR guesses and corrections out of that
+    // prompt, including chat matching. The receipt and history still cover the whole batch.
+    const review = actionable.length ? actionable : evidence
+    const chat = await chatOf(host, work, ticket, actionable, time)
     const turns = chat && host.turns ? await host.turns(chat).catch(() => undefined) ?? [] : []
     const others = works.filter(other => other.id !== work.id && other.id !== work.matterId &&
       other.conversations.some(id => work.conversations.includes(id)) && (!store.matterMode || !other.ticketId ||
         !!ticketOf(other) && host.authorized(ticketOf(other)!)))
     const record = store.get(workFollowup(workId))
     const input: FollowInput = followInput(store, work, { ...(ticket ? { ticket } : {}), ...(matter ? { matter } : {}) },
-      evidence, record, others, chat ? { chat, turns } : undefined)
-    if (batch) input.collection_batch = { more: batch.more, prior: batch.prior, evidence_ids: evidence.map(item => item.id) }
+      review, record, others, chat ? { chat, turns } : undefined)
+    if (actionable.length && actionable.length !== evidence.length) {
+      input.context_only = evidence.filter(passiveEvidence).map(({id,at,origin,image})=>({
+        id,at,origin,kind:image?'image':'fragment',status:image?.status,
+      }))
+    }
+    if (batch) input.collection_batch = { more: batch.more, prior: batch.prior, evidence_ids: review.map(item => item.id) }
     const window = ticket && evidenceWindow(store, ticket, record?.evidenceWindow, time)
     const waiting = ticket && window && waitingEvidence(store, work, ticket, evidence, others, window, record)
+    const excerpts = new Map(waiting?.excerpts)
+    if (excerpts.size) input.new_evidence = input.new_evidence.map(item =>
+      excerpts.has(item.id) ? {...item,text:excerpts.get(item.id)!} : item)
     if (waiting && window) input.pending_question = { text: window.question, quoted_questions: waiting.quotes }
+    if (batch && (!batch.valid() || !eligible(work) || host.paused())) throw new PollAgain('Evidence scope changed',SCAN_MS)
     const judged = await host.judge(input)
     if (batch) CollectionFollowDecision.parse(judged)
-    let decision = groundedDecision(judged, evidence, work.kind)
-    if (batch && judged.kind !== 'record' && !judged.evidence_ids?.some(id => evidence.some(item => item.id === id)))
+    const cited = judged.evidence_ids?.filter(id=>actionableIds.has(id))
+    const hasCitation = judged.evidence_ids?.some(id=>evidence.some(item=>item.id===id))
+    if (batch && judged.kind !== 'record' && !hasCitation)
       throw new Error('Invalid collection follow-up evidence citation')
-    if (waiting) {
-      const answers = waiting.eligible.filter(id => (judged.kind === 'forward' && judged.evidence_ids?.includes(id)) ||
+    let decision = groundedDecision({ ...judged, evidence_ids:cited }, actionable, work.kind)
+    if (!actionable.length || (judged.kind !== 'record' && hasCitation && !cited?.length)) {
+      decision = { kind:'record', reason:'已记录补充信息，待核实', constraints:judged.constraints, unresolved:judged.unresolved }
+    } else if (waiting) {
+      const answers = waiting.eligible.filter(id => (judged.kind === 'forward' && cited?.includes(id)) ||
         (judged.kind === 'record' && !judged.constraints?.length && waiting.observed.includes(id)))
       if (answers.length && !host.forward) throw new Error('No delivery channel for waiting evidence')
       decision = answers.length ? { kind: 'forward', evidence_ids: answers, constraints: judged.constraints,
@@ -497,7 +569,7 @@ export function followWork(host: FollowHost): void {
           const trigger = store.triggers.get(message.id)
           const meta = dingTalkMeta(trigger?.meta)
           return trigger && meta ? [{ evidenceId: key('matter-dingtalk', trigger.id), source: 'DingTalk' as const, at: trigger.at,
-            group: meta.conversationId, reference: meta.messageId, content: trigger.text.slice(0, 1000), triggerId: trigger.id,
+            group: meta.conversationId, reference: meta.messageId, content: safeBody(trigger.text).slice(0, 1000), triggerId: trigger.id,
             sender: trigger.actor.id, ...(trigger.addressed ? { addressed: trigger.addressed } : {}) }] : []
         })
         const merges = store.matterMode ? [] : (decision.merge_ids ?? []).filter(id => others.some(other => other.kind === 'matter' && other.id === id))
@@ -508,7 +580,7 @@ export function followWork(host: FollowHost): void {
       if (ticket?.matterId && !incomplete) {
         for (const source of evidence) {
           store.db.prepare('INSERT OR IGNORE INTO matter_evidence VALUES (?,?,?,?,?)').run(ticket.matterId,source.id,
-            key(source.at,source.text),decision.kind,source.at)
+            key(source.at,source.text),actionableIds.has(source.id) ? decision.kind : 'record',source.at)
         }
         returnEvidence(store,ticket,last,decision.state?.progress ?? '',decision.state?.next ?? '',decision.reason ?? '',
           decision.question_status === 'blocking' || decision.state?.action === 'act' ? false :
@@ -521,7 +593,8 @@ export function followWork(host: FollowHost): void {
         const contextOnly = !!waiting && decision.kind === 'forward'
         const ids = decision.evidence_ids!.filter(id => contextOnly || !own.has(id))
         if (ids.length) {
-          const attached = contextOnly ? host.forward(ticket, ids, true) : host.forward(ticket, ids)
+          const attached = !contextOnly ? host.forward(ticket, ids)
+            : excerpts.size ? host.forward(ticket, ids, true, excerpts) : host.forward(ticket, ids, true)
           if ((batch || contextOnly) && (attached.length !== ids.length || ids.some(id=>!attached.includes(id)))) throw new Error('Follow-up input was not fully attached')
           forwarded=attached
         }
@@ -538,7 +611,9 @@ export function followWork(host: FollowHost): void {
       store.set(workFollowup(workId), { ...(window && !waiting?.stopped && (forwarded.length || saved?.evidenceWindow) && { evidenceWindow: window }),
         through: committedThrough, seen: [...new Set(seen)], day, judged: (today ? saved.judged : 0) + 1,
         acted: acted + (proposed ? 1 : 0),
-        decisions: [...saved?.decisions ?? [], { at: new Date(time).toISOString(), through: last, decision, evidence,
+        decisions: [...saved?.decisions ?? [], { at: new Date(time).toISOString(), through: last, decision,
+          // Retain provenance and status. OCR text is transient input to this review only.
+          evidence:evidence.map(item=>item.image ? {...item,image:{status:item.image.status}} : item),
           ...(chat ? { chat: chat.threadId } : {}) }].slice(-KEPT_DECISIONS) })
     })
   }, { limit: () => host.paused() ? 0 : 1, retry: [30_000, 600_000] })
@@ -547,9 +622,9 @@ export function followWork(host: FollowHost): void {
 }
 
 /** Attaches each message to the ticket without following its thread; one the ticket cannot take is skipped. */
-export function forwardTo(engine: { attach(ticketId: string, triggerId: string, note?: string, subscribe?: boolean, contextOnly?: boolean): unknown }) {
-  return (ticket: Ticket, triggerIds: readonly string[], contextOnly = false) => triggerIds.filter(id => {
-    try { engine.attach(ticket.id, id, undefined, false, contextOnly); return true } catch { return false }
+export function forwardTo(engine: { attach(ticketId: string, triggerId: string, note?: string, subscribe?: boolean, contextOnly?: boolean, contextExcerpt?: string): unknown }) {
+  return (ticket: Ticket, triggerIds: readonly string[], contextOnly = false, excerpts?: ReadonlyMap<string,string>) => triggerIds.filter(id => {
+    try { engine.attach(ticket.id, id, undefined, false, contextOnly, excerpts?.get(id)); return true } catch { return false }
   })
 }
 
@@ -558,5 +633,6 @@ export function followView(store: Pick<Store, 'get'>, workId: string, now = Date
   const record = store.get(workFollowup(workId))
   const today = record?.day === beijingDay(now)
   return { step: store.get(workStep(workId)) ?? null, through: record?.through ?? null,
-    judgedToday: today ? record.judged : 0, actedToday: today ? record.acted : 0, decisions: record?.decisions ?? [] }
+    judgedToday: today ? record.judged : 0, actedToday: today ? record.acted : 0, decisions: (record?.decisions ?? []).map(entry=>({...entry,
+      evidence:entry.evidence.map(({image,text,...item})=>({...item,text:safeBody(text),...(image && {image:{status:image.status}})}))})) }
 }

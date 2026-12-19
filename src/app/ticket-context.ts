@@ -56,6 +56,8 @@ export const inputResource = (ticketId: string, inputId: string): string => `tic
  */
 export function inputMessage(input: TicketInput, trigger?: object): string | undefined {
   // Mark triggers arriving on context-only subscriptions so the worker knows they are not addressed to the ticket.
+  if (input.kind === 'trigger' && input.contextExcerpt !== undefined)
+    return JSON.stringify({trigger_id:input.triggerId,text:input.contextExcerpt,context:true})
   if (input.kind === 'trigger') return JSON.stringify({ ...trigger ?? { trigger_id: input.triggerId, read: `trigger/${input.triggerId}` },
     ...input.context ? { context: true } : {}, ...input.requesterFollowup ? { requester_followup: true } : {} })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)

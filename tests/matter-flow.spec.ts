@@ -11,7 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { workList, workDetail } from '../src/app/views/works.ts'
 import { Store } from '../src/app/store.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
-import { recordActivity, following, observeTurn, returnIndependent, related, relatedAfterDispatch } from '../src/app/matter-return.ts'
+import { reconcileOperator, recordActivity, following, observeTurn, returnIndependent, related, operatorCandidates } from '../src/app/matter-return.ts'
 import { reminderState } from '../src/app/ticket-reminders.ts'
 import { mateSnapshot } from '../src/app/mate.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -64,7 +64,7 @@ it('requires task evidence after the current dispatch, even in the bound thread'
     expect(related(turn(58,text),ticket,request)).toBe(false)
   }
   expect(related(yes,ticket,request)).toBe(true)
-  expect(relatedAfterDispatch([{...yes,startedAt:1},yes],ticket,request,'dispatch',Date.parse(at(53)))).toEqual([yes])
+  expect(operatorCandidates([{...yes,startedAt:1},yes],'dispatch',Date.parse(at(53)))).toEqual([yes])
 })
 
 it('keeps the question while following partial progress, ignores replays and raises renewed blockers',()=>{
@@ -254,4 +254,110 @@ it('never dispatches a reminder or pending approval on timeout, and refuses rele
       expect(holdStep(store,ticket.id,level,'Mate')?.state).toBe('held')
     }
   } finally { await effects.drain() }
+})
+
+it('unions only owned evidence and deduplicates Codex sessions shared by child tickets',async()=>{
+  const {workChats}=await import('../src/app/attribution.ts')
+  const {SourceRegistry}=await import('../src/sources/registry.ts')
+  const host={store,sources:new SourceRegistry(()=>store.settings())} as Parameters<typeof workList>[0]
+  for(const name of ['one','two']){
+    store.tickets.save(make(name))
+    store.set(workChats(name),[{threadId:'shared',workspace:'/demo',title:'检查下载',at:at(2),by:'judgment'}])
+  }
+  for(const group of ['private','separate']){
+    const messageId='same'
+    const trigger=key('dingtalk',group,messageId)
+    store.triggers.save({id:trigger,source:'dingtalk',actor:{source:'dingtalk',id:'author'},human:true,at:at(3),
+      addressed:'direct',threads:[],text:'[图片] mediaId=SECRET',meta:{conversationId:group,messageId,senderId:'author',threadRootId:messageId}})
+    if(group==='private')store.db.prepare('INSERT INTO matter_evidence VALUES(?,?,?,?,?)').run(id,trigger,'1','record',at(3))
+  }
+  const detail=workDetail(host,id)!
+  expect(detail.aggregate?.sources.map(s=>s.group)).toEqual(['chat','private','shared'])
+  expect(detail.events.filter(e=>e.kind==='message')).toMatchObject([{direct:true,text:'[图片]',origin:{conversationId:'private'}}])
+  expect(JSON.stringify(detail)).not.toMatch(/separate|SECRET/)
+})
+
+it('reviews short corrections against nearby attributed messages and follows once in original order',async()=>{
+  const {DiscoveryConsumer}=await import('../src/app/discovery-consumer.ts')
+  const {FollowConsumer}=await import('../src/app/follow-consumer.ts')
+  const {openWorks,attribution}=await import('../src/app/attribution.ts')
+  const {receiveDingTalk}=await import('../src/sources/dingtalk.ts')
+  const signal=new AbortController().signal
+  const journal=new CollectionStore(store)
+  const ding=new DingTalkCollection(journal,{cli:'fake',profile:'corp:me'},vi.fn(),signal,()=>true)
+  const collection=new Collection(journal,{dingtalk:ding,codex:new CodexCollection(journal,[],signal),
+    jenkins:new JenkinsCollection(journal,undefined,signal)},signal,()=>({state:'listening'}))
+  let now=Date.parse(at(1))
+  const judge=vi.fn(async(input:object)=>({decisions:(input as {messages:{message_id:string}[]}).messages.map(({message_id})=>
+    ({kind:'existing' as const,message_id,work_id:id,reason:'同一事项'}))}))
+  const discovery=new DiscoveryConsumer(journal,collection,'live',{paused:()=>false,judge,
+    receive:event=>receiveDingTalk({scope:{},getTrigger:key=>store.triggers.get(key),getReference:key=>store.triggers.get(key),
+      confirmMention:()=>false,receive:trigger=>{
+        store.triggers.save(trigger)
+        store.triggers.saveDisposition(trigger.id,{fanout:[],at:trigger.at,recordedOnly:true})
+        return 'stored'
+      }},event)},true,()=>now,{matterEnabled:true})
+  const follow=new FollowConsumer(journal,collection,()=>false,()=>true,true,()=>now,true)
+  const send=(messageId:string,text:string,senderId='author')=>{
+    const event={conversationId:'chat',messageId,senderId,text,at:new Date(now).toISOString(),human:true as const}
+    ding.live({conversation_id:'chat',message_id:messageId,sender_open_dingtalk_id:senderId,create_time:now,content:text},'all-group')
+    discovery.admit(event,false)
+    return event
+  }
+  const batch=()=>follow.liveBatch(openWorks(store,now,true).find(w=>w.id===id)!)
+  const wake=()=>journal.put('dingtalk',ding.account,{id:key('other','wake'),group:'other',kind:'message',at:now,text:'wake',detail:{message:'wake',sender:'someone'}})
+  discovery.start()
+  follow.start()
+  try {
+    send('msg','官网 iOS 下载需要调整')
+    await vi.waitFor(()=>expect(store.triggers.get(key('dingtalk','chat','msg'))).toBeDefined())
+    now+=1000
+    send('first','1.1.3')
+    now+=1000
+    const last=send('second','1.1.13')
+    send('unrelated','2.0.7','other')
+    send('ack','收到')
+    await vi.waitFor(()=>expect(discovery.view().counts).toContainEqual({state:'candidate',count:4}))
+    now+=121000
+    wake()
+    const trigger=(m:string)=>key('dingtalk','chat',m)
+    await vi.waitFor(()=>expect(store.get(attribution(trigger('second')))?.workId).toBe(id))
+    expect(store.get(attribution(trigger('unrelated')))).toBeUndefined()
+    expect(store.get(attribution(trigger('ack')))).toBeUndefined()
+    follow.refresh()
+    await vi.waitFor(()=>expect(batch()?.evidence.map(e=>e.id)).toEqual([trigger('first'),trigger('second')]))
+    const current=batch()!
+    store.atomic(()=>current.confirm({kind:'record',constraints:[],unresolved:[]}))
+    discovery.admit(last,false)
+    follow.refresh()
+    await vi.waitFor(()=>expect(batch()?.evidence).toEqual([]))
+    expect(judge).toHaveBeenCalledTimes(1)
+    expect(store.tickets.list()).toEqual([])
+  } finally {follow.stop();discovery.stop()}
+})
+
+it('offers all human replies after dispatch without classifying their subject',()=>{
+  const dispatch = {...turn(54,'','等待核对'),by:'dsh' as const,endedAt:Date.parse(at(55))}
+  const candidates = [turn(56,'好了'),turn(57,'换个话题'),turn(58,'再试一下','已生效'),turn(59,'','补充图片')]
+  const turns = [turn(53,'早于派工'),dispatch,turn(55,'派工中'),...candidates,
+    {...turn(60,'停止'),status:'aborted' as const}]
+  expect(operatorCandidates(turns,dispatch.id,0)).toEqual(candidates)
+})
+
+it('does not treat a single scope match as acceptance of sibling work, even after both tickets ended',()=>{
+  const first=make('first')
+  const second=make('second')
+  const done: Ticket = {...first,mandate:{...first.mandate,scope:title},attention:undefined,
+    ended:{at:at(80),outcome:'completed',by:'executor'}}
+  store.tickets.save(first)
+  store.tickets.save(second)
+  store.tickets.save(done)
+  const memory=new MatterMemory(store)
+  const attempt=()=>reconcileOperator(store,done,'thread','verified',{outcome:'pass',reason:'已验证',checks:[],
+    reassessment:{kind:'goal_met',evidenceId:'check',quote:'处理成功',next:''}})
+  attempt()
+  expect(memory.list(true)[0]?.closed).toBeUndefined()
+  store.tickets.save({...second,attention:undefined,ended:done.ended})
+  attempt()
+  expect(memory.list(true)[0]?.closed).toBeUndefined()
 })

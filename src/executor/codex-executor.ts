@@ -1,6 +1,7 @@
+import { operatorBatch, selectOperatorTurns } from './operator-review.ts'
 import { MatterMemory } from '../app/matter-memory.ts'
 import { workChats } from '../app/work-keys.ts'
-import { recordActivity,needsApproval,turnVersion,returnIndependent, relatedAfterDispatch, observeTurn, returnEvidence } from '../app/matter-return.ts'
+import { reviewContext, reconcileOperator, needsApproval, turnVersion, returnIndependent, operatorCandidates, observeTurn, returnEvidence } from '../app/matter-return.ts'
 import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { z } from 'zod'
@@ -149,15 +150,12 @@ export class CodexExecutor implements Executor {
       if (!binding?.threadId || !binding.turnId || binding.current || !this.accepts(binding.workspace)) continue
       const turns = await this.readTurns(binding, { since: Date.parse(ticket.createdAt), tail: true }).catch(() => undefined)
       if (!turns) continue
-      const request = this.store.triggers.get(ticket.origin.triggerId)?.text ?? ''
       if (!this.open(ticket.id) || readBinding(this.store,ticket.id)?.turnId !== binding.turnId) continue
-      const mine = relatedAfterDispatch(turns,ticket,request,binding.turnId,binding.sentAt ?? Date.parse(ticket.createdAt))
-      for (const turn of mine) observeTurn(this.store,ticket,binding.threadId,turn)
+      const mine = operatorCandidates(turns,binding.turnId,binding.sentAt ?? Date.parse(ticket.createdAt))
       const at = operatorActivity(mine, now)
       if (at === undefined) this.activity.delete(ticket.id); else this.activity.set(ticket.id, at)
-      if (at!==undefined && ticket.matterId) recordActivity(this.store,ticket,at+OPERATOR_ACTIVE_MS)
       const latest = mine.at(-1)
-      if (!latest || latest.status === 'running' || turns.some(turn => turn.status === 'running') || at === undefined
+      if (!latest || latest.status !== 'completed' || turns.some(turn => turn.status === 'running') || at === undefined
         || now - at < OPERATOR_ACTIVE_MS || binding.operatorTurn === turnVersion(latest) || !binding.turnId) continue
       if (!this.canReviewOperator(ticket, binding, binding.turnId)) continue
       const id = key(ticket.id, binding.turnId, turnVersion(latest))
@@ -250,14 +248,23 @@ export class CodexExecutor implements Executor {
   }
 
   private applyAcceptance(ticketId: string, turnId: string, assignmentId: string | undefined, decision: AcceptanceDecision,
-    operatorTurn?: string) {
+    operatorTurn?: string, reviewed?: { version?: string; selected: ThreadTurn[]; cursor?: string }) {
     if (this.paused()) return
     this.store.atomic(() => {
       const ticket = this.open(ticketId, assignmentId)
       const saved = readBinding(this.store, ticketId)
       if (!ticket || !saved || !(operatorTurn ? this.canReviewOperator(ticket,saved,turnId) : this.canAccept(ticket,saved,turnId))) return
-      // A second look after the operator's own work only completes the ticket; anything else leaves it as they last saw it.
-      if (operatorTurn && decision.outcome !== 'pass') { this.save(ticketId, { ...saved, operatorTurn }); return }
+      if (reviewed) {
+        if (!saved.threadId || saved.operatorTurn !== reviewed.cursor ||
+            reviewContext(this.store,ticket)?.version !== reviewed.version) return
+        for (const turn of reviewed.selected) observeTurn(this.store,ticket,saved.threadId,turn,true)
+      }
+      const last = reviewed?.selected.at(-1)
+      if (operatorTurn && decision.outcome !== 'pass') {
+        this.save(ticketId, { ...saved, operatorTurn })
+        if (last && saved.threadId) reconcileOperator(this.store,ticket,saved.threadId,last.id,decision)
+        return
+      }
       this.save(ticketId, { ...saved, acceptanceTurn: turnId, ...(operatorTurn ? { operatorTurn } : {}),
         ...(decision.outcome === 'pass' ? { state: 'completed' as const } : {}) })
       const result = latestAssignment(ticket)?.report?.summary
@@ -266,7 +273,8 @@ export class CodexExecutor implements Executor {
         summary: [decision.outcome === 'pass' ? '自动验收通过' : decision.outcome === 'fail' ? '自动验收未通过' : '待人工验收',
           decision.reason.slice(0, 900), ...decision.checks.map(check => `${check.requirement} · ${check.quote}（证据 ${check.evidenceId}）`), result].filter(Boolean).join('\n') })
       if (decision.outcome === 'pass') returnEvidence(this.store,ticket,reported.updatedAt,
-        decision.reason,'等待事项目标确认',operatorTurn ? '人工轮次 '+operatorTurn : '工单验收 '+turnId)
+        decision.reason.slice(0,500),'等待事项目标确认',last ? '人工轮次 '+last.id : '工单验收 '+turnId)
+      if (last && saved.threadId) reconcileOperator(this.store,reported,saved.threadId,last.id,decision)
       if (decision.outcome !== 'pass') this.awaitingReview?.(reported)
     })
   }
@@ -287,20 +295,19 @@ export class CodexExecutor implements Executor {
     try {
       const observed = await localCodexTerminalTurn(binding.workspace, binding.threadId, turnId, this.signal)
       if (observed?.status !== 'completed') {
+        if (rerun) throw new Error('暂未读到原派工的完成记录。')
         hold('未读到同一工单原轮次的完成记录。')
         return
       }
       const history = await this.readTurns(binding, { since: Date.parse(ticket.createdAt) - 60_000 }).catch(() => undefined)
-      const turns=history?.filter(turn => turn.status === 'completed')
-      const mine=relatedAfterDispatch(history??[],ticket,this.store.triggers.get(ticket.origin.triggerId)?.text??'',
-        turnId,binding.sentAt??Date.parse(ticket.createdAt))
-      const manual=operatorTurn && mine.at(-1)
-      if(operatorTurn && (!manual || turnVersion(manual)!==operatorTurn || history?.some(t=>t.status==='running'))) return
-      if (operatorTurn && (!manual || !acceptanceEvidence(manual.items).length)) return hold('未找到这次人工操作的工具结果。')
-      const evidence = manual ? acceptanceEvidence(manual.items) : turns?.length ? chatEvidence(turns.filter(turn=>turn.by==='dsh' || mine.includes(turn)).map(turn => turn.items)) : acceptanceEvidence(observed.items ?? [])
-      const operator = mine.flatMap(turn => turn.by === 'operator' && turn.text
-        ? [{ id: `codex:${turn.id}`, at: new Date(turn.startedAt).toISOString(), text: redactSecrets(turn.text) }] : []).slice(-12)
-      const latestFinal = manual ? manual.final : undefined
+      const sentAt = binding.sentAt ?? Date.parse(ticket.createdAt)
+      const candidates = operatorCandidates(history ?? [],turnId,sentAt)
+      const latest = candidates.at(-1)
+      if (rerun && (!latest || turnVersion(latest) !== operatorTurn || history?.some(t=>t.status==='running'))) return
+      const batch = rerun ? operatorBatch(candidates,binding.operatorTurn) : undefined
+      const dispatched = history?.filter(t=>t.by==='dsh' && t.status==='completed')
+      const evidence = batch?.input.evidence ?? (dispatched?.length
+        ? chatEvidence(dispatched.map(t=>t.items)) : acceptanceEvidence(observed.items ?? []))
       const ids = new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds,
         ...ticket.inputs.flatMap(input => input.kind === 'trigger' && input.human && !input.context && input.readAt ? [input.triggerId] : [])])
       if (ids.size > 8) {
@@ -315,15 +322,32 @@ export class CodexExecutor implements Executor {
         hold('原请求不完整或超出一次复核范围，需人工核对验收要求。')
         return
       }
-      if (!evidence.length || !requests.length) {
+      if ((!batch && !evidence.length) || !requests.length) {
         hold('这张工单的 Codex 会话里没有可核对的工具或测试输出，需确认原工单要求是否满足。')
         return
       }
-      const input: AcceptanceRequest = { requests, evidence,
-        result: redactSecrets(latestFinal ?? assignment?.report?.summary ?? '').slice(0, 1200), ...(operator.length ? { operator } : {}) }
+      const snapshot = batch ? reviewContext(this.store,ticket) : undefined
+      if (batch && this.store.matterMode && ticket.matterId && !snapshot) return
+      const input: AcceptanceRequest = { requests, evidence, ...batch?.input,
+        ...(snapshot ? {context:{goal:snapshot.goal,background:snapshot.background,progress:snapshot.progress,question:snapshot.question,
+          notes:snapshot.notes,supplements:snapshot.supplements}} : {}),
+        result: redactSecrets(assignment?.report?.summary ?? '').slice(0,1200) }
+      if (batch) {
+        const end = batch.turns.at(-1)
+        if (!end || !this.reviewAcceptance) return
+        const review = selectOperatorTurns(batch,input,await this.reviewAcceptance(input))
+        if (!review) throw new Error('人工轮次归属结果缺失或引用了无效轮次。')
+        const fresh = await this.readTurns(binding,{since:Date.parse(ticket.createdAt)-60_000})
+        if (!fresh || fresh.some(t=>t.status==='running')) return
+        const current = operatorCandidates(fresh,turnId,sentAt)
+        if (current.length !== candidates.length || current.some((t,i)=>turnVersion(t)!==turnVersion(candidates[i]!))) return
+        this.applyAcceptance(ticketId,turnId,assignment?.id,review.decision,turnVersion(end),
+          {version:snapshot?.version,selected:review.selected,cursor:binding.operatorTurn})
+        return
+      }
       const deterministic = checkRequestedTest(input)
       if (deterministic) {
-        this.applyAcceptance(ticketId, turnId, assignment?.id, deterministic, operatorTurn)
+        this.applyAcceptance(ticketId,turnId,assignment?.id,deterministic)
         return
       }
       if (!this.reviewAcceptance || !evidence.some(item => item.output)) {
@@ -333,10 +357,12 @@ export class CodexExecutor implements Executor {
       // Commit the one model attempt before dispatch; a newer input or a restarted process must not repeat it.
       const current = this.open(ticketId, assignment?.id)
       const saved = readBinding(this.store, ticketId)
-      if (this.paused() || !current || !saved || !(rerun ? this.canReviewOperator(current,saved,turnId) : this.canAccept(current,saved,turnId))) return
-      this.save(ticketId, { ...saved, acceptanceTurn: turnId, ...(operatorTurn ? { operatorTurn } : {}) })
-      this.applyAcceptance(ticketId, turnId, assignment?.id, validatedAcceptance(input, await this.reviewAcceptance(input)), operatorTurn)
-    } catch {
+      if (this.paused() || !current || !saved || !this.canAccept(current,saved,turnId)) return
+      this.save(ticketId, { ...saved, acceptanceTurn: turnId })
+      const decision = validatedAcceptance(input, await this.reviewAcceptance(input))
+      this.applyAcceptance(ticketId, turnId, assignment?.id, decision)
+    } catch (error) {
+      if (rerun) throw error
       hold(unavailableAcceptance)
     }
   }
@@ -381,8 +407,7 @@ export class CodexExecutor implements Executor {
     const age = now - Math.max(...pending.map(input => Date.parse(input.at)))
     if (age < quiet) return { reason: 'Waiting for new inputs to settle so they go to Codex together', after: quiet - age }
     const turns = await this.readTurns(binding, { since: Date.parse(ticket.createdAt), tail: true }).catch(() => undefined)
-    const mine = turns && binding.turnId && relatedAfterDispatch(turns,ticket,this.store.triggers.get(ticket.origin.triggerId)?.text ?? '',
-      binding.turnId,binding.sentAt ?? Date.parse(ticket.createdAt))
+    const mine = turns && binding.turnId && operatorCandidates(turns,binding.turnId,binding.sentAt ?? Date.parse(ticket.createdAt))
     const at = mine ? operatorActivity(mine,now) : undefined
     if (turns?.some(turn=>turn.status==='running')) return {reason:'Waiting for an idle thread',after:30_000}
     if (at !== undefined) this.activity.set(ticket.id, at)
@@ -391,15 +416,15 @@ export class CodexExecutor implements Executor {
   }
 
   private prompt(ticket: Ticket, operationId: string, operatorAt?: number) {
-    const evidence = (id: string) => {
+    const evidence = (id: string, excerpt?: string) => {
       const trigger = this.store.triggers.get(id)
-      return trigger ? { id, at: trigger.at, text: trigger.text } : { id }
+      return trigger ? { id, at: trigger.at, text: excerpt ?? trigger.text } : { id }
     }
     const payload = {
-      request: ticket.origin.triggerIds.slice(0, 12).map(evidence),
+      request: ticket.origin.triggerIds.slice(0, 12).map(id=>evidence(id)),
       inputs: ticket.inputs.filter(input => ticket.undelivered.includes(input.id)).slice(0, 20).map(input =>
         input.kind === 'trigger' ? {
-            kind: input.kind, evidence: evidence(input.triggerId),
+            kind: input.kind, evidence: evidence(input.triggerId, input.contextExcerpt),
             ...(input.context ? { context: true } : {}), ...(input.requesterFollowup ? { requesterFollowup: true } : {}),
           }
           : input.kind === 'note' || input.kind === 'text' ? { kind: input.kind, text: input.text } : { kind: input.kind }),

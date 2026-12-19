@@ -43,3 +43,14 @@ it('reads evidence from every turn of the chat, keeping an earlier turn\'s push 
   expect(evidence.map(item => item.id)).toEqual(['p1', 'p2', 'p3', 'l27', 'l28', 'l29'])
   expect(chatEvidence([[], push], 2).map(item => item.id)).toEqual(['p2', 'p3'])
 })
+
+it('rejects an old pass after a newer check and does not retire questions on failed output',()=>{
+  const input={requests:[{id:'goal',text:'核对线上版本'}],result:'已完成',context:{goal:'核对线上版本',background:''},
+    evidence:[{id:'old',output:'1.2.3 已生效',exitCode:0},{id:'new',output:'查询失败',exitCode:1}],latestEvidenceIds:['new']}
+  const review: AcceptanceDecision={outcome:'pass',reason:'已完成',
+    checks:[{requestId:'goal',requirement:'核对版本',evidenceId:'old',quote:'1.2.3 已生效'}],
+    reassessment:{kind:'goal_met',quote:'1.2.3 已生效',evidenceId:'old',next:''}}
+  expect(validatedAcceptance(input,review)).toMatchObject({outcome:'uncertain',checks:[]})
+  expect(validatedAcceptance(input,{...review,outcome:'uncertain',reassessment:{
+    kind:'question_obsolete',quote:'查询失败',evidenceId:'new',next:'等待下一步'}}).reassessment).toBeUndefined()
+})

@@ -59,6 +59,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { dingTalkMemoryPull } from './dingtalk-memory-pull.ts'
 import { ObsidianMemory } from './obsidian-memory.ts'
 import { MatterMemory, matterTicketRevision, type MatterEvidence } from './matter-memory.ts'
+import { imageReader } from './dingtalk-image.ts'
 import { routineAcknowledgement, waitingDingTalkResult } from './dingtalk-memory-signal.ts'
 import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
@@ -394,7 +395,9 @@ export class Runtime extends Service implements SourceHost {
             const ticket = step.kind === 'ticket' ? store.tickets.get(step.workId) : undefined
             if (ticket) notify?.(ticket, 'step')
           } })
-        followWork({ store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns, forward: forwardTo(engine),
+        const recognize = imageReader({ cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }, this.lifetime)
+        followWork({ readImage: origin => this.collection?.canReadDingTalkConversation(origin.conversationId)
+          ? recognize(origin) : Promise.resolve({status:'unavailable'}), store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns, forward: forwardTo(engine),
           usesLiveEvidence: work => this.followConsumer ? this.followConsumer.usesLive(work) || this.followConsumer.needsRecovery(work) :
             machine.followMode === 'live' && (!machine.followLiveWorkIds?.length || machine.followLiveWorkIds.includes(work.id)),
           liveEvidence: work => this.followConsumer?.liveBatch(work),

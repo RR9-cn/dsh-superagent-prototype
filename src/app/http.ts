@@ -380,10 +380,18 @@ function routes(runtime: HttpHost): Routes {
       requireAccess()
       const detail = workDetail(views(runtime), params.id, turns)
       if (!detail) throw new RouteError(404, 'Work not found')
-      const names = await senderNames(runtime, detail.events.flatMap(event => event.kind === 'message' && event.origin ? [event.origin] : []))
+      const origins = new Map<string,DingTalkOrigin>()
+      const labelKey = (group:string,sender:string)=>JSON.stringify([group,sender])
+      for (const event of detail.events) if (event.kind==='message' && event.origin)
+        origins.set(labelKey(event.origin.conversationId,event.origin.senderId),event.origin)
+      const labels = new Map(await Promise.all([...origins].slice(0,12).map(async ([id,origin])=>
+        [id,await runtime.dingTalkOriginLabels?.(origin).catch(()=>undefined)] as const)))
       requireAccess()
-      return { ...detail, events: detail.events.map(event => event.kind === 'message' && event.origin && names.get(event.origin.senderId)
-        ? { ...event, senderName: names.get(event.origin.senderId)! } : event) }
+      for (const event of detail.events) if (event.kind==='message' && event.origin)
+        Object.assign(event,labels.get(labelKey(event.origin.conversationId,event.origin.senderId)))
+      for (const source of detail.aggregate?.sources ?? []) if (source.source==='DingTalk' && source.senderId)
+        Object.assign(source,labels.get(labelKey(source.group,source.senderId)))
+      return detail
     },
     'GET works/:id/followup': ({ params }) => followView(store, params.id),
     'POST mate/steps/hold': async ({ body }) => {

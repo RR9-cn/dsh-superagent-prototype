@@ -7,9 +7,12 @@ export interface AcceptanceEvidence { id: string; command?: string; exitCode?: n
 export interface AcceptanceRequest {
   requests: { id: string; text: string }[]
   result: string
+  context?: { goal: string; background: string; progress?: string; question?: string; supplements?: string[]; notes?: string[] }
+  latestEvidenceIds?: string[]
   evidence: AcceptanceEvidence[]
-  /** What the operator typed in the ticket's Codex chat after it started, oldest first; later instructions refine the requests. */
-  operator?: { id: string; at: string; text: string }[]
+  /** Untrusted candidate turns, in chronological order. */
+  operator?: { id: string; at: string; text: string; reply: string; evidenceIds: string[] }[]
+  more?: boolean
 }
 
 const commandText = z.union([z.string(), z.array(z.string()).min(1)]).transform(value => {
@@ -78,6 +81,11 @@ export const AcceptanceDecision = z.object({
   outcome: z.enum(['pass', 'fail', 'uncertain']),
   reason: z.string().trim().min(1).max(2000),
   checks: z.array(citation).max(12),
+  relatedTurnIds: z.array(z.string()).max(12).nullish(),
+  reassessment: z.object({
+    kind: z.enum(['goal_met','question_obsolete']),
+    evidenceId: z.string(), quote: z.string().trim().min(4).max(300), next: z.string().max(500),
+  }).strict().nullish(),
 }).strict()
 export type AcceptanceDecision = z.infer<typeof AcceptanceDecision>
 
@@ -100,6 +108,15 @@ export function validatedAcceptance(input: AcceptanceRequest, decision: Acceptan
     input.requests.some(request => request.id === check.requestId)
     && input.evidence.some(item => item.id === check.evidenceId && item.output.includes(check.quote)
       && (decision.outcome !== 'pass' || item.exitCode === undefined || item.exitCode === 0)))
+  const review = decision.reassessment
+  const latest = (id: string) => input.latestEvidenceIds?.includes(id)
+  if (review && (!input.context || !latest(review.evidenceId) ||
+      !input.evidence.some(item => item.id === review.evidenceId && (item.exitCode ?? 0) === 0 && item.output.includes(review.quote)))) {
+    decision = { ...decision, reassessment: undefined }
+  }
+  if (decision.outcome === 'pass' && input.latestEvidenceIds && !grounded.some(c => latest(c.evidenceId))) {
+    return { outcome:'uncertain', reason:'缺少本次操作的直接验收证据。', checks:[] }
+  }
   if (decision.outcome === 'uncertain') return { ...decision, checks: grounded }
   const coversRequests = decision.outcome !== 'pass' || input.requests.every(request =>
     grounded.some(check => check.requestId === request.id))

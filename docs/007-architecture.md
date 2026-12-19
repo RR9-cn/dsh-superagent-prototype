@@ -174,7 +174,7 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | `assessment` | MasterAssessor | Routes explicit DingTalk candidates through an isolated review by default. Delivers other candidate cards to the main Session. Reports delivery to the Engine to start the deadline | 4, none while paused | 2 s doubling to 60 s |
 | `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the built-in Codex Desktop client, or a configured external Bridge, and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
 | `codex-relay-check` | CodexConnection | Asks Codex Desktop through its relay whether it answers and keeps the result for the overview | 1 | Every five minutes |
-| `codex-acceptance` | CodexExecutor | Checks a finished turn's result against the tool records of every turn of the ticket's chat since it started, with what the operator typed there, and records the acceptance result; a second check after the operator's own work only completes the ticket | 1, none while paused | Retries transient failures with backoff |
+| `codex-acceptance` | CodexExecutor | Checks dispatched results against native evidence. After operator activity, classifies up to 12 turns per review and verifies citations within the selected turns before updating the question, ticket and matter | 1, none while paused | Retries transient failures with backoff |
 | `codex-operator-watch` | CodexExecutor | Records when the operator last worked in each open ticket's chat, and queues a second acceptance once they stop for ten minutes on a ticket waiting for review | 1, none while paused | Every two minutes |
 | `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
 | `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
@@ -286,6 +286,7 @@ The app still has a few channel-specific integrations:
 | Path | Responsibility |
 | --- | --- |
 | `src/executor/codex-acceptance.ts` | Native same-turn evidence, deterministic checks and validation of cited acceptance decisions |
+| `src/executor/operator-review.ts` | Batches operator turns and restricts acceptance to cited evidence from selected turns |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveFeishuBot` checks the optional bot using the same subprocess service as worker shells; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -414,6 +415,7 @@ The app still has a few channel-specific integrations:
 | `src/sources/poll.ts` | Polling helpers: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
 | `src/sources/dingtalk-listener.ts` | Managed DWS subscription that delivers verified DingTalk messages to the Runtime |
 | `src/sources/dingtalk-context.ts` | Bounded, authenticated same-conversation quote and preceding messages for DSH routing |
+| `src/app/dingtalk-image.ts` | Verified DWS download into a temporary directory and local Vision OCR for attributed follow-up evidence |
 | `src/app/dingtalk-origin.ts` | Cached, read-only DWS lookup of a ticket's conversation and verified original sender name |
 | `src/sources/feishu.ts` | Legacy Feishu adapter primitives used by compatibility fixtures |
 | `src/sources/dingtalk.ts` | Trusted DingTalk intake and request threading; automatic DingTalk replies are off |
@@ -460,6 +462,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | Test | Covers |
 | --- | --- |
 | `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
+| `tests/operator-review.spec.ts` | Mixed topics, scoped tool IDs, text-only updates and continuation batches |
 | `tests/collection.spec.ts` | Isolated collection, restart deduplication, scope and Jenkins opt-in checks |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
@@ -500,6 +503,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the main Session's model seeded onto review sessions |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/dingtalk-context.spec.ts` | Authenticated same-conversation reads, ordering, scope and unavailable context |
+| `tests/dingtalk-image.spec.ts` | Synthetic image identity checks, limits, cleanup and deduplication |
 | `tests/dingtalk-origin.spec.ts` | Ticket origin label lookup, identity match and conversation cache |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |

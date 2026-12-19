@@ -110,14 +110,16 @@ export class Engine {
    * once unless processing is paused.
    * @throws UserError for a ticket a person stopped, which withdrew its Mandate, or one whose Mandate the Policy no longer holds.
    */
-  attach(ticketId: string, triggerId: string, note?: string, subscribe = true, contextOnly = false): Ticket {
+  attach(ticketId: string, triggerId: string, note?: string, subscribe = true, contextOnly = false, contextExcerpt?: string): Ticket {
     return this.repo.atomic(() => {
       // A message this ticket's worker handed back is not its work: attached here, no worker would decide it, and it could not be handed back again.
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
       const trigger = this.tickets.attachable(ticketId, triggerId)
+      if (contextExcerpt !== undefined && (!contextOnly || !contextExcerpt.trim() || !trigger.text.startsWith(contextExcerpt)))
+        throw new Error('Invalid context excerpt')
       this.evals.withdraw(trigger)
-      this.tickets.attach(ticketId, trigger, note, subscribe, false, contextOnly)
+      this.tickets.attach(ticketId, trigger, note, subscribe, false, contextOnly, contextExcerpt)
       this.evals.routed(triggerId, ticketId)
       this.tickets.wake(ticketId)
       return this.repo.tickets.get(ticketId)!

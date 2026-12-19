@@ -6,6 +6,7 @@
  * also appears in its messages or its Codex chat. A message that no link places is left to the intake judgment.
  */
 import { key, ticketStage, type Ticket, type Trigger } from '../core/index.ts'
+import { safeBody } from './dingtalk-image.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { operatorChat } from './dingtalk-notify.ts'
@@ -75,6 +76,7 @@ export function openWorks(store: Store, now = Date.now(), follow = false): Work[
     const metas = [...own, ...linked(ticket.id), ...prior]
     const thread = (bound.get(ticket.id) as { thread?: unknown } | undefined)?.thread
     return { kind: 'ticket', id: ticket.id, ticketId: ticket.id, matterId:ticket.matterId, title: ticket.title, updatedAt: ticket.updatedAt,
+      references: metas.map(m=>({group:m.conversationId,message:m.messageId,ticket:ticket.id})),
       conversations: [...new Set(metas.map(meta => meta.conversationId))], messages: [...new Set(metas.map(meta => meta.messageId))],
       chats: [...new Set([...typeof thread === 'string' ? [thread] : [], ...picked(ticket.id)])], next: ticketStage(ticket).stage }
   })
@@ -104,7 +106,7 @@ export function openWorks(store: Store, now = Date.now(), follow = false): Work[
         extra.push(...links)
         references.push(...links.map(m=>({group:m.conversationId,message:m.messageId,ticket:ticket.id})))
       }
-      return { kind: 'matter', id: matter.id, ...(follow && store.matterMode && {references}), title: matter.title, updatedAt: matter.at, next: matter.next,
+      return { kind: 'matter', id: matter.id, references, title: matter.title, updatedAt: matter.at, next: matter.next,
         conversations: [...new Set([...groups, ...dingtalk.map(source => source.group), ...extra.map(meta => meta.conversationId)])],
         messages: [...new Set([...dingtalk.map(source => source.reference), ...extra.map(meta => meta.messageId)])],
         chats: [...new Set(picked(matter.id))] }
@@ -134,12 +136,12 @@ export function attribute(store: Store, trigger: Trigger, chats: readonly Recent
     ({ work, via, detail, ...(chat && !work.chats.includes(chat.threadId) ? { chat } : {}), candidates: works.filter(item => item !== work).slice(0, 5) })
   // A reply to one of its messages.
   const quoted = meta.quotedMessageId ?? meta.replyToMessageId
-  const matches = quoted ? here.filter(work => work.messages.includes(quoted)) : []
+  const matches = quoted ? here.filter(work => work.references?.some(ref=>ref.group===meta.conversationId && ref.message===quoted)) : []
   if (matches.length > 1) return { candidates: matches }
   const byQuote = matches[0]
   if (byQuote) return done(byQuote, 'quote', '引用了这件事里的消息')
   // Text the operator carried over from a Codex chat.
-  const body = plain(trigger.text)
+  const body = plain(safeBody(trigger.text))
   const pasted = trigger.actor.id === operator && body.length >= 24
     ? chats.find(chat => chat.turns.some(turn => turn.final && plain(turn.final).includes(body.slice(0, 40)))) : undefined
   if (pasted) {
@@ -151,10 +153,12 @@ export function attribute(store: Store, trigger: Trigger, chats: readonly Recent
   // Exactly one open piece of work in this conversation; the operator's self-chat holds many unrelated requests.
   if (!store.matterMode && here.length === 1 && meta.conversationId !== selfChat) return done(here[0]!, 'conversation', '同一个会话里只有这一件开着的事')
   // A name, link or number it shares with a piece of work or its Codex chat.
-  const own = tokens(trigger.text)
+  const own = tokens(safeBody(trigger.text))
   if (own.length) {
-    const textOf = (work: Work) => work.conversations.flatMap(conversation => work.messages
-      .flatMap(id => (found => found ? [found.text] : [])(store.triggers.get(key('dingtalk', conversation, id))))).join('\n')
+    const textOf = (work: Work) => (work.references ?? []).flatMap(ref => {
+      const found=store.triggers.get(key('dingtalk',ref.group,ref.message))
+      return found ? [safeBody(found.text)] : []
+    }).join('\n')
     const matched=(here.length?here:works).filter(work=>own.some(token=>tokens(work.title+' '+textOf(work)).includes(token)))
     if (matched.length>1) return {candidates:matched}
     for (const work of matched) {

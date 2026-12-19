@@ -19,7 +19,7 @@ import type { IntakeReview } from '../intake-review.ts'
 import { routeIntake } from '../intake-route.ts'
 import { attribution, workChats, type RecentChat } from '../attribution.ts'
 import { candidateCard, candidateTrigger } from '../links.ts'
-import { following, relatedAfterDispatch, observeTurn } from '../matter-return.ts'
+import { following, operatorCandidates, related, observeTurn } from '../matter-return.ts'
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
 import { followWork, forwardTo, type FollowDecision, type FollowInput } from '../work-followup.ts'
@@ -124,7 +124,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           const current = store.tickets.get(ticket.id)
           if (!current || current.ended || !current.undelivered.length) return
           const texts = current.inputs.filter(input => current.undelivered.includes(input.id))
-            .map(input => input.kind === 'note' || input.kind === 'text' ? input.text : input.kind === 'trigger' ? store.triggers.get(input.triggerId)?.text ?? '' : input.kind)
+            .map(input => input.kind === 'note' || input.kind === 'text' ? input.text : input.kind === 'trigger' ? input.contextExcerpt ?? store.triggers.get(input.triggerId)?.text ?? '' : input.kind)
           log({ type: 'codex_send', target: boundChat.get(ticket.id) ?? `ticket:${ticket.id}`, ticketId: ticket.id, text: texts.join('\n---\n').slice(0, 2000) })
           engine.inputsDelivered(ticket.id, assignment.id, current.undelivered)
         })
@@ -184,7 +184,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       .map(threadId => { const turn = codex.find(item => item.threadId === threadId)!
         return { threadId, workspace: turn.workspace, title: threadId.slice(0, 8), state: 'finished' as const, at: turn.at } })
     followWork({ store, effects, now: () => clock, authorized: () => true, paused: () => false, propose, turns: turnsFor,
-      forward: (ticket, ids, contextOnly) => { const sent = forwardTo(engine)(ticket, ids, contextOnly); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
+      forward: (ticket, ids, contextOnly, excerpts) => { const sent = forwardTo(engine)(ticket, ids, contextOnly, excerpts); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
       ticketChat: ticket => (threadId => threadId ? { threadId, workspace: codex.find(turn => turn.threadId === threadId)?.workspace ?? '' } : undefined)(boundChat.get(ticket.id)),
       operatorActive: ticket => operatorActiveIn(boundChat.get(ticket.id)),
       activities: async () => activities(),
@@ -222,7 +222,8 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         const dispatch=turns.findLast(t=>t.by==='dsh' && t.status==='completed')
         if (!dispatch) continue
         const request=store.triggers.get(ticket.origin.triggerId)?.text??''
-        for (const turn of relatedAfterDispatch(turns,ticket,request,dispatch.id,Date.parse(ticket.createdAt)))
+        // Offline fixtures without a reviewer use only explicitly linked turns.
+        for (const turn of operatorCandidates(turns,dispatch.id,Date.parse(ticket.createdAt)).filter(t=>related(t,ticket,request)))
           observeTurn(store,ticket,thread,turn)
         const progress=matters.list(true).find(m=>m.id===ticket.matterId)?.progress??''
         const snapshot={matterId:ticket.matterId,ticketId,question:ticket.attention?.question,following:following(store,ticket),progress}

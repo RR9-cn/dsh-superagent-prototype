@@ -75,3 +75,13 @@ it('ties the operator’s pasted Codex reply to the chat, and a pipeline notice 
   expect(attributionCard(found, [later])).toMatchObject({ belongs_to: { work_id: work.id, kind: 'matter', via: 'token' },
     recent_codex_chats: [{ codex_thread_id: '01a25ed9', last: { replied: expect.stringContaining('relay-api-master') } }] })
 })
+
+it('only matches a quote in the conversation where that native ID was filed',()=>{
+  const first=matter('team','root','更新网站下载')
+  const work=openWorks(store).find(w=>w.id===first.id)!
+  const dm=trigger('private-id','dm','补充信息')
+  store.triggers.save(dm)
+  recordAttribution(store,dm,{work,via:'judgment',candidates:[]},at)
+  expect(attribute(store,trigger('reply','team','1.1.13','zhao','private-id'),[]).via).not.toBe('quote')
+  expect(attribute(store,trigger('reply','dm','1.1.13','zhao','private-id'),[]).via).toBe('quote')
+})
