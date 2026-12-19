@@ -110,8 +110,8 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '连接', '提示词', '部署'])
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
+  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['通用', '来源', '评估', '执行', '连接', '提示词', '部署'])
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.general'])
   for (const [page, group] of [['来源', '来源'], ['评估', '评估'], ['事项', '执行']] as const) {
     if (page === '事项') await click(tab(page)); else await under(page)
     await click(find(zh['tab.settings'], '.dt-status-head button'))
@@ -126,4 +126,34 @@ it('lists the settings groups stages first, opens each stage\'s group from its s
   await remount()
   await click(tab(zh['tab.settings']))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
+})
+
+it('keeps immediate Mate controls and follow-up limits in General with independent Eval drafts', async () => {
+  await mount()
+  await click(tab(zh['tab.settings']))
+  const level = field<HTMLSelectElement>(zh.mateLevel)
+  expect(level.value).toBe('ask')
+  expect(level.options[3]?.disabled).toBe(true)
+  await type(level, 'remind')
+  await click(document.querySelector<HTMLButtonElement>('.dt-preference [role=switch]')!)
+  expect(server.requests).toEqual(expect.arrayContaining([
+    expect.objectContaining({ path: 'mate/initiative', body: { level: 'remind' } }),
+    expect.objectContaining({ path: 'mate/quiet', body: { quiet: true } }),
+  ]))
+  const countdown = field<HTMLInputElement>(zh.stepCountdown)
+  await type(countdown, '29')
+  expect(countdown.checkValidity()).toBe(false)
+  await type(countdown, '90')
+  await click(find(zh['settingsGroup.eval'], '.dt-settings-link'))
+  expect(text()).not.toContain(zh.stepCountdown)
+  expect(document.querySelector('#mate-level')).toBeNull()
+  await type(field<HTMLInputElement>(zh.evalTimeout), '180')
+  await click(zh.save)
+  expect(server.settings.eval.stepCountdownSeconds).toBe(120)
+  await click(find(zh['settingsGroup.general'], '.dt-settings-link'))
+  expect(field<HTMLInputElement>(zh.stepCountdown).value).toBe('90')
+  await click(zh.save)
+  expect(server.settings.eval).toMatchObject({ stepCountdownSeconds: 90, timeoutSeconds: 180 })
+  await click(zh.configHistory)
+  expect(server.requests.some(request => request.path === 'policy/history')).toBe(true)
 })

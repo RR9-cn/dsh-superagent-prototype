@@ -47,9 +47,10 @@ function dateOf(value: string | number): number {
   return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? value.replace(' ', 'T') + '+08:00' : value)
 }
 
-export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, review, retain, now = Date.now }: {
+export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, review, retain, observe, now = Date.now }: {
   store: Store; effects: Effects; config: DingTalkCli; command: PilotCommand; signal: AbortSignal
   enabled: () => boolean; review: (id: string) => void; now?: () => number
+  observe?: (value: unknown, from: number, to: number) => void
   retain?: (conversationId: string, direct: boolean, text: string) => boolean
 }) {
   const cursorKey = cursorForProfile(key(config.profile))
@@ -82,6 +83,7 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
       else end = midpoint
     }
     if (!enabled() || signal.aborted) throw new PollAgain('DingTalk memory pull is paused', interval)
+    observe?.(batch, start, end)
     store.atomic(() => {
       const insert = store.db.prepare('INSERT OR IGNORE INTO dingtalk_memory_pull (id, conversation, at, value) VALUES (?, ?, ?, ?)')
       const prune = store.db.prepare(`DELETE FROM dingtalk_memory_pull WHERE conversation = ? AND id NOT IN

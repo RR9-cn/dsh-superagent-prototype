@@ -3,7 +3,9 @@
  * of work's course: the DingTalk messages that belong to it with what DSH did with each, its follow-up judgments, its step,
  * its Codex reports and the turns of its Codex chats, in time order.
  */
-import { key, ticketStage, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { primaryTickets, following,nextForMatter,operatorWorking } from '../matter-return.ts'
+import { matterProtocol } from '../matter-schema.ts'
+import { canRetry, key, ticketStage, type Ticket, type WorkerReport } from '../../core/index.ts'
 import type { ThreadTurn } from '../../executor/codex-thread-log.ts'
 import { dingTalkMeta } from '../../sources/dingtalk.ts'
 import { attribution, workChats } from '../attribution.ts'
@@ -22,12 +24,17 @@ const ENDED_SHOWN = 200
 const TURNS_SHOWN = 30
 
 function stepView(step: WorkStep | undefined) {
-  return step ? { id: step.id, text: preview(step.step, 200), quote: stepQuote(step), dueAt: step.dueAt,
+  return step ? { id: step.id, ...(step.preference?{preference:step.preference}:{}), ...(step.workId ? {target:step.workId} : {}), text: preview(step.step, 200), quote: stepQuote(step), dueAt: step.dueAt,
     ...(step.chat ? { chat: step.chat.title } : {}) } : undefined
 }
 /** A Ticket waits on a person, works, waits between turns or ended; a step counting down always needs the operator. */
+function ticketAction(ticket: Ticket) {
+  const stage = ticketStage(ticket)
+  return 'action' in stage ? stage.action : undefined
+}
 function ticketGroup(store: Store, ticket: Ticket): Group {
   if (currentStep(store, ticket.id)) return 'you'
+  if (following(store,ticket)) return 'waiting'
   const { stage } = ticketStage(ticket)
   return stage === 'person' ? 'you' : stage === 'working' ? 'working' : stage === 'idle' ? 'waiting' : 'done'
 }
@@ -38,29 +45,82 @@ function matterGroup(store: Store, matter: Matter): Group {
   return matter.action === 'act' ? 'watch' : 'waiting'
 }
 
-export function workList(host: ViewHost, group: WorkGroup, offset: number, limit: number) {
+export function workList(host: ViewHost, group: WorkGroup, offset: number, limit: number, q='', todayOnly=false, denied=new Set<string>(), tracking?:string, feed=false) {
   const view = snapshot(host)
   const { store } = view
   const memory = new MatterMemory(store)
   const ended = store.tickets.list().filter(ticket => ticket.ended).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, ENDED_SHOWN)
-  const tickets = [...store.tickets.open(), ...ended].map(ticket => ({ group: ticketGroup(store, ticket), at: ticket.updatedAt,
+  const notes = memory.list(true).filter(m=>!denied.has(m.id))
+  const binding=store.db.prepare("SELECT json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
+  const open=store.tickets.open()
+  const primary=new Map(primaryTickets(store,open).map(t=>[t.matterId,t]))
+  const tickets = primaryTickets(store,[...open,...ended].filter(t=>!t.matterId)).map(ticket => ({ group: ticketGroup(store, ticket), at: ticket.updatedAt,
     row: { kind: 'ticket' as const, id: ticket.id, ticket: ticketRow(view, ticket),
       ...(step => step ? { step } : {})(stepView(currentStep(store, ticket.id))) } }))
-  const matters = memory.list(true).filter(matter => !matter.ticketId).map(matter => {
+  const byId=new Map(notes.map(m=>[m.id,m]))
+  const matters = notes.filter(matter => store.matterMode || !matter.ticketId).map(matter => {
+    const main=primary.get(matter.id)
+    const at=main && main.updatedAt>matter.at ? main.updatedAt : matter.at
     const people = [...new Set(matter.sources.flatMap(source => source.sender ? [source.sender] : []))]
-    return { group: matterGroup(store, matter), at: matter.at,
-      row: { kind: 'matter' as const, id: matter.id, title: matter.title, at: matter.at, action: matter.action,
-        next: preview(matter.next || matter.progress, 160), messages: matter.sources.length, people: people.length,
-        chats: (store.get(workChats(matter.id)) ?? []).map(chat => chat.title ?? chat.threadId.slice(0, 8)),
-        ...(step => step ? { step } : {})(stepView(currentStep(store, matter.id))) } }
+    return { group: main ? ticketGroup(store,main) : matterGroup(store, matter), at,
+      row: { kind: 'matter' as const, id: matter.id, title: matter.title, at, action: matter.action,
+        ...(store.matterMode ? {progress:matter.progress,mine:operatorWorking(store,main),stopped:!matter.closed && !main && matterGroup(store,matter)==="done", source:matter.sources[0]?.source??main?.mandate.actor.source,
+          primary:main ? {id:main.id,updatedAt:main.updatedAt,action:following(store,main)?undefined:ticketAction(main),summary:main.assignments.at(-1)?.report?.summary,
+            threadId:binding.get(main.id)?.thread as string|undefined}:undefined,paused:!!matter.paused,ticketCount:open.filter(t=>t.matterId===matter.id).length}:{}),
+        next: preview(nextForMatter(store,matter,main) || matter.progress, 160), messages: matter.sources.length, people: people.length,
+        chats: (store.get(workChats(matter.id)) ?? []).map(chat => chat.title ?? '关联会话'),
+        ...(step => step ? { step } : {})(stepView(currentStep(store, main?.id ?? matter.id))) } }
   })
   const all = [...tickets, ...matters].sort((a, b) => b.at.localeCompare(a.at))
   const counts = Object.fromEntries(WORK_GROUPS.map(name => [name, all.filter(item => name === 'active' ? item.group !== 'done'
     : item.group === name).length])) as Record<WorkGroup, number>
-  const shown = all.filter(item => group === 'active' ? item.group !== 'done' : item.group === group)
+  const midnight=new Date().setHours(0,0,0,0)
+  const completed=new Set(notes.filter(m=>m.closed).map(m=>m.id))
+  const seen=new Set<string>()
+  const activity:{id:string;title:string;at:string;source:string;text:string}[]=[]
+  if(feed && store.matterMode){
+
+    for(const row of store.db.prepare("SELECT matter,value FROM matter_change WHERE json_extract(value,'$.at')>=? ORDER BY rowid DESC").iterate(new Date(midnight).toISOString())){
+      const owner=byId.get(String(row.matter))
+      if(!owner)continue
+      const m=JSON.parse(String(row.value)) as Matter
+      const source=m.reason?.startsWith('Codex ·')?'Codex':m.sources.find(s=>s.at===m.at)?.source??'事项'
+      const fingerprint=JSON.stringify([m.id,m.at,m.progress])
+      if(seen.has(fingerprint))continue
+      seen.add(fingerprint)
+      activity.push({id:m.id,title:owner.title,at:m.at,source,text:preview(m.reason==='操作者补充'?m.entries?.at(-1)?.versions[0]?.text||m.progress:
+        m.reason==='暂停自动跟进'||m.reason==='恢复自动跟进'?m.reason:m.progress,180)})
+    }
+    for(const ticket of [...open,...ended]){
+      const owner=ticket.matterId && byId.get(ticket.matterId)
+      if(!owner)continue
+      for(const {report} of ticket.assignments)if(report && Date.parse(report.at)>=midnight)
+        activity.push({id:owner.id,title:owner.title,at:report.at,source:'Codex',text:preview(report.summary,180)})
+    }
+    activity.sort((a,b)=>b.at.localeCompare(a.at))
+  }
+  const today=all.filter(item=>item.group==='done' && Date.parse(item.at)>=midnight && item.row.kind==='matter' && completed.has(item.row.id)).length
+  const term=q.trim().toLowerCase()
+  const shown=all.filter(({row,at,group:g})=>{
+    if(todayOnly && (Date.parse(at)<midnight||!completed.has(row.id)))return false
+    if(term){
+      const fields=row.kind==='ticket'?[row.ticket.title]:[row.title,row.progress,row.next,row.source,...row.chats,
+        ...byId.get(row.id)!.sources.flatMap(s=>[s.source==='DingTalk'?'钉钉':s.source,s.content,s.group,s.sender])]
+      if(!fields.join(' ').toLowerCase().includes(term))return false
+    }
+    if(store.matterMode)switch(tracking){
+      case 'mine':return row.kind==='matter'&&row.mine
+      case 'all':return true
+      case '1':return g==='waiting'||g==='watch'
+      case 'rest':return g!=='you'&&g!=='done'
+      case 'completed':return g==='done'&&completed.has(row.id)
+      case 'stopped':return g==='done'&&!completed.has(row.id)
+    }
+    return group==='active'?g!=='done':g===group
+  })
   // Within a group, what needs the operator comes first, then newest first.
   const result = page(shown.sort((a, b) => Number(b.group === 'you') - Number(a.group === 'you')), offset, limit)
-  return { ...result, items: result.items.map(item => ({ ...item.row, group: item.group })), counts }
+  return { ...(store.matterMode ? {version:matterProtocol,today,activity,mine:matters.filter(item=>item.row.mine).length,completed:all.filter(item=>item.group==="done"&&completed.has(item.row.id)).length} : {}), ...result, items: result.items.map(item => ({ ...item.row, group: item.group })), counts }
 }
 export type WorkListView = ReturnType<typeof workList>
 
@@ -88,13 +148,15 @@ export type WorkEvent = { at: string } & (
 
 /** The Codex chats a piece of work is pushed in: DSH's own chat for a Ticket and the operator's chats it picked up. */
 export function chatsOf(store: Store, workId: string): { threadId: string; workspace: string; title: string; owner: 'dsh' | 'operator' }[] {
+  const children = store.matterMode && !store.tickets.get(workId) ? store.tickets.list().filter(t=>t.matterId===workId) : []
   const row = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
     .get(workId) as { workspace?: unknown; thread?: unknown } | undefined
   const bound = typeof row?.workspace === 'string' && typeof row.thread === 'string'
     ? [{ threadId: row.thread, workspace: row.workspace, title: store.tickets.get(workId)?.title ?? row.thread.slice(0, 8), owner: 'dsh' as const }] : []
   const picked = (store.get(workChats(workId)) ?? []).filter(chat => !bound.some(item => item.threadId === chat.threadId))
-    .map(chat => ({ threadId: chat.threadId, workspace: chat.workspace, title: chat.title ?? chat.threadId.slice(0, 8), owner: 'operator' as const }))
-  return [...bound, ...picked]
+    .map(chat => ({ threadId: chat.threadId, workspace: chat.workspace, title: chat.title ?? '关联会话', owner: 'operator' as const }))
+  const linked=children.flatMap(child=>chatsOf(store,child.id))
+  return [...new Map([...bound,...picked,...linked].map(chat=>[chat.threadId,chat])).values()]
 }
 
 /** One piece of work with its course, newest last; `turns` are the latest turns of each of its Codex chats. */
@@ -141,12 +203,39 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
         ...(turn.text ? { asked: preview(turn.text, 400) } : {}), ...(turn.final ? { replied: preview(turn.final, 600) } : {}) })
     }
   }
+  const children=store.matterMode && matter ? store.tickets.list().filter(t=>t.matterId===matter.id) : []
+  for(const child of children) {
+    for(const event of workDetail(host,child.id)?.events ?? []) {
+      if(event.kind==='message' && events.some(e=>e.kind==='message' && e.id===event.id)) continue
+      events.push(event)
+    }
+  }
   events.sort((a, b) => a.at.localeCompare(b.at))
-  return { id, kind: ticket ? 'ticket' as const : 'matter' as const, title: ticket?.title ?? matter!.title,
-    group: ticket ? ticketGroup(store, ticket) : matterGroup(store, matter!),
-    ...(matter ? { matter: { at: matter.at, action: matter.action, progress: matter.progress, next: matter.next,
+  const owner = ticket?.matterId ?? matter?.id
+  const aggregate = store.matterMode ? matter : undefined
+  const main=primaryTickets(store,children.filter(t=>!t.ended))[0]
+  return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:aggregate.sources.map(({source,group,at,reference})=>({source,group,at,reference})),
+    primary:main?.id,mine:operatorWorking(store,main),
+    revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
+    progress:aggregate.progress, next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
+    entries:(aggregate.entries??[]).map(e=>({id:e.id,type:e.type,...{latest:e.versions[0]}})),
+    changes:store.db.prepare('SELECT revision,value FROM matter_change WHERE matter=? ORDER BY revision DESC LIMIT 60').all(owner!).reverse().map(row=>{
+      const m=JSON.parse(String(row.value)) as Matter
+      return {revision:Number(row.revision),at:m.at,progress:m.progress,next:m.next,
+        ...(m.sources.find(s=>s.at===m.at)?.source==='DingTalk'?{source:'钉钉'}:{}),
+        ...(m.reason==='操作者补充'?{supplement:m.entries?.at(-1)?.versions[0]?.text}:{}),
+        reason:m.reason?.startsWith('Codex ·')?'Codex 会话有新进展':m.reason}
+    }),
+    tickets:store.tickets.list().filter(t=>t.matterId===owner).map(t=>({id:t.id,title:t.title,stage:ticketStage(t).stage,action:ticketAction(t),updatedAt:t.updatedAt,question:t.attention?.question,retry:canRetry(t),summary:t.assignments.at(-1)?.report?.summary})),
+    evidence:store.db.prepare('SELECT source,version,reason,at FROM matter_evidence WHERE matter=? ORDER BY at DESC LIMIT 50').all(owner!),
+    actions:store.db.prepare(`SELECT id,ticket,assignment,state,at,NULL AS turn FROM matter_action WHERE matter=?
+      UNION ALL SELECT id,ticket,assignment,state,at,turn FROM matter_dispatch WHERE matter=? ORDER BY at`).all(owner!,owner!),
+    turns:store.db.prepare('SELECT ticket,turn,version,status,at FROM matter_turn WHERE matter=? ORDER BY at DESC LIMIT 50').all(owner!)
+  } } : {}), id, kind: ticket ? 'ticket' as const : 'matter' as const, title: ticket?.title ?? matter!.title,
+    group: ticket ? ticketGroup(store, ticket) : main ? ticketGroup(store,main) : matterGroup(store, matter!),
+    ...(matter ? { matter: { at: matter.at, action: matter.action, progress: matter.progress, next: nextForMatter(store,matter,main),
       background: matter.background, reason: matter.reason ?? '' } } : {}),
-    ...(step => step ? { step } : {})(stepView(currentStep(store, id))),
+    ...(step => step ? { step } : {})(stepView(currentStep(store, main?.id ?? id))),
     chats: chats.map(({ threadId, title, owner }) => ({ threadId, title, owner })), events }
 }
 export type WorkDetailView = NonNullable<ReturnType<typeof workDetail>>

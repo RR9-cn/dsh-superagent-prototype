@@ -91,6 +91,9 @@ export interface PanelServer {
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   /** Matters listed under Work beside the tickets, and the course of each piece of work by ID. */
   messages: ApiResponse<'GET messages'>
+  collection: ApiResponse<'GET collection'>
+  collectionDelegations: ApiResponse<'GET collection/delegations'>
+  collectionRecords: ApiResponse<'GET collection/records'>
   matters: Extract<ApiResponse<'GET works'>['items'][number], { kind: 'matter' }>[]; works: Record<string, ApiResponse<'GET works/:id'>>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
@@ -270,6 +273,9 @@ function initial(): PanelServer {
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() }, matters: [], works: {},
+    collectionDelegations: { items: [], pending: [], agentActivity: [], executionTurns: 0, more: false, next: undefined },
+    collectionRecords: { items: [], more: false } as ApiResponse<'GET collection/records'>,
+    collection: { now: 1_797_408_000_000, sources: [], logs: { items: [], total: 0 } },
     messages: { items: [], counts: { all: 0, new: 0, filed: 0, ignored: 0, failed: 0, judging: 0, filtered: 0 }, since: null, next_offset: null },
     threads: [threadSummary()], threadPages: threadPage,
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
@@ -309,13 +315,18 @@ function changeListener(state: 'stopped' | 'listening') {
   server.dingTalk = { listener }
   return listener
 }
+const collection = () => server.collection
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST memory/codex/backfill': { body: true, answer: () => ({ scanned: 0, queued: 0 }) },
   'GET state': { answer: stateView },
-  'GET mate/snapshot': { answer: () => ({ tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
+  'POST mate/quiet': {body:true,answer:()=>({changed:true})},
+  'POST mate/initiative': {body:true,answer:()=>({changed:true})},
+  'POST mate/steps/approve': {body:true,answer:()=>({changed:true})},
+  'GET mate/snapshot': { answer: () => ({ version: 1, initiative: 'ask', quiet: false, tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
   'POST mate/matters/dismiss': { body: true, answer: () => ({ dismissed: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
   'POST mate/tickets/:id/answer': { body: true, answer: () => ({ answered: true }) },
+  'POST mate/tickets/:id/visible-step': {body:true,answer:()=>({visible:true})},
   'POST mate/tickets/:id/hold-step': { body: true, answer: () => ({ held: true as const }) },
   'POST mate/steps/hold': { body: true, answer: () => ({ held: true as const }) },
   'GET works/:id/followup': { answer: () => ({ step: null, through: null, judgedToday: 0, actedToday: 0, decisions: [] }) },
@@ -378,11 +389,19 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
+  'GET collection': { query: ['source', 'offset', 'consumptionOffset'], answer: collection },
+  'GET collection/records': { query: ['source', 'offset', 'limit', 'normalized', 'group', 'after'], answer: () => server.collectionRecords },
+  'GET collection/delegations': { query: ['threadId', 'turnId', 'workId', 'direction', 'cursor', 'limit'], answer: () => server.collectionDelegations },
+  'GET collection/messages': { answer: () => ({ items: [], more: false, waterline: 0, next: undefined, changeCursor: undefined }) },
+  'GET collection/changes': { answer: () => ({ items: [], more: false, next: '' }) },
+  'POST collection/check': { body: true, answer: collection },
+  'POST collection/readback': { body: true, answer: collection },
   'GET messages': { query: ['result', 'offset', 'limit'], answer: ({ query }) => {
     const wanted = query.result ?? 'all'
     return { ...server.messages, items: server.messages.items.filter(item => wanted === 'all' ? item.result !== 'filtered' : item.result === wanted) }
   } },
-  'GET works': { query: ['group', 'offset', 'limit'], answer: ({ query }) => {
+  'POST matters/:id/change': {body:true,answer:()=>({changed:true})},
+  'GET works': { query: ['group', 'offset', 'limit','feed','q','tracking','today'], answer: ({ query }) => {
     const group = (row: TicketRow) => row.stage === 'person' ? 'you' as const : row.stage === 'working' ? 'working' as const
       : row.stage === 'idle' ? 'waiting' as const : 'done' as const
     // The person list repeats open tickets with their stage; each ticket is listed once, as the host does.
@@ -392,7 +411,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const counts = Object.fromEntries(WORK_GROUPS.map(name => [name, all.filter(item => name === 'active' ? item.group !== 'done'
       : item.group === name).length])) as Record<typeof WORK_GROUPS[number], number>
     const wanted = query.group ?? 'active'
-    return { ...page(all.filter(item => wanted === 'active' ? item.group !== 'done' : item.group === wanted)), counts }
+    return { ...(server.matters.some(m=>m.ticketCount!==undefined)?{version:1}:{}), ...page(all.filter(item => wanted === 'active' ? item.group !== 'done' : item.group === wanted)), counts }
   } },
   'GET works/:id': { answer: ({ params }) => server.works[params.id] ?? (server.ticketDetails[params.id]
     ? { id: params.id, kind: 'ticket' as const, title: server.ticketDetails[params.id]!.title, group: 'working' as const, chats: [], events: [] }

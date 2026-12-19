@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { sentNotice } from '../src/app/dingtalk-notify.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
@@ -13,12 +13,13 @@ const at = '2026-12-11T03:00:00.000Z'
 let directory: string
 let store: Store
 beforeEach(() => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(at))
   directory = mkdtempSync(join(tmpdir(), 'attribution-'))
   store = new Store(join(directory, 'state.sqlite'))
   store.set(sentNotice('n'), { ticketId: '', conversationId: 'self' })
   store.triggers.save(trigger('self-1', 'self', '自聊', 'me'))
 })
-afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks(); store.close(); rmSync(directory, { recursive: true, force: true }) })
 
 function trigger(messageId: string, conversationId: string, text: string, sender = 'zhao', quoted?: string): Trigger {
   return { id: key('dingtalk', conversationId, messageId), source: 'dingtalk', actor: { source: 'dingtalk', id: sender }, human: true, addressed: 'direct',

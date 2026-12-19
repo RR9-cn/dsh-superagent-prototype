@@ -1,5 +1,15 @@
+import { DiscoveryConsumer } from './discovery-consumer.ts'
+import type { DingTalkMessage } from '../sources/dingtalk.ts'
 /** Application composition root and lifecycle manager for dsh-superagent. */
+import { Collection } from './collection/index.ts'
+import { CollectionStore } from './collection/store.ts'
+import { CodexCollection } from './collection/codex.ts'
+import { DingTalkCollection, sharedDingTalkHistory } from './collection/dingtalk.ts'
+import { JenkinsCollection } from './collection/jenkins.ts'
+import { SuperAgentCollection } from './collection/superagent.ts'
 import { execFileSync } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join as joinPath } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -54,8 +64,9 @@ import { Outbox } from './outbox.ts'
 import { gmailDelivery } from './gmail-delivery.ts'
 import { gmailReplies } from './gmail-replies.ts'
 import { ticketReminders } from './ticket-reminders.ts'
+import { FollowConsumer } from './follow-consumer.ts'
 import { followWork, forwardTo } from './work-followup.ts'
-import { announcedSteps, currentStep, holdRequest, holdStep, stepNotice, workSteps, type WorkChat } from './work-steps.ts'
+import { announcedSteps, currentStep, holdRequest, holdStep, workSteps } from './work-steps.ts'
 import { localCodexThreadTurns } from '../executor/codex-thread-log.ts'
 import { evalDirectory } from './evals/cases.ts'
 import { routeIntake } from './intake-route.ts'
@@ -134,6 +145,9 @@ export class Runtime extends Service implements SourceHost {
   private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private dingTalkListener?: DingTalkListener
+  private readonly collection: Collection
+  private followConsumer?: FollowConsumer
+  private discovery?: DiscoveryConsumer
   private readonly codexConnection: CodexConnection
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
@@ -148,7 +162,8 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
-      const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report, true)
+      const journal = new CollectionStore(store)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -239,6 +254,7 @@ export class Runtime extends Service implements SourceHost {
         },
         candidateCard: async candidate => {
           const trigger = candidateTrigger(candidate)
+          this.discovery?.guard(trigger,candidate.evalId,true)
           const meta = this.dingTalk && pilotTrigger(trigger, this.dingTalk.scope)
           const context = meta && await this.dingTalkConversationContext(trigger, meta, this.lifetime)
           return candidateCard(links, candidate, context)
@@ -262,6 +278,7 @@ export class Runtime extends Service implements SourceHost {
         }, { limit: () => this.closing() ? 0 : 1 })
         if (!effects.pending('codex-relay-check', 'relay')) effects.enqueue('codex-relay-check', 'relay', {})
       }
+      let dingTalkCollection: DingTalkCollection | undefined
       if (direct) {
         const scope = {}
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
@@ -273,17 +290,32 @@ export class Runtime extends Service implements SourceHost {
           receive: trigger => this.passes.receive(trigger),
           confirmMention: id => this.confirmDingTalkMention(id),
         }
+        const sharedRead = sharedDingTalkHistory(pilotCommand)
+        if (machine.collectionEnabled !== false) dingTalkCollection = new DingTalkCollection(journal, dws, sharedRead, this.lifetime,
+          () => !this.closing() && setup.configured() && sources.instance(DINGTALK)?.enabled === true)
         this.readDingTalkContext = dingTalkRoutingContext(pilotCommand, dws)
         this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws)
         if (memory && machine.dingTalkMemoryPull !== false) {
-          dingTalkMemoryPull({ store, effects, config: dws, command: pilotCommand, signal: this.lifetime,
+          dingTalkMemoryPull({ store, effects, config: dws, command: sharedRead, signal: this.lifetime,
             enabled: () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true,
+            observe: (value, from, to) => {
+              try { dingTalkCollection?.memoryWindow(value, from, to) } catch (error) { report(error) }
+            },
             review: id => effects.enqueue('dingtalk-memory-review', id, { messageId: id }),
             retain: (conversationId, direct, text) =>
               !!matters && !routineAcknowledgement(text) && (direct || matters.linked('DingTalk', conversationId)) })
         }
         this.dingTalkListener = new DingTalkListener(dws, scope, pilotCommand, async () => {},
-          message => this.receiveDingTalk(message))
+          message => this.receiveCollectedDingTalk(message), undefined, (event, stream) => {
+            try { dingTalkCollection?.live(event, stream) } catch (error) { report(error) }
+          }, () => {
+            try { dingTalkCollection?.drop() } catch (error) { report(error) }
+          }, (message, observe, deliver, event) => {
+            if (machine.discoveryMode !== 'live') { observe(); if (!message && machine.discoveryMode==='shadow') this.discovery?.rejected(event); deliver(); return }
+            // Authenticated controls remain reachable even when collection storage fails.
+            if (message && (holdRequest(message.text) || stopRequest(message.text))) { deliver(); observe(); return }
+            try { store.atomic(() => { observe(); if (!message) this.discovery?.rejected(event); deliver() }) } catch (error) { report(error) }
+          })
       }
       this.executor = codex ?? {
         start() { throw new Error('Direct Codex execution is not configured.') },
@@ -309,7 +341,7 @@ export class Runtime extends Service implements SourceHost {
           if (sourceTrigger({ store }, ticket)?.source !== DINGTALK || !outcome.codexTarget || !codex.accepts(outcome.codexTarget.workspace)) {
             throw new Error('Choose a verified Codex workspace for the admitted DingTalk request.')
           }
-          return { ...ticket, executionTarget: 'codex', codexTarget: outcome.codexTarget }
+          return { ...ticket, matterId: store.prepareMatter(ticket), executionTarget: 'codex', codexTarget: outcome.codexTarget }
         }, emit: event => {
           if (event.type === 'ticket.created' || event.type === 'ticket.resumed') {
             const ticket = store.tickets.get(event.data.ticketId)
@@ -339,6 +371,9 @@ export class Runtime extends Service implements SourceHost {
       const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
       if (direct) {
         notify = this.notifyDingTalk = dingTalkNotices({ store, effects, command: pilotCommand, authorized, lifetime: this.lifetime,
+          collected: message => {
+            try { dingTalkCollection?.receipt(message) } catch (error) { report(error) }
+          },
           ...(codex ? { operatorActive: (ticket: Ticket) => codex.operatorActive(ticket.id) } : {}),
           dws: { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile },
           paused: () => this.paused() || this.closing() })
@@ -350,16 +385,25 @@ export class Runtime extends Service implements SourceHost {
         const reviewModel = () => mainSessionModel(ctx, masterId)
         const roots = machine.codexProjectPaths ?? []
         const bindingOf = store.db.prepare("SELECT json_extract(value, '$.workspace') AS workspace, json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
-        const turns = (chat: { workspace: string; threadId: string }) => localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true })
-        const propose = workSteps({ store, effects, engine, authorized, paused: () => this.paused() || this.closing(), turns,
+        const turns = (chat: { workspace: string; threadId: string }) => !codex.accepts(chat.workspace) ? Promise.resolve(undefined) : localCodexThreadTurns(chat.workspace, chat.threadId, this.lifetime, { tail: true })
+        const propose = workSteps({ store, effects, engine, authorized, collectionValid: step =>
+          !!step.collectionProof && !!this.followConsumer?.stepValid(step.workId, step.collectionProof),
+          collectionReceiptAllowed: step => !!step.collectionProof && !!this.followConsumer?.receiptAllowed(step.collectionProof), paused: () => this.paused() || this.closing(), turns,
           operatorActive: ticket => codex.operatorActive(ticket.id),
-          send: (chat: WorkChat, prompt: string) => codex.sendToChat(chat.workspace, chat.threadId, prompt),
           announce: step => {
             const ticket = step.kind === 'ticket' ? store.tickets.get(step.workId) : undefined
             if (ticket) notify?.(ticket, 'step')
-            else notify?.say(step.id, stepNotice(step), step.workId)
           } })
         followWork({ store, effects, authorized, paused: () => this.paused() || this.closing(), propose, turns, forward: forwardTo(engine),
+          usesLiveEvidence: work => this.followConsumer ? this.followConsumer.usesLive(work) || this.followConsumer.needsRecovery(work) :
+            machine.followMode === 'live' && (!machine.followLiveWorkIds?.length || machine.followLiveWorkIds.includes(work.id)),
+          liveEvidence: work => this.followConsumer?.liveBatch(work),
+          canAct: work => this.followConsumer?.canAct(work) ?? (
+            (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='follow_action'").get() ||
+             !store.db.prepare("SELECT 1 FROM follow_action WHERE work_id=? AND state IN ('unknown','sending')").get(work.id)) &&
+            (work.kind!=='matter' || !store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_route_history'").get() ||
+             !store.db.prepare("SELECT 1 FROM message_route_history WHERE state='matter' AND owner=?").get(work.id))),
+          observeEvidence: (work, _works, time, candidates, actual) => this.followConsumer?.observe(work, time, candidates, actual),
           judge: input => this.reviewAgent.reviewFollow(reviewModel(), input),
           operatorActive: ticket => codex.operatorActive(ticket.id),
           ticketChat: ticket => {
@@ -390,7 +434,10 @@ export class Runtime extends Service implements SourceHost {
             return trigger ? { ...(trigger.addressed ? { addressed: trigger.addressed } : {}),
               ...(trigger.meta?.quotedMessageId ? { quotedMessageId: trigger.meta.quotedMessageId } : {}) } : undefined
           },
-          operator: () => operatorChat(store),
+          operator: () => {
+            const { operator: id, selfChat } = operatorChat(store)
+            return { id, selfChat }
+          },
           turns: (workspace, threadId, since) => localCodexThreadTurns(workspace, threadId, this.lifetime, { since }),
         })
       }
@@ -400,7 +447,7 @@ export class Runtime extends Service implements SourceHost {
         effects.handle('dingtalk-memory-review', async ({ messageId }) => {
           const message = store.read.dingTalkPulledMessage(messageId)
           const ticket = message && memory.matchPulledProgress(message, authorized)
-          if (!message || !ticket) return
+          if (!message || !ticket || this.formalDingTalkWork(dingTalkMeta(message.meta)?.conversationId ?? '',ticket.id)) return
           store.atomic(() => { memory.rememberPulledProgress(ticket.id, message) })
         }, { limit: () => allowMemoryReview() ? 1 : 0 })
       }
@@ -416,7 +463,7 @@ export class Runtime extends Service implements SourceHost {
       const applyPulledMatter = (ticketId: string, message: NonNullable<ReturnType<typeof store.read.dingTalkPulledMessage>>,
         action: 'continue' | 'close', rejectConfirmation = false): ReturnType<Engine['applyReviewedEvidence']> => {
         const meta = dingTalkMeta(message.meta)
-        if (!meta) return 'ineligible'
+        if (!meta || this.formalDingTalkWork(meta.conversationId,ticketId)) return 'ineligible'
         let result: ReturnType<Engine['applyReviewedEvidence']> = 'ineligible'
         receiveDingTalk({ scope: {}, getTrigger: id => store.triggers.get(id),
           getReference: id => store.triggers.disposition(id)?.filtered ? undefined : store.triggers.get(id),
@@ -458,7 +505,7 @@ export class Runtime extends Service implements SourceHost {
         const meta = source && dingTalkMeta(source.meta)
         const originMeta = origin && dingTalkMeta(origin.meta)
         const disposition = store.triggers.disposition(id)
-        if (!source || !meta || !originMeta || meta.conversationId !== originMeta.conversationId
+        if (!source || !meta || !originMeta || this.formalDingTalkWork(meta.conversationId,ticketId) || meta.conversationId !== originMeta.conversationId
           || (pulled && pulled.truncated) || disposition?.filtered) return 'ineligible'
         if (ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === id)
           || disposition?.fanout.includes(ticketId)) return 'already_delivered'
@@ -481,127 +528,13 @@ export class Runtime extends Service implements SourceHost {
         }
         return 'queued'
       }
-      const lastMatterReview = family<string>('matter-review-schedule:')
-      const matterReviewTime = (now: number) => {
-        const day = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10)
-        return Date.parse(`${day}T02:00:00+08:00`)
-      }
-      effects.handle('matter-memory-review', async () => {
-        const now = Date.now()
-        const atTwo = matterReviewTime(now)
-        const due = now >= atTwo ? atTwo : atTwo - 86_400_000
-        const schedule = new Date(due).toISOString()
-        const finished = lastMatterReview('finished')
-        const running = lastMatterReview('running')
-        const alreadyFinished = store.get(finished)
-        if (!store.get(running) && alreadyFinished && alreadyFinished >= schedule) {
-          throw new PollAgain('Next matter calibration at 02:00 Beijing time', due + 86_400_000 - now)
-        }
-        const activeSchedule = store.get(running) ?? schedule
-        const open = store.tickets.open()
-        const claims = new Map<string, Set<string>>()
-        const sourceKeys = (source: MatterEvidence) => [
-          ...(source.triggerId ? [source.triggerId] : []),
-          ...(source.source === 'DingTalk' ? [key(DINGTALK, source.group, source.reference)] : [key('codex-thread', source.group)]),
-          ...(source.related ? [key(DINGTALK, source.related.conversation, source.related.message)] : []),
-        ]
-        for (const ticket of open) {
-          const binding = codexTicket(store, ticket)
-          const refs = new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds,
-            ...ticket.inputs.flatMap(input => input.kind === 'trigger' && !input.context ? [input.triggerId] : []),
-            ...(binding?.threadId ? [key('codex-thread', binding.threadId)] : [])])
-          for (const ref of refs) {
-            const ids = claims.get(ref) ?? new Set<string>()
-            ids.add(ticket.id)
-            claims.set(ref, ids)
-          }
-        }
-        const owners = (matter: ReturnType<typeof matters.list>[number]) =>
-          new Set(matter.sources.flatMap(source => sourceKeys(source).flatMap(ref => [...claims.get(ref) ?? []])))
-        store.atomic(() => {
-          store.set(running, activeSchedule)
-          for (const matter of matters.list(true)) {
-            if (matter.ticketId) {
-              if (store.tickets.get(matter.ticketId)?.ended) matters.retireTicketNote(matter)
-              continue
-            }
-            if (matter.closed) continue
-            const ids = owners(matter)
-            const ticket = ids.size === 1 ? store.tickets.get([...ids][0]!) : undefined
-            if (ticket) matters.bindLegacy(matter, ticket)
-          }
-          for (const ticket of open) syncTicketMatter(ticket)
-        })
-        const linkedTicket = (matter: ReturnType<typeof matters.list>[number]) => matter.ticketId
-          ? store.tickets.get(matter.ticketId) : undefined
-        const protectedWork = (matter: ReturnType<typeof matters.list>[number]) => {
-          const ticket = linkedTicket(matter)
-          return ticket ? !ticket.ended : owners(matter).size > 0
-        }
-        const cleanup = matters.cleanupBatch(8, protectedWork)
-        if (!cleanup.length) {
-          store.atomic(() => { store.set(finished, activeSchedule); store.delete(running) })
-          throw new PollAgain('Next matter calibration at 02:00 Beijing time',
-            activeSchedule === schedule ? Math.max(0, due + 86_400_000 - Date.now()) : 0)
-        }
-        const batch = matters.batch(0, cleanup)
-        const peerIds = new Set(batch.items.map(matter => matter.id))
-        const snapshots = new Map([...cleanup, ...matters.list().filter(matter => peerIds.has(matter.id))].map(matter => [matter.id, matter]))
-        const textOf = (source: MatterEvidence) => {
-          const trigger = source.triggerId && (store.triggers.get(source.triggerId) ?? store.read.dingTalkPulledMessage(source.triggerId))
-          return trigger ? trigger.text.slice(0, 800) : source.content
-        }
-        const review = await this.reviewAgent.reviewMatters(mainSessionModel(ctx, masterId), {
-          ...batch, cleanup: cleanup.map(matter => {
-            const ticket = linkedTicket(matter)
-            const report = ticket && latestAssignment(ticket)?.report
-            return { ...matter, protected_work: protectedWork(matter),
-              ...(ticket && { ticket: { stage: ticketStage(ticket).stage,
-                ...(report && { report: { ...report, summary: report.summary.slice(0, 500) } }) } }),
-              sources: matter.sources.slice(0, 4).map(source => ({ ...source, content: textOf(source) })),
-              entries: matter.entries?.map(({ id, type, versions }) => ({ ...versions[0], id, type, revisions: versions.length })),
-            }
-          }),
-        })
-        this.lifetime.throwIfAborted()
-        if (this.paused() || this.closing()) throw new PollAgain('Matter calibration paused', 300_000)
-        const eligible = new Set(cleanup.map(matter => matter.id))
-        if (review.decisions.length || (review.cleanup ?? []).some(decision => !eligible.delete(decision.id)) || eligible.size) {
-          throw new Error('Matter calibration must decide once for each selected note')
-        }
-        store.atomic(() => {
-          for (const decision of review.cleanup ?? []) {
-            const snapshot = snapshots.get(decision.id)!
-            const target = decision.kind === 'merge' ? snapshots.get(decision.into_id) : undefined
-            const ticket = linkedTicket(snapshot)
-            if (ticket && matterTicketRevision(ticket) !== snapshot.ticketRevision) continue
-            const targetTicket = target && linkedTicket(target)
-            if (targetTicket && matterTicketRevision(targetTicket) !== target?.ticketRevision) continue
-            const protectedNow = protectedWork(snapshot)
-            if (!matters.cleanup(decision, snapshot, target, protectedNow, textOf)) {
-              matters.cleanup({ kind: 'keep', id: decision.id }, snapshot, undefined, protectedNow)
-            }
-          }
-        })
-        throw new PollAgain('Continue matter calibration', 0)
-      }, { limit: () => this.paused() || this.closing() ? 0 : 1, retry: [300_000, 3_600_000] })
-      if (!store.get(lastMatterReview('finished')) && !store.get(lastMatterReview('running'))) {
-        const now = Date.now()
-        const atTwo = matterReviewTime(now)
-        const previousSlot = now >= atTwo ? atTwo : atTwo - 86_400_000
-        store.atomic(() => {
-          // Retire the pre-calibration cadence; the first nightly run starts at the next 02:00.
-          store.set(lastMatterReview('finished'), new Date(previousSlot).toISOString())
-          for (const ticket of store.tickets.open()) syncTicketMatter(ticket)
-          effects.enqueue('matter-memory-review', 'current', {})
-        })
-      }
-      if (!effects.pending('matter-memory-review', 'current')) effects.enqueue('matter-memory-review', 'current', {})
+      effects.cancel('matter-memory-review', 'current')
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         ...(codex ? {
           codexProjects: async (triggerId: string) => { this.dingTalkOrigin(triggerId); return codex.projects() },
           codexThread: (workspace: string, threadId: string) => codex.verifyThread(workspace, threadId),
         } : {}),
+        authorizedRoute: trigger => this.discovery?.guard(trigger,this.engine.candidate(trigger.id)?.evalId)?.() ?? true,
         dingTalkContext: async (triggerId, signal) => {
           const { trigger, meta } = this.dingTalkOrigin(triggerId)
           return { original: { conversationId: meta.conversationId, messageId: meta.messageId, text: trigger.text, at: trigger.at },
@@ -626,6 +559,36 @@ export class Runtime extends Service implements SourceHost {
         } : {}),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      this.collection = new Collection(journal, {
+        ...(dingTalkCollection ? { dingtalk: dingTalkCollection } : {}),
+        codex: new CodexCollection(journal, codexMemoryRoots ?? [], this.lifetime),
+        ...(machine.collectionEnabled !== false ? { superagent: new SuperAgentCollection(journal) } : {}),
+        jenkins: new JenkinsCollection(journal, machine.collectionEnabled === false ? undefined : (machine.jenkins ?? machine.jenkinsCollection), this.lifetime,
+          undefined, undefined, machine.codexProjectPaths?.length ? machine.codexProjectPaths : [joinPath(homedir(), 'coding'), joinPath(homedir(), '.codex', 'worktrees')]),
+      }, this.lifetime, () => this.listenerStatus(), Date.now, machine.collectionEnabled !== false)
+      if (codex && machine.collectionEnabled !== false) this.disposers.push(journal.subscribe(hint => {
+        if (hint.source === 'codex' && !this.closing() && !this.paused())
+          effects.enqueue('codex-operator-watch','scan',{})
+      }))
+      const hadLiveFollow = journal.cursor<boolean>('follow-live-v1:ever') === true
+      if ((machine.followConsumerEnabled || machine.followMode === 'live' || machine.followMode === 'shadow' || hadLiveFollow) && dingTalkCollection) {
+        this.followConsumer = new FollowConsumer(journal, this.collection, () => this.paused() || this.closing(), authorized,
+          machine.followConsumerPush !== false, Date.now, machine.followMode === 'live', machine.followLiveWorkIds,
+          work => machine.discoveryMatterEnabled===true && work.conversations.some(group=>this.discovery?.owns(group)))
+        this.collection.followDiagnostics = offset => this.followConsumer!.view(offset)
+      }
+      const hadDiscovery = !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_route'").get()
+      if (dingTalkCollection && (machine.discoveryMode && machine.discoveryMode !== 'legacy' || hadDiscovery)) {
+        this.discovery = new DiscoveryConsumer(journal, this.collection, machine.discoveryMode ?? 'legacy', {
+          paused: () => this.paused() || this.closing(),
+          receive: message => this.receiveDingTalk(message),
+          authorized,
+          judge: input => this.reviewAgent.reviewDiscovery(mainSessionModel(ctx, masterId), input),
+        }, machine.followConsumerPush !== false, Date.now,
+          { matterEnabled: machine.discoveryMatterEnabled === true && machine.followMode==='live', groups: machine.discoveryLiveConversations,
+            projects: async () => (await codex?.projects() ?? []).map(project=>project.label) })
+        this.collection.discoveryDiagnostics = () => this.discovery!.view()
+      }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -652,6 +615,48 @@ export class Runtime extends Service implements SourceHost {
     if (trigger.source === 'feishu') throw new Error('The Feishu source has been removed')
     if (trigger.source === DINGTALK) throw new Error('Use receiveDingTalk for authenticated DingTalk events')
     return this.passes.receive(trigger)
+  }
+  private formalDingTalkWork(group:string,ticketId:string) {
+    if (this.machine.discoveryMode==='live' && (!this.machine.discoveryLiveConversations?.length || this.machine.discoveryLiveConversations.includes(group))) return true
+    if (this.machine.followMode!=='live') return false
+    const ids = this.machine.followLiveWorkIds
+    const owner = this.store.tickets.get(ticketId)?.matterId
+    return !ids?.length || ids.includes(ticketId) || !!owner && (ids.includes(owner) ||
+      this.store.tickets.list().some(t=>t.matterId===owner && ids.includes(t.id)))
+  }
+  private receiveCollectedDingTalk(message: DingTalkMessage): DingTalkIntakeResult {
+    const discovery = this.discovery
+    const formal = this.machine.discoveryMode==='live' &&
+      (!this.machine.discoveryLiveConversations?.length || this.machine.discoveryLiveConversations.includes(message.conversationId))
+    if (!formal) {
+      const result=this.receiveDingTalk(message)
+      if (discovery && discovery.mode!=='legacy') {
+        try { discovery.admit(message,true) } catch { /* A diagnostic consumer cannot fail legacy Intake. */ }
+      }
+      return result
+    }
+    const control=holdRequest(message.text)||stopRequest(message.text)
+    if (control) {
+      const receipt=family<boolean>('discovery-control-v1:')(key(this.machine.codexExecutor?.dingTalkProfile??'',message.conversationId,message.messageId))
+      const result=this.store.atomic(()=>{
+        if (this.store.get(receipt)) return 'duplicate' as const
+        const result=this.receiveDingTalk(message)
+        this.store.set(receipt,true)
+        return result
+      })
+      try { discovery?.admit(message,true) } catch { /* Collection failure cannot roll back control. */ }
+      return result
+    }
+    if (isOwnNotice(message.text)) return 'duplicate'
+    if (!discovery) return {manual:'collection_unavailable'}
+    try {
+      if (message.replyToMessageId) return this.store.atomic(()=>{
+        if (!discovery.admit(message,true)) return {manual:'collection_unavailable'} as const
+        return this.receiveDingTalk(message)
+      })
+      if (discovery.admit(message,false)) return 'stored'
+    } catch { /* The listener stays available for urgent control while discovery is unavailable. */ }
+    return {manual:'collection_unavailable'}
   }
   receiveDingTalk(message: unknown): DingTalkIntakeResult {
     if (!this.dingTalk) throw new Error('The DingTalk source is unavailable')
@@ -714,13 +719,20 @@ export class Runtime extends Service implements SourceHost {
   private async routeDingTalkCandidate(candidate: Candidate, card: Record<string, unknown>) {
     const { id } = candidateTrigger(candidate)
     const { evalId } = candidate
-    const live = () => this.engine.candidate(id)?.evalId === evalId && !this.closing() && !this.paused()
-    if (!live()) return
+    const active = () => this.engine.candidate(id)?.evalId === evalId && !this.closing() && !this.paused()
+    const proof = this.discovery?.guard(candidateTrigger(candidate),evalId,true)
+    const live = () => active() && (proof?.() ?? true)
+    if (!live()) {
+      if (active()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: '钉钉消息版本或读取授权待核对' })
+      return
+    }
     const model = mainSessionModel(this.ctx, this.masterId)
     try {
       await routeIntake({ engine: this.engine, store: this.store, toolHost: this.toolHost, signal: this.lifetime, live, now: () => Date.now(),
+        strictAttribution: this.discovery?.owns(dingTalkMeta(candidateTrigger(candidate).meta)?.conversationId ?? ''),
         review: input => this.reviewAgent.reviewIntake(model, input), projects: () => this.toolHost.codexProjects!(id), localWorkspace: pluginCheckout(),
         chats: () => this.recentChats() }, candidate, card)
+      if (active() && !live()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: '研判期间钉钉消息版本或读取授权发生变化' })
     } catch (error) {
       if (live()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: (error instanceof Error ? error.message : String(error)).slice(0, 400) })
     } finally { this.passes.request() }
@@ -777,6 +789,9 @@ export class Runtime extends Service implements SourceHost {
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     try { this.disposers.push(publishMateEndpoint(this.machine.stateDir, this.ctx.webServer.port)) }
     catch (error) { this.ctx.logger.warn('Could not publish the Mate desktop endpoint: %s', String(error)) }
+    this.collection.start()
+    this.followConsumer?.start()
+    this.discovery?.start()
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
@@ -813,8 +828,8 @@ export class Runtime extends Service implements SourceHost {
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
-      evals: this.evals,
-      ...(machine.codexExecutor ? { codexTurns: (workspace: string, threadId: string) => localCodexThreadTurns(workspace, threadId, this.lifetime, { tail: true }) } : {}),
+      evals: this.evals, collection: this.collection,
+      ...(machine.codexExecutor ? { codexTurns: (workspace: string, threadId: string) => !(this.executor instanceof CodexExecutor && this.executor.accepts(workspace)) ? Promise.resolve(undefined) : localCodexThreadTurns(workspace, threadId, this.lifetime, { tail: true }) } : {}),
       get deployment() { return setup.deployment },
       listenerStatus: () => runtime.listenerStatus(), listenerStart: () => runtime.startListener(),
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),
@@ -825,9 +840,11 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
+    this.discovery?.stop()
+    this.followConsumer?.stop()
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
-      await this.dingTalkListener?.dispose()
+      await Promise.allSettled([this.dingTalkListener?.dispose(), this.collection.stop()])
       this.assessor.stop()
       const agent: Agent | undefined = this.ctx.agents.get(this.masterId as SessionId)
       agent?.cancel({ kind: 'user' }, { keepInbox: true })

@@ -57,6 +57,13 @@ export class Intake extends EnginePart {
         return 'stored'
       }
     }
+    // Shared source threads provide candidates only. Explicit routing attaches one selected ticket.
+    if (trigger.source === 'dingtalk') {
+      const ambiguous = reached.size > 1
+      for (const [id, entry] of reached) {
+        if (entry.ticket.matterId && (entry.context || ambiguous)) reached.delete(id)
+      }
+    }
     const workTickets = [...reached.values()].filter(({ context }) => !context)
     for (const [ticketId, { ticket, context: followed }] of reached) {
       const requesterFollowup = !followed && workTickets.length === 1 && this.tickets.requesterFollowup(ticket, trigger)

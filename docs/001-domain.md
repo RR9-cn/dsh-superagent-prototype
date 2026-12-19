@@ -110,3 +110,7 @@ A reference list of the terms this and the later documents use, with their Chine
 | Strength | explicit 明确 · inferred 推断 |
 | Assignment | pending 待启动 · running 执行中 · ended 已结束 |
 | Report | progress 进展 · waiting 等待 · ready 就绪 · blocked 受阻 · failed 失败 · dropped 无需处理 |
+
+## 事项协议 v1（工作区）
+
+事项 ID 稳定，工单通过 matterId 归属，decisionId 唯一。单张验收不关闭事项。

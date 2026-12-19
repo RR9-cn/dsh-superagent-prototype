@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>采集 · SuperAgent 交互原型</title>
+<link rel="stylesheet" href="../current/host-tokens.css">
+<link rel="stylesheet" href="collection-v2.css">
+<body>
+<header><nav><strong>SuperAgent</strong><a href="index.html#home">首页</a><a href="index.html#messages">消息</a><a aria-current="page" href="collection-v2.html">采集</a><a href="index.html#works">事项</a><a href="../eval/index.html">回放评估</a><a href="index.html#settings">设置</a><small>交互原型 · 模拟数据</small></nav></header>
+<main>
+<div class="line title"><h1>采集</h1><span id="stamp">16:00 更新</span><div class="choices"><button data-mode="normal">正常</button><button data-mode="gap">有异常</button><button data-mode="shadow">旁路</button></div></div>
+<div id="summary" aria-live="polite"></div>
+<div class="line heading"><h2>来源采集</h2><span>近 24 小时</span><button class="link" data-open="logs">采集日志 ›</button></div>
+<section id="sources"></section>
+<div class="line legend"><span><i></i>每半小时新增量</span><span><i></i>检查正常</span><span><i></i>已补回</span><span><i></i>待补读</span></div>
+<div class="line heading"><h2>钉钉消息消费</h2><span id="mode"></span><button class="link" data-open="trace">追踪消息 ›</button></div>
+<section id="consumer"></section>
+</main>
+<dialog aria-labelledby="drawerTitle"><div class="line"><h2 id="drawerTitle"></h2><button id="close" aria-label="关闭">×</button></div><div id="body"></div></dialog>
+<script src="../mate/assets.js"></script>
+<script src="collection-v2.js"></script>
+</body></html>

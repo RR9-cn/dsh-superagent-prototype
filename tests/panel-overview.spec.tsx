@@ -2,7 +2,7 @@
 // The overview.
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, all, find, tab, click, text, under } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, all, find, tab, click, type, text, under } from './fixtures/panel.tsx'
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -33,7 +33,7 @@ it('shows the reason when the operator cannot start a stopped listener', async (
 it('shows problems, work waiting on the operator and one section of counts, each linking to its page', async () => {
   await mount()
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['首页', '消息', '事项', '回放评估', '设置'])
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['首页', '事项', '消息', '消息中心', '评测', '设置'])
   expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['系统问题2', '等你处理2', '其余全部事项 全部消息'])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '执行失败'])
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
@@ -196,4 +196,48 @@ it('puts steps about to run first with their hold, and a failing replay as a ban
   expect(server.requests.find(request => request.path === 'mate/steps/hold')).toMatchObject({ body: { workId: 'm1', stepId: 's1' } })
   await click(zh['replay.openRun'])
   expect(tab(zh['tab.replay']).getAttribute('aria-selected')).toBe('true')
+})
+
+it('opens one matter from home with two linked tickets and readable evidence',async()=>{
+  const at='2026-12-19T03:00:00Z'
+  server.matters=[{kind:'matter',id:'mix',title:'混剪排查',group:'you',at,action:'wait',next:'核对编号',ticketCount:2,people:1,messages:1,chats:[]}]
+  server.works.mix={kind:'matter',id:'mix',title:'混剪排查',group:'you',events:[],chats:[],
+    matter:{at,action:'wait',progress:'正在查',next:'等原片',background:'',reason:''},
+    aggregate:{mine:false,sources:[],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
+      tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,summary:'已开始',question:undefined})),
+      entries:[{id:'fact1',type:'fact',latest:{id:'v1',text:'机型已核实',at,sources:[]}}],
+      changes:[{revision:1,progress:'正在查',next:'等原片',at,reason:'收到机型'}],evidence:[],actions:[],turns:[]}}
+  await mount()
+  expect(text().match(/混剪排查/g)).toHaveLength(1)
+  await click(find('混剪排查'))
+  expect(text()).toContain('正在查')
+  await click('认知与记忆')
+  expect(text()).toContain('机型已核实')
+  await click('工单 2')
+  for(const label of ['排查上传','复核切片','暂停跟进']) expect(text()).toContain(label)
+  await click(find('暂停跟进'))
+  expect(server.requests.find(r=>r.path==='matters/mix/change')?.body).toMatchObject({revision:1,action:'pause'})
+})
+
+it('answers the exact pending ticket, reviews a different ticket and focuses matter search',async()=>{
+  const at='2026-12-19T03:00:00Z'
+  const row={kind:'matter' as const,id:'m1',title:'混剪排查',group:'you' as const,at,action:'wait' as const,
+    next:'缺少编号',ticketCount:1,people:1,messages:1,chats:[]}
+  server.matters=[
+    {...row,primary:{id:'one',action:'answer',updatedAt:at,threadId:'12345678-1234-1234-1234-123456789012',summary:undefined}},
+    {...row,id:'m2',title:'导出',primary:{id:'two',action:'review',updatedAt:at,threadId:undefined,summary:'样例已验证'}}]
+  await mount()
+  expect(find('打开 Codex').getAttribute('href')).toBe('codex://threads/12345678-1234-1234-1234-123456789012')
+  await click('回答')
+  await type(document.querySelector<HTMLInputElement>('[placeholder="补充给这张工单"]')!,'A-123')
+  await click('发送回答')
+  expect(server.requests.find(r=>r.path==='mate/tickets/one/answer')?.body).toEqual({updatedAtMs:Date.parse(at),text:'A-123'})
+  await click('查看验收')
+  expect(text()).toContain('样例已验证')
+  await click('验收通过')
+  expect(server.requests.find(r=>r.path==='mate/tickets/two/accept-review')?.body).toEqual({updatedAtMs:Date.parse(at)})
+  // The stretched hit area of a row link would intercept clicks on the entire panel.
+  expect(document.querySelector('.dt-navigation .dt-open')).toBeNull()
+  await click(document.querySelector<HTMLElement>('.dt-navigation > .dt-search-matters')!)
+  expect(document.activeElement).toBe(document.querySelector('.dt-matter-search'))
 })

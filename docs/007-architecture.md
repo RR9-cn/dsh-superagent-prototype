@@ -316,6 +316,8 @@ The app still has a few channel-specific integrations:
 | `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and an open-ticket evidence review queue |
 | `src/app/dingtalk-memory-signal.ts` | Classifies short-term progress, tentative judgments and pending confirmations from source text |
 | `src/app/obsidian-memory.ts` | Dedicated local Vault storage for ticket checkpoints and reusable orchestration lessons |
+| `src/app/matter-return.ts` | Bound operator evidence, attention and primary ticket selection |
+| `src/app/matter-schema.ts` | Fresh matter database identity, ownership and action constraints |
 | `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex; a merge keeps the merged matter's messages and chats |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
@@ -323,6 +325,8 @@ The app still has a few channel-specific integrations:
 | `src/app/dingtalk-notify.ts` | Notices about Codex Tickets sent from the operator's DWS account to their DingTalk self-chat, the map from a sent notice to its Ticket, and the operator's self-chat identity |
 | `src/app/ticket-waiting.ts` | What a Codex Ticket waits for from someone else, when to look again, and the messages since in its conversation |
 | `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
+| `src/app/discovery-consumer.ts` | Connection-wide discovery checkpoints, trusted admissions, route dispositions and recovery |
+| `src/app/follow-consumer.ts` | Optional read-only follow-up consumption, authorized pagination, dispositions and old-path comparison |
 | `src/app/work-followup.ts` | Follows each open piece of work in one place: its new messages, the judgment with its state and Codex chat, matter updates, and the step it proposes |
 | `src/app/work-steps.ts` | Says before it does: the step counting down on a piece of work, its hold by 「等等」 or Mate, and its delivery to the Ticket as a note or to the operator's own Codex chat |
 | `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
@@ -363,6 +367,21 @@ The app still has a few channel-specific integrations:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
+| `src/app/collection/index.ts` | Read-only collector scheduling, checks, readback and source snapshots |
+| `src/app/collection/store.ts` | SQLite message versions, source cursors, logs and verified coverage |
+| `src/app/collection/normalize.ts` | Deterministic projections for messages, turns, builds and assistant actions |
+| `src/app/collection/read.ts` | Message snapshots, incremental reads and access-bound cursors |
+| `src/app/collection/dingtalk.ts` | Authenticated live event indexing and bounded personal message history |
+| `src/app/collection/codex-correction.ts` | Audit confirmed workspace deletion intervals and retain independent parser faults |
+| `src/app/collection/codex-delegation.ts` | Parse structured local Desktop and parent agent events into allowlisted evidence |
+| `src/app/collection/codex-delegation-read.ts` | Authorize and assemble one-hop delegations, exact dispatch links, and result observations |
+| `src/app/collection/codex-evidence.ts` | Rebuildable evidence table, lookups, and historical dispatch indexes |
+| `src/app/collection/codex.ts` | Scoped original rollout reads with persistent complete-line offsets |
+| `src/app/collection/superagent.ts` | Transactional references to domain state changes and channel receipts |
+| `src/app/collection/jenkins.ts` | Jenkins transport, instance selection, and local link resolution |
+| `src/app/collection/jenkins-local.ts` | Scoped test Job polling, build backfill and persistent evidence queue |
+| `src/app/collection/jenkins-scope.ts` | Local Git origin discovery and Jenkins GitSCM binding |
+| `src/app/collection/jenkins-evidence.ts` | Bounded deployment evidence and conservative readiness model |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/mate.ts` | Read-only work and delivery snapshot for the Mate desktop companion, plus loopback endpoint discovery |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
@@ -407,6 +426,7 @@ The app still has a few channel-specific integrations:
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
+| `src/client/collection.tsx` | Collection coverage, source details, records and log controls |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
@@ -431,7 +451,7 @@ The app still has a few channel-specific integrations:
 | `src/client/text.ts` | Copy by key and the wording of domain values, reasons, senders and times |
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
-| `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `src/client/client.css`, `matter.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
 The bundle patch inserts the main plugin and its router and review presets. DingTalk and the Codex executor are assembled by the main plugin. Dreaming memory maintenance runs in the separate `dsh-dreaming` plugin. Migrate existing batches through that project before enabling it.
 
@@ -440,9 +460,11 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | Test | Covers |
 | --- | --- |
 | `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
+| `tests/collection.spec.ts` | Isolated collection, restart deduplication, scope and Jenkins opt-in checks |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
 | `tests/codex-connection.spec.ts` | Reading and rewriting the relay's entry in Codex's `config.toml`, and the built-in client's calls, workspace limit and timeout |
+| `tests/matter-flow.spec.ts` | Stable ownership, dispatch boundaries, operator results, blocker and reminder replay |
 | `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
@@ -459,6 +481,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
 | `tests/mate.spec.ts` | The Mate snapshot's watched matters, stale folding and dismissal, observe-mode proposals and the next step of work in hand |
 | `tests/mate-icons.spec.ts` | Mate's generated `Icons.swift` matches the `ICONS` of `design-prototypes/mate/assets.js` |
+| `tests/mate-layout.spec.ts` | Mate panel anchoring and height limits with the companion visible or hidden on macOS |
 | `tests/dingtalk-notify.spec.ts` | Notice wording, one notice per person stage, skipped stale notices and no resend after a lost status |
 | `tests/ticket-waiting.spec.ts` | Parsing a reported wait, its due and extension, messages since, the overdue reminder and its mail |
 | `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |
@@ -669,3 +692,9 @@ Point `DSH_HOME` at a temporary directory and create a new profile there. Copy t
 
 - Trust: which Trigger fields are trusted, such as the Source's actor and Thread membership, and which are not, such as the body and quotes.
 - Deployment isolation: the agent's profile on its own pinned DeepSeek Harness installation, so upgrading DeepSeek Harness elsewhere does not break it.
+
+## 事项协议 v1（工作区）
+
+运行库从空目录创建，应用标识和协议版本独立校验，禁止导入旧库。
+
+运行入口在 Runtime 取得目录锁后开启 Store 的事项模式。在启动建表与写入前校验 SQLite application_id 0x4d415431 和 user_version 1。部署必须配置独立空目录，禁止复制旧库。普通 Store 构造还服务历史测试和部分旧评测。工单的 matterId 由派工决定绑定，外键引用 matter.id。matter_change 保存每次快照，matter_evidence 记录证据版本，matter_turn 记录人工轮次，matter_action 对应派工，matter_dispatch 对应实际桥接请求。发送前记录 unknown，发现同一请求轮次后更新回执。跟进订阅仍用 follow_binding 和 follow_consumption。消息中心以提交后的唤醒通知降低延迟，Codex 的证据由授权工作区的本地轮次日志复核。

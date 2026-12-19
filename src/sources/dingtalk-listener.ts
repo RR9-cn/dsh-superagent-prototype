@@ -55,7 +55,7 @@ export function decodeDwsRequest(value: unknown, scope: DingTalkPilotScope, subs
 }
 
 const maxLine = 32_768
-function readLines(read: (line: string) => void): (chunk: string) => void {
+function readLines(read: (line: string) => void, dropped?: () => void): (chunk: string) => void {
   let pending = '', oversized = false
   return chunk => {
     const lines = chunk.split('\n')
@@ -64,6 +64,7 @@ function readLines(read: (line: string) => void): (chunk: string) => void {
       else { pending = ''; oversized = true }
       if (index === lines.length - 1) return
       if (!oversized) read(pending.trimEnd())
+      else dropped?.()
       pending = ''
       oversized = false
     }
@@ -90,7 +91,10 @@ export class DingTalkListener {
   constructor(private readonly config: DingTalkCli, private readonly scope: DingTalkPilotScope,
     private readonly command: PilotCommand, private readonly verify: (signal: AbortSignal) => Promise<void>,
     private readonly receive: (message: DingTalkMessage) => DingTalkIntakeResult,
-    private readonly makeLock = profileLock) {}
+    private readonly makeLock = profileLock,
+    private readonly observe?: (value: unknown, stream: Stream['kind']) => void,
+    private readonly observeDrop?: () => void,
+    private readonly commitEvent?: (message: DingTalkMessage | undefined, observe: () => void, receive: () => void, event: unknown) => void) {}
 
   status(): DingTalkListenerStatus { return this.state }
   start(): DingTalkListenerStatus {
@@ -213,14 +217,20 @@ export class DingTalkListener {
           return
         }
         let event: unknown
-        try { event = JSON.parse(line) as unknown } catch { return }
+        try { event = JSON.parse(line) as unknown } catch { if (line) this.observeDrop?.(); return }
         const identity = envelope.safeParse(event).data
         if (identity?.type !== stream.event || identity.subscribe_id !== subscription) return
         try {
-          receive(decodeDwsRequest(event, this.scope, subscription, stream.kind))
+          const message = decodeDwsRequest(event, this.scope, subscription, stream.kind)
+          const observe = () => this.observe?.(event, stream.kind)
+          const deliver = () => receive(message)
+          if (this.commitEvent) this.commitEvent(message, observe, deliver, event)
+          else { observe(); deliver() }
         } catch { fail('The DSH journal could not accept a DingTalk event') }
       }
-      child.stdout.setEncoding('utf8').on('data', readLines(accept))
+      child.stdout.setEncoding('utf8').on('data', readLines(accept, () => {
+        if (subscription && !signal.aborted && !failure) this.observeDrop?.()
+      }))
       child.stderr.setEncoding('utf8').on('data', readLines(line => {
         if (signal.aborted || failure) return
         const match = /^\[event\] ready event_key=(\w+) bus_pid=\d+ subscribe_id=([\w-]+)(?:\s|$)/.exec(line)

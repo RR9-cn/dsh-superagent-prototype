@@ -157,3 +157,7 @@ An expired Eval queues its Triggers for another attempt. After two consecutive r
 The `evals` health entry reports unresolved unavailable Decisions from the last hour. `scripts/dsh-superagent status` includes that error.
 
 The panel asks for human attention only when the unavailable Decision is less than 24 hours old, is still the latest Decision on its Thread, has not been dismissed, and the Thread is neither queued nor evaluating. A person can evaluate the Trigger again or dismiss the problem.
+
+## 事项协议 v1（工作区）
+
+派工沿用请求准入、Mandate 与工作区校验。事项引用和人工活动不授予权限。

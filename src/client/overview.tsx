@@ -8,7 +8,7 @@ import { TicketLine } from './rows.tsx'
 import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
 import { CodexRelaySection } from './connections.tsx'
-import { StepLine } from './works.tsx'
+import { StepLine, Dashboard } from './works.tsx'
 import { DingTalkListenerSection } from './dingtalk.tsx'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -80,7 +80,7 @@ export function OverviewPage() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
-  const { data: works, reload: reloadWorks } = usePoll(() => call('GET works', { query: { group: 'you', limit: 30 } }), [])
+  const { data: works, error:worksError, reload: reloadWorks } = usePoll(() => call('GET works', { query: { group: 'active', limit: 100,feed:'1' } }), [])
   if (!data) return <LoadState error={error} loading />
   const steps = (works?.items ?? []).filter(row => row.step)
   const counts = works?.counts
@@ -99,6 +99,8 @@ export function OverviewPage() {
       <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
         onChanged={reload} />)}</ul>
     </Section>}
+    {worksError && <LoadState loading={false} error={worksError}/>}
+    {!works ? null : works.version===1 ? <Dashboard works={works} reload={reloadWorks}/> : <>
     {steps.length > 0 && <Section title={t('home.now')} count={steps.length} hint={t('home.nowHint')}>
       <ul className="dt-list dt-cards">{steps.map(row => <li key={row.id} className="dt-row dt-link">
         <div className="dt-row-main">
@@ -132,6 +134,6 @@ export function OverviewPage() {
         {stat(t('flowAcceptedLabel'), data.flow.accepted, { page: 'eval', query: { window: '24h' } })}
         {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'source' })}
       </div>
-    </Section>
+    </Section></>}
   </>
 }

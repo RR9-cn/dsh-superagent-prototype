@@ -1,3 +1,7 @@
+import { codexIdPattern } from './collection/codex-delegation.ts'
+import { CollectionCursorExpired } from './collection/read.ts'
+import type { Collection } from './collection/index.ts'
+import { COLLECTION_SOURCES } from './collection/store.ts'
 import { codexTicket } from '../executor/codex-executor.ts'
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
@@ -8,7 +12,7 @@ import { MESSAGE_RESULTS, THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api,
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
-import { policyVersion } from '../policy.ts'
+import { policyVersion,settingsPolicy } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, key, type EngineForPeople, type Ticket, type Trigger } from '../core/index.ts'
@@ -24,7 +28,7 @@ import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import type { CodexConnection } from './codex-connection.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
-import { mateSnapshot } from './mate.ts'
+import { quietMode, mateSnapshot } from './mate.ts'
 import { waitLonger } from './ticket-waiting.ts'
 import { operatorChat } from './dingtalk-notify.ts'
 import { MatterMemory } from './matter-memory.ts'
@@ -38,7 +42,7 @@ import { followView } from './work-followup.ts'
 import { chatsOf, workDetail, workList } from './views/works.ts'
 import { messageList } from './views/messages.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
-import { holdStep } from './work-steps.ts'
+import { holdStep, currentStep, workStep, initiative, announcedSteps } from './work-steps.ts'
 import type { EvalApi } from './evals/api.ts'
 
 export interface HttpHost {
@@ -64,6 +68,7 @@ export interface HttpHost {
   backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
   /** Replay evaluation: the evaluation set, building a case, runs and their results. */
   evals?: EvalApi
+  collection?: Collection
   /** The latest turns of a Codex chat from local history, when direct Codex execution is configured. */
   codexTurns?(workspace: string, threadId: string): Promise<readonly ThreadTurn[] | undefined>
   readonly codexConnection?: Pick<CodexConnection, 'summary' | 'view' | 'install'>
@@ -81,7 +86,7 @@ export interface HttpHost {
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 403 | 404, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -107,6 +112,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
     return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
+  if (error instanceof CollectionCursorExpired) return [409, { error: error.message, code: 'collection_reset_required' }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
@@ -181,7 +187,7 @@ const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
 const MessagesQuery = z.object({ result: z.enum(MESSAGE_RESULTS).catch('all'), offset, limit: limit(50, 500) })
-const WorksQuery = z.object({ group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
+const WorksQuery = z.object({ tracking:z.enum(['1','all','rest','stopped','completed','mine']).optional(),feed:z.literal("1").optional(), q:z.string().max(200).optional(), today:z.literal("1").optional(), group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
@@ -195,6 +201,32 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
+  const collection = () => {
+    if (!runtime.collection) throw new RouteError(404, 'Collection is unavailable')
+    return runtime.collection
+  }
+  const collectionSource = z.enum(COLLECTION_SOURCES)
+  const refId = z.string().regex(/^[0-9a-f]{32}$/)
+  const cursor = z.string().min(1).max(1024)
+  const messageScope = {
+    source: collectionSource.optional(), connection: refId.optional(), conversationId: z.string().min(1).max(512).optional(),
+    limit: limit(20, 100),
+  }
+  const collectionAction = async (input: { body: (maxBytes?: number) => Promise<unknown> }, mode: 'check' | 'pull') => {
+    const { source } = z.object({ source: collectionSource.optional() }).strict().parse(await input.body(4096))
+    const service = collection()
+    await service.run(mode, source)
+    return service.view(source)
+  }
+  const inaccessible = () => {
+    const denied = new Set<string>()
+    if (!store.matterMode) return denied
+    const policy = settingsPolicy(store.settings(),runtime.sources)
+    for (const ticket of store.tickets.list()) if(ticket.matterId && !policy.revalidate(ticket.mandate)) denied.add(ticket.matterId)
+    if(runtime.collection && runtime.machine.collectionEnabled!==false) for(const matter of new MatterMemory(store).list(true))
+      if(matter.sources.some(s=>s.source==='DingTalk' && !runtime.collection!.canReadDingTalkConversation(s.group))) denied.add(matter.id)
+    return denied
+  }
   const evals = () => { if (!runtime.evals) throw new RouteError(400, 'Replay evaluation needs direct Codex execution'); return runtime.evals }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
@@ -204,7 +236,36 @@ function routes(runtime: HttpHost): Routes {
       return runtime.backfillCodexMatters(day)
     },
     'GET state': () => stateView(runtime),
-    'GET mate/snapshot': () => mateSnapshot(runtime.store),
+    'GET mate/snapshot': () => mateSnapshot(store,Date.now(),inaccessible()),
+    'POST mate/quiet': async ({body})=>{
+      const {quiet}=z.object({quiet:z.boolean()}).strict().parse(await body(512))
+      if(!store.matterMode)throw new RouteError(400,'事项模式未开启')
+      store.set(quietMode,quiet)
+      return {changed:true}
+    },
+    'POST mate/initiative': async ({body})=>{
+      const {level}=z.object({level:z.enum(['remind','ask','announce'])}).strict().parse(await body(512))
+      if(!store.matterMode) throw new RouteError(400,'事项模式未开启')
+      return store.atomic(()=>{
+        if((store.get(initiative)??'announce')!==level){
+          for(const step of announcedSteps(store)) holdStep(store,step.workId,step.id,'主动程度已更改')
+          store.set(initiative,level)
+        }
+        return {changed:true}
+      })
+    },
+    'POST mate/steps/approve': async ({body})=>{
+      const {workId,stepId}=z.object({workId:z.string(),stepId:z.string()}).strict().parse(await body(2048))
+      return store.atomic(()=>{
+        const step=currentStep(store,workId)
+        const owner=store.tickets.get(workId)?.matterId
+        if(!store.matterMode || !owner || inaccessible().has(owner) || !step || step.id!==stepId ||
+          step.preference!=='ask'||store.get(initiative)!=='ask')throw new RouteError(400,'这一步已变化')
+        const now=new Date().toISOString()
+        store.set(workStep(workId),{...step,preference:undefined,visibleAt:now,dueAt:now})
+        return {changed:true}
+      })
+    },
     'POST mate/tickets/:id/accept-review': async ({ params, body }) => {
       const { updatedAtMs, reason } = z.object({ updatedAtMs: z.number().int().nonnegative(),
         reason: z.string().trim().min(1).max(350).optional() }).strict().parse(await body(1024))
@@ -253,23 +314,74 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
+    'GET collection': ({ query }) => {
+      const filter = z.object({ source: collectionSource.optional(), offset, consumptionOffset: offset.optional() }).parse(query)
+      return filter.consumptionOffset === undefined ? collection().view(filter.source, filter.offset) : collection().view(filter.source, filter.offset, filter.consumptionOffset)
+    },
+    'GET collection/records': ({ query }) => collection().records(z.object({
+      source: collectionSource.optional(), offset, limit: limit(20,100),
+      normalized: z.enum(['true', 'false']).transform(value => value === 'true').optional(), group: z.string().max(512).optional(),
+      work: z.string().max(512).optional(), build: count.optional(), from: count.optional(), to: count.optional(), after: count.optional(),
+      instance: z.string().max(64).optional(), sourceEnvironment: z.string().max(64).optional(),
+    }).parse(query)),
+    'GET collection/delegations': ({ query }) => collection().delegations(z.object({
+      threadId: z.string().regex(codexIdPattern).optional(), turnId: z.string().regex(codexIdPattern).optional(),
+      workId: z.string().min(1).max(512).optional(), direction: z.enum(['incoming', 'outgoing', 'both']).optional(),
+      cursor: cursor.optional(), limit: limit(20, 100),
+    }).strict().refine(filter => !!filter.threadId !== !!filter.workId && (!filter.turnId || !!filter.threadId), {
+      message: 'Provide threadId or workId, and use turnId only with threadId',
+    }).parse(query)),
+    'GET collection/messages': ({ query }) => collection().messages(z.object({ ...messageScope,
+      cursor: cursor.optional(), from: count.optional(), to: count.optional(), replyTo: refId.optional(),
+    }).strict().refine(filter => filter.replyTo === undefined || filter.connection !== undefined, {
+      path: ['replyTo'], message: 'A reply reference requires its connection',
+    }).parse(query)),
+    'GET collection/changes': ({ query }) => collection().changes(z.object({ ...messageScope, after: cursor }).strict().parse(query)),
+    'POST collection/check': input => collectionAction(input, 'check'),
+    'POST collection/readback': input => collectionAction(input, 'pull'),
     'GET messages': async ({ query }) => {
       const { result, offset, limit } = MessagesQuery.parse(query)
       const list = messageList(views(runtime), result, offset, limit)
       const names = await senderNames(runtime, list.items.flatMap(item => item.origin ? [item.origin] : []))
       return { ...list, items: list.items.map(item => item.origin && names.get(item.origin.senderId) ? { ...item, senderName: names.get(item.origin.senderId)! } : item) }
     },
+    'POST matters/:id/change': async ({params,body})=>{
+      const input=z.object({revision:z.number().int().positive(),action:z.enum(['pause','resume','supplement','complete']),
+        text:z.string().trim().max(500),type:z.enum(['fact','hypothesis','decision','question'])}).strict().parse(await body(4096))
+      if(inaccessible().has(params.id)) throw new RouteError(403,"来源读取权限已变化")
+      return store.atomic(()=>{
+        if (!store.matterMode || !new MatterMemory(store).change(params.id,input.revision,input.action,input.text,input.type))
+          throw new RouteError(400,'事项已变化、缺少依据或仍有开放工单，请刷新')
+        if (input.action==='pause') for (const child of store.tickets.open().filter(t=>t.matterId===params.id)) {
+          const step=currentStep(store,child.id)
+          if (step) holdStep(store,child.id,step.id,'暂停事项跟进')
+        }
+        return {changed:true}
+      })
+    },
     'GET works': ({ query }) => {
-      const { group, offset, limit } = WorksQuery.parse(query)
-      return workList(views(runtime), group, offset, limit)
+      const { group, offset, limit, q, today, tracking,feed } = WorksQuery.parse(query)
+      return workList(views(runtime), group, offset, limit, q, !!today, inaccessible(),tracking,!!feed)
     },
     'GET works/:id': async ({ params }) => {
+      const requireAccess = () => {
+        if (!store.matterMode) return
+        const owner=store.tickets.get(params.id)?.matterId ?? params.id
+        const policy=settingsPolicy(store.settings(),runtime.sources)
+        const matter=new MatterMemory(store).list(true).find(m=>m.id===owner)
+        if (store.tickets.list().some(t=>t.matterId===owner && !policy.revalidate(t.mandate)) ||
+          matter?.sources.some(s=>s.source==='DingTalk' && runtime.collection && runtime.machine.collectionEnabled!==false &&
+            !runtime.collection.canReadDingTalkConversation(s.group))) throw new RouteError(403,'来源读取权限已变化')
+      }
+      requireAccess()
       const chats = chatsOf(store, params.id)
       const turns = Object.fromEntries(await Promise.all(chats.map(async chat =>
         [chat.threadId, await runtime.codexTurns?.(chat.workspace, chat.threadId).catch(() => undefined) ?? []] as const)))
+      requireAccess()
       const detail = workDetail(views(runtime), params.id, turns)
       if (!detail) throw new RouteError(404, 'Work not found')
       const names = await senderNames(runtime, detail.events.flatMap(event => event.kind === 'message' && event.origin ? [event.origin] : []))
+      requireAccess()
       return { ...detail, events: detail.events.map(event => event.kind === 'message' && event.origin && names.get(event.origin.senderId)
         ? { ...event, senderName: names.get(event.origin.senderId)! } : event) }
     },
@@ -279,6 +391,20 @@ function routes(runtime: HttpHost): Routes {
         .strict().parse(await body(1024))
       if (!holdStep(store, workId, stepId, 'Mate')) throw new RouteError(400, 'This step is no longer counting down')
       return { held: true as const }
+    },
+    'POST mate/tickets/:id/visible-step': async ({ params, body }) => {
+      const { stepId } = z.object({ stepId:z.string().min(1).max(200) }).strict().parse(await body(1024))
+      return store.atomic(() => {
+        const id = ticket(params.id)
+        const step = currentStep(store,id)
+        if (!step || step.id !== stepId || step.kind !== 'ticket'||step.preference) return {visible:false}
+        if (!step.visibleAt) {
+          const now = Date.now()
+          const window = Date.parse(step.dueAt) - Date.parse(step.proposedAt)
+          store.set(workStep(id),{...step,visibleAt:new Date(now).toISOString(),dueAt:new Date(now+window).toISOString()})
+        }
+        return {visible:true}
+      })
     },
     'POST mate/tickets/:id/hold-step': async ({ params, body }) => {
       const { stepId } = z.object({ stepId: z.string().min(1).max(200) }).strict().parse(await body(1024))

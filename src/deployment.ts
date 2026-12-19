@@ -1,4 +1,7 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
+import type { ConsumerMode } from './app/discovery-consumer.ts'
+import type { JenkinsConfig } from './app/collection/jenkins.ts'
+import type { JenkinsInstance } from './app/collection/jenkins-local.ts'
 import { LIMITS } from './limits.ts'
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -11,6 +14,17 @@ import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
+const JenkinsInstanceSchema: s<JenkinsInstance> = s.object({
+  id: s.string(),
+  name: s.string(),
+  environment: s.string(),
+  url: s.string(),
+  allowHttp: s.boolean().default(false),
+  enabled: s.boolean().default(false),
+  discovery: s.string(),
+})
+const JenkinsConfigSchema: s<{ instances?: JenkinsInstance[] }> = s.object({ instances: s.array(JenkinsInstanceSchema) })
+
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -28,6 +42,20 @@ export const Config = s.object({
   codexProjectPaths: s.array(absolute('Local root containing Codex projects eligible for dispatch and session evidence.')),
   dingTalkCli: s.string().default('dws'),
   dingTalkProfile: s.string(),
+  followConsumerEnabled: s.boolean().default(false).description('Read-only DingTalk follow-up consumption diagnostics.'),
+  followConsumerPush: s.boolean().default(true).description('Wake follow-up diagnostics after collection commits.'),
+  discoveryMode: s.union(['legacy', 'shadow', 'live']).default('legacy'),
+  discoveryMatterEnabled: s.boolean().default(false),
+  discoveryLiveConversations: s.array(s.string()),
+  followLiveWorkIds: s.array(s.string()),
+  followMode: s.union(['legacy', 'shadow', 'live']).default('legacy'),
+  collectionEnabled: s.boolean().default(true).description('Index messages and source coverage for the local Collection panel.'),
+  jenkins: JenkinsConfigSchema,
+  jenkinsCollection: s.object({
+    enabled: s.boolean().default(false),
+    url: s.string().description('HTTPS URL of the read-only Jenkins controller.'),
+    jobs: s.array(s.string()).description('Explicit full Jenkins job paths visible to the read-only account.'),
+  }),
   // Retired HiFox pilot fields are accepted so existing DSH profiles can still load. Nothing reads them.
   hiFoxEnabled: s.boolean(),
   hiFoxCli: s.string(),
@@ -58,6 +86,16 @@ export interface Machine {
   dingTalkMemoryPull?: boolean
   dingTalkIsolatedRouting?: boolean
   codexProjectPaths?: string[]
+  collectionEnabled?: boolean
+  discoveryMode?: ConsumerMode
+  discoveryMatterEnabled?: boolean
+  discoveryLiveConversations?: string[]
+  followLiveWorkIds?: string[]
+  followMode?: ConsumerMode
+  followConsumerEnabled?: boolean
+  followConsumerPush?: boolean
+  jenkins?: JenkinsConfig
+  jenkinsCollection?: JenkinsConfig
   /** Direct Codex execution; `external` names an external Codex Bridge MCP server, otherwise the built-in client is used. */
   codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string
     /** How long new inputs must stop arriving before they go to Codex together; not configurable, tests shorten it. */
@@ -77,11 +115,14 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, repositoryPath, memoryVaultPath, dingTalkMemoryPull, dingTalkIsolatedRouting, codexBridgeNode, codexBridgeLauncher, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
-    codexProjectPaths, dingTalkCli, dingTalkProfile } = config
+    codexProjectPaths, dingTalkCli, dingTalkProfile, collectionEnabled, followConsumerEnabled, followConsumerPush, discoveryMode, discoveryMatterEnabled, discoveryLiveConversations, followMode, followLiveWorkIds, jenkins, jenkinsCollection } = config
   if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
     throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
   }
-  return { stateDir, ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
+  return { stateDir, ...(discoveryMode !== 'legacy' && { discoveryMode }), ...(discoveryMatterEnabled && { discoveryMatterEnabled }),
+    ...(discoveryLiveConversations?.length && { discoveryLiveConversations }), ...(followMode !== 'legacy' && { followMode }),
+    ...(followLiveWorkIds?.length && { followLiveWorkIds }), ...(followConsumerEnabled ? { followConsumerEnabled } : {}), ...(followConsumerPush === false ? { followConsumerPush } : {}), ...(collectionEnabled === false ? { collectionEnabled } : {}),
+    ...(jenkins?.instances?.length ? { jenkins } : jenkinsCollection?.enabled === true ? { jenkinsCollection } : {}), ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
     ...(dingTalkIsolatedRouting === false ? { dingTalkIsolatedRouting } : {}),
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
     ...(memoryVaultPath ? { memoryVaultPath } : {}),

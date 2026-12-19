@@ -236,7 +236,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
-  const seeded = new Store(join(directory, 'orchestrator.sqlite'))
+  const seeded = new Store(join(directory, 'orchestrator.sqlite'), undefined, true)
   const sources = { feishu: { enabled: true, config: { cli: BOT } } }
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)

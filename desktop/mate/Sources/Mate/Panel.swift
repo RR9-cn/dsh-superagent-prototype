@@ -2,7 +2,121 @@ import AppKit
 import SwiftUI
 
 /// The panel of design-prototypes/mate. Sections keep a fixed order, and one thing appears in only one of them.
+func levelName(_ key: String) -> String {
+    key == "remind" ? "只提醒" : key == "ask" ? "先问我" : "先说后做"
+}
+
 struct PanelView: View {
+    @State private var expanded: String?
+    @State private var destination = ""
+    @State private var draft = ""
+    @State private var composing = false
+    @State private var saving = false
+    @State private var feedback = ""
+
+    private func compact(_ ticket: Ticket) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button { expanded = expanded == ticket.id ? nil : ticket.id } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top) {
+                        Text(ticket.matterTitle ?? ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                        Spacer(minLength: 4)
+                        if ticket.mine == true { Tag(text:"你在推进", tone:.wait, outline:true) }
+                        else if ticket.paused == true { Tag(text: "已暂停", tone: .neutral) }
+                        else if ticket.stage == .idle && !ticket.overdue { Tag(text: "等变化", tone: .wait, outline: true) }
+                        else { ticket.stageTag }
+                    }
+                    let text = ticket.mine == true ? ticket.next ?? ticket.summary : ticket.needsYou ? ticket.summary : ticket.matterProgress ?? ticket.next ?? ticket.summary
+                    if !text.isEmpty { Text(text).font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(2) }
+                }.multilineTextAlignment(.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if expanded == ticket.id {
+                if ticket.needsYou { needsYou(ticket) }
+                else if ticket.stage == .working { working(ticket) }
+                else { watched(ticket) }
+                Button("查看工单") { open(ticket) }.buttonStyle(MateButtonStyle())
+            } else { stepLine(ticket) }
+        }
+    }
+
+    private var targets: [String:String] {
+        var result = Dictionary(matters.map { ($0.id, $0.title) }, uniquingKeysWith: { a,_ in a })
+        for item in model.feed.tickets {
+            if let id = item.matterId { result[id] = item.matterTitle ?? item.title }
+        }
+        return result
+    }
+
+    private func save(_ operation: @escaping @MainActor () async throws -> Void) {
+        saving = true
+        feedback = ""
+        Task {
+            defer { saving = false }
+            do { try await operation() }
+            catch { feedback = "没保存成功，请核对事项和连接后重试。" }
+        }
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("主动程度").font(.system(size: 12))
+                Spacer()
+                Menu {
+                    ForEach(["remind","ask","announce"], id: \.self) { key in
+                        Button(levelName(key)) { save { try await model.setLevel(key) } }
+                    }
+                    Button("直接做 · 团队规则限制") {}.disabled(true)
+                    Divider()
+                    Text("只影响授权工单的主动步骤。切换时拦下已有倒计时。合并和发布只提醒。")
+                } label: {
+                    HStack(spacing: 5) {
+                        HStack(spacing: 2) {
+                            ForEach(0..<4) { i in
+                                RoundedRectangle(cornerRadius: 1).fill(i < (model.feed.initiative == "announce" ? 3 : model.feed.initiative == "ask" ? 2 : 1) ? Palette.n900 : Palette.n200).frame(width: 3, height: 10)
+                            }
+                        }
+                        Text(levelName(model.feed.initiative)).font(.system(size: 11))
+                    }.padding(4).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.n200))
+                }.menuStyle(.borderlessButton).fixedSize().disabled(saving || !model.connected)
+            }
+            if composing {
+                Picker("事项", selection: $destination) {
+                    Text("选择事项").tag("")
+                    ForEach(targets.keys.sorted(), id: \.self) { id in Text(targets[id] ?? "").tag(id) }
+                }
+                TextField("只补充到事项记忆", text: $draft, axis: .vertical).lineLimit(1...3)
+                HStack {
+                    Button("取消") { composing = false }.buttonStyle(MateButtonStyle(kind: .plain))
+                    Spacer()
+                    Button("补充信息") {
+                        let id = destination, text = draft
+                        save {
+                            try await model.supplement(id, text)
+                            feedback = "已记到事项里。"
+                            draft = ""
+                            composing = false
+                        }
+                    }.buttonStyle(MateButtonStyle(kind: .go))
+                    .disabled(targets[destination] == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.count > 500 || saving)
+                }
+            } else {
+                Button {
+                    destination = targets.keys.first ?? ""
+                    composing = true
+                    feedback = ""
+                } label: {
+                    HStack { MateIcon.reply.image(); Text(targets.isEmpty ? "暂无可补充的事项" : "跟它说话…"); Spacer() }
+                        .font(.system(size: 13)).foregroundStyle(Palette.n500).padding(10)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.n200))
+                }.buttonStyle(.plain).disabled(targets.isEmpty || !model.connected)
+            }
+            if !feedback.isEmpty { Text(feedback).font(.system(size: 12)) }
+        }
+    }
+
+    let measured: (CGFloat) -> Void
     let model: MateState
     let open: (Ticket) -> Void
     let accept: (Ticket) -> Void
@@ -28,38 +142,44 @@ struct PanelView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            hairline
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if !model.connected {
-                        message("连不上 DSH。它恢复后这里会自动更新。", ink: Palette.failInk)
-                    } else if nothing {
-                        message("手上没事，也没有要你处理的。", ink: Palette.n500)
-                    }
-                    if !model.attention.isEmpty {
-                        section(.why, "要你", count: model.attention.count) { rows(model.attention, needsYou) }
-                    }
-                    if !model.working.isEmpty {
-                        section(.ticket, "手上在做", count: model.working.count) { rows(model.working, working) }
-                    }
-                    if !model.watching.isEmpty {
-                        section(.waiting, "替你盯着", count: model.watching.count) { rows(model.watching, watched) }
-                    }
-                    if noticing { watching }
-                    if !model.heldTickets.isEmpty { held }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                hairline
+                if model.holdFailed {
+                    message("没确认拦截成功。请核对这一步的状态，仍在倒计时就再点等等。", ink: Palette.failInk)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if !model.connected {
+                    message("连不上 DSH。它恢复后这里会自动更新。", ink: Palette.failInk)
+                } else if nothing {
+                    message("手上没事，也没有要你处理的。", ink: Palette.n500)
+                }
+                if !model.attention.isEmpty {
+                    section(.why, "要你", count: model.attention.count) { rows(model.attention, compact) }
+                }
+                if !model.working.isEmpty {
+                    section(.ticket, "手上在做", count: model.working.count) { rows(model.working, compact) }
+                }
+                if !model.watching.isEmpty {
+                    section(.waiting, "替你盯着", count: model.watching.count) { rows(model.watching, compact) }
+                }
+                if noticing { watching }
+                if !model.heldTickets.isEmpty { held }
+                hairline
+                footer
             }
-            hairline
-            footer
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured($0) }
         }
-        .frame(width: 360, height: 560)
+        .scrollBounceBehavior(.basedOnSize)
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .background { RoundedRectangle(cornerRadius: 14).fill(Palette.n0).shadow(color: .black.opacity(0.28), radius: 10, y: 8) }
         .foregroundStyle(Palette.n900)
-        .frame(width: 380, height: 580)
+        .scaleEffect(model.panelOpen ? 1 : 0.92, anchor: .bottomTrailing)
+        .offset(y: model.panelOpen ? 0 : 10)
+        .opacity(model.panelOpen ? 1 : 0)
+        .animation(Motion.reduced ? nil : Motion.ease(), value: model.panelOpen)
+        .padding(10)
         .environment(\.colorScheme, .light)
         .onExitCommand(perform: close)
     }
@@ -72,18 +192,20 @@ struct PanelView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Face(mood: model.connected ? .listening : .offline, size: 32)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Mate").font(.system(size: 15, weight: .semibold))
-                Text(model.statusText(model.baseMood)).font(.system(size: 11))
-                    .foregroundStyle(model.connected ? Palette.n500 : Palette.failInk).lineLimit(1)
-            }
+            Face(mood: model.connected ? .listening : .offline, size: 24)
+            Text("超级助手").font(.system(size: 15, weight: .semibold))
+            Menu {
+                Button(model.showsCompanion ? "隐藏角色" : "显示角色", action: toggleCompanion)
+                Button(model.showsNotes ? "隐藏便签" : "显示便签", action: toggleNotes)
+                Divider()
+                Button("退出", action: quit)
+            } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize()
             Spacer(minLength: 8)
             Button(action: toggleQuiet) {
                 HStack(spacing: 5) { MateIcon.dnd.image(); Text(model.quiet ? "勿扰中" : "勿扰") }
             }
             .buttonStyle(MateButtonStyle(pressed: model.quiet))
-            .help(model.quiet ? "结束勿扰，把攒着的一次说完" : "勿扰：不弹气泡，便签退到桌面底层")
+            .help(model.quiet ? "结束勿扰，把攒着的一次说完" : "勿扰时收起气泡和便签")
             Button("关闭", systemImage: "xmark", action: close).labelStyle(.iconOnly)
                 .buttonStyle(MateButtonStyle(kind: .plain)).help("关闭面板（Esc）")
         }
@@ -93,16 +215,16 @@ struct PanelView: View {
     private func section<Content: View>(_ icon: MateIcon, _ title: String, count: Int, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                icon.image()
-                Text(title).font(.system(size: 11, weight: .semibold)).tracking(0.6)
-                Text("\(count)").font(.system(size: 11, design: .monospaced))
+
+                Text(title).font(.system(size: 12, weight: .semibold)).tracking(0.6)
+                Text("\(count)").font(.system(size: 11, design: .monospaced)).padding(4).background(Palette.n100, in: RoundedRectangle(cornerRadius: 4))
             }
             .foregroundStyle(Palette.n500)
             content()
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .bottom) { hairline }
+
     }
 
     /// Rows of a section, divided by hairlines.
@@ -119,7 +241,7 @@ struct PanelView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             if let ticket {
                 Button { open(ticket) } label: {
-                    Text(title).font(.system(size: 13, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(ticket.matterTitle ?? title).font(.system(size: 13, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).help("打开工单详情")
@@ -127,6 +249,25 @@ struct PanelView: View {
                 Text(title).font(.system(size: 13, weight: .medium)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
             }
             trailing()
+        }
+    }
+
+    @ViewBuilder private func linked(_ id: String?) -> some View {
+        if let id {
+            let children = model.feed.linkedTickets.filter { $0.matterId == id }
+            if children.count > 1 || children.contains(where: { child in child.awaitsAnswer && model.feed.tickets.contains { $0.id == child.id && $0.stage == .idle } }) {
+                DisclosureGroup("关联工单 · \(children.count)") {
+                    ForEach(children) { child in
+                        Button { open(child) } label: {
+                            HStack {
+                                Text(child.title).lineLimit(2)
+                                Spacer()
+                                child.stageTag
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                }.font(.system(size: 12))
+            }
         }
     }
 
@@ -144,7 +285,8 @@ struct PanelView: View {
 
     private func needsYou(_ ticket: Ticket) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            line(ticket.title, open: ticket) { ticket.stageTag }
+
+            linked(ticket.matterId)
             sub {
                 ticket.sourceChip
                 ago(ticket.reportAt ?? ticket.updatedAt)
@@ -185,7 +327,8 @@ struct PanelView: View {
 
     private func working(_ ticket: Ticket) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            line(ticket.title, open: ticket) { ticket.stageTag }
+
+            linked(ticket.matterId)
             sub {
                 if let executor = ticket.executor { SourceChip(icon: .codex, name: executor) }
                 if let startedAt = ticket.startedAt, ticket.stage == .working, ticket.action != "queued" {
@@ -199,7 +342,17 @@ struct PanelView: View {
 
     @ViewBuilder private func stepLine(_ ticket: Ticket) -> some View {
         if let step = ticket.step {
-            StepLine(step: step, holding: model.holdingSteps.contains(step.id)) { hold(ticket) }.padding(.top, 2)
+            if let preference = step.preference {
+                Text(step.quote + " · 我建议" + step.text).font(.system(size: 12))
+                HStack {
+                    if preference == "ask" {
+                        Button("同意执行") { save { try await model.approve(ticket) } }.buttonStyle(MateButtonStyle(kind: .go)).disabled(saving)
+                    }
+                    Button("不用了") { hold(ticket) }.buttonStyle(MateButtonStyle())
+                }
+            } else {
+                StepLine(step: step, holding: model.holdingSteps.contains(step.id)) { hold(ticket) }.padding(.top, 2)
+            }
         }
     }
 
@@ -217,9 +370,7 @@ struct PanelView: View {
 
     private func watched(_ ticket: Ticket) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            line(ticket.title, open: ticket) {
-                Tag(text: ticket.waiting == nil ? ticket.status : "在等对方", tone: .wait, icon: .waiting)
-            }
+            linked(ticket.matterId)
             sub {
                 ticket.sourceChip
                 if let waiting = ticket.waiting {
@@ -291,15 +442,20 @@ struct PanelView: View {
 
     private func matterRow(_ matter: WatchedMatter) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            line(matter.title) {
-                Tag(text: matter.label, tone: matter.judgement == .ready ? .attn : .wait, outline: true)
-            }
+            Button { expanded = expanded == matter.id ? nil : matter.id } label: {
+                line(matter.title) {
+                    Tag(text: matter.label, tone: matter.judgement == .ready ? .attn : .wait, outline: true)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if !matter.next.isEmpty { detail(matter.next) }
+            if expanded == matter.id || matter.step != nil {
             sub {
                 if let source = matter.source { SourceChip(icon: sourceIcon(source), name: sourceName(source)) }
                 if let waitingFor = matter.waitingFor { Text("在等 \(waitingFor)").foregroundStyle(Palette.waitInk) }
                 ago(matter.at)
             }
-            if !matter.next.isEmpty { detail(matter.next) }
+
+            linked(matter.id)
             if let step = matter.step {
                 StepLine(step: step, holding: model.holdingSteps.contains(step.id)) { holdMatter(matter) }.padding(.top, 2)
             }
@@ -308,6 +464,8 @@ struct PanelView: View {
                 Button("不用跟了") { dismiss([matter]) }.buttonStyle(MateButtonStyle(kind: .plain)).help("关掉这件事，不再留意")
             }
         }
+    }
+
     }
 
     private var held: some View {
@@ -324,7 +482,7 @@ struct PanelView: View {
                             .foregroundStyle(Palette.n500)
                     }
                 }
-                Text("结束勿扰后我一件件说。").font(.system(size: 11)).foregroundStyle(Palette.n500)
+                Text("结束勿扰后，我会把待处理的事放回上面。").font(.system(size: 11)).foregroundStyle(Palette.n500)
             }
         }
     }
@@ -351,14 +509,7 @@ struct PanelView: View {
                     }
                 }
             }
-            HStack(spacing: 2) {
-                Button(model.showsCompanion ? "隐藏角色" : "显示角色", action: toggleCompanion)
-                Button(model.showsNotes ? "隐藏便签" : "显示便签", action: toggleNotes)
-                Spacer()
-                Button("退出", action: quit)
-            }
-            .buttonStyle(MateButtonStyle(kind: .plain))
-            .padding(.horizontal, -6)
+            preferences
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -7,6 +7,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { dingTalkKind } from '../src/sources/dingtalk.ts'
 import { beijingSecond, listCases, type DingTalkSignal, type EvalCase, type Signal } from '../src/app/evals/cases.ts'
+import { scoreCase } from '../src/app/evals/score.ts'
 import { judgeCase, summarize } from '../src/app/evals/judge.ts'
 import { replayCase, type ReplayHost } from '../src/app/evals/replay.ts'
 import { EvalRunner, listRuns, runSummary } from '../src/app/evals/runs.ts'
@@ -240,4 +241,71 @@ it('cuts an over-long matter state from the intake judgment instead of refusing 
   expect(outcome.events.find(event => event.type === 'intake')).toMatchObject({ route: 'matter' })
   expect(outcome.events.find(event => event.type === 'intake')).not.toHaveProperty('refused')
   expect(outcome.works).toEqual([expect.objectContaining({ kind: 'matter', title: '中转站接入流水线' })])
+})
+
+it.each(['record','forward'])('replays mobile waiting evidence into one Codex session across quiet windows (%s)', async mode => {
+  const fixture = readFileSync(new URL('./fixtures/mobile-waiting-evidence.json', import.meta.url), 'utf8')
+  for (const folder of ['specs','cases']) {
+    mkdirSync(join(directory,folder))
+    writeFileSync(join(directory,folder,'mobile-waiting-evidence.json'),fixture)
+  }
+  const kase = listCases(directory)[0]!
+  // Without explicit citation a hypothesis must remain in the journal.
+  if (mode === 'record') {
+    const lead = kase.labels.at(-1)!
+    lead.delivered = false
+    delete lead.work
+    delete lead.action
+  }
+  const outcome = await replayCase(host({
+    projects: async () => [{ path: '/work/relay', label: 'relay' }],
+    intake: async input => (input as { candidate: { text: string } }).candidate.text.startsWith('请排查')
+      ? !(input as { workspaces: unknown }).workspaces ? { kind: 'find_workspace', search_terms: ['relay'] }
+      : { kind: 'accept', title: 'relay 视频切片', acknowledgement: '我来排查', codex_workspace: '/work/relay' }
+      : { kind: 'existing' },
+    follow: async input => mode === 'record' ? { kind: 'record' } :
+      { kind: 'forward', evidence_ids: input.new_evidence.map(item => item.id) },
+  }), kase)
+  expect(outcome.events.filter(e => e.type === 'error')).toEqual([])
+  const score = scoreCase(kase,outcome)
+  expect(score.checks.map(check => check.verdict)).toEqual(['pass'])
+  expect(score.messages).toHaveLength(10)
+  expect(score.messages.filter(row => Object.values(row.fields).includes('fail'))).toEqual([])
+  expect(outcome.events.filter(e => e.type === 'codex_start')).toHaveLength(1)
+  const sends = outcome.events.filter(e => e.type === 'codex_send')
+  for (const signal of kase.signals) {
+    if (signal.kind !== 'dingtalk' || signal.messageId === 'request') continue
+    const expected = kase.labels.find(e => e.when === beijingSecond(signal.at))!.delivered
+    expect(sends.filter(e => e.target === 'test-chat' && e.text.includes(signal.text))).toHaveLength(expected ? 1 : 0)
+  }
+})
+
+it('混剪 11:00 到 12:10 按轮次回流，部分进展不会消除编号问题',async()=>{
+  const kase=zhongzhuan()
+  const chat={threadId:'chat-1',workspace:'/work/relay',role:'dsh' as const}
+  kase.codex=[chat]
+  kase.signals=[
+    {...message(4,'origin','请排查混剪上传卡住') as DingTalkSignal,addressed:'mention'},
+    {...turn(5,'ask','', 'DSH_QUESTION {"question":"手机型号？"}'),...chat,kind:'codex',by:'dsh'} as Signal,
+    {...message(20,'device','手机型号 iPhone 15') as DingTalkSignal,quotedMessageId:'origin'},
+    {...turn(56,'number','','DSH_QUESTION {"question":"请提供商户编号"}'),...chat,kind:'codex',by:'dsh'} as Signal,
+    {...turn(61,'manual','继续检查混剪上传卡住的原因','可以先等商户提供原片'),...chat},
+    {...turn(73,'blocked','混剪上传原片无法取得','编号成为唯一阻塞'),...chat}
+  ]
+  const outcome=await replayCase(host({
+    projects:async()=>[{path:'/work/relay',label:'relay'}],
+    intake:async input=>(input as {candidate:{text:string}}).candidate.text.startsWith('请排查')
+      ? !(input as {workspaces:unknown}).workspaces ? {kind:'find_workspace',search_terms:['relay']}
+      : {kind:'accept',title:'混剪上传卡住',codex_workspace:'/work/relay',acknowledgement:'我来查'}
+      : {kind:'existing'},
+    follow:async input=>({kind:'forward',evidence_ids:input.new_evidence.map(e=>e.id)})
+  }),kase)
+  expect(outcome.error).toBeUndefined()
+  expect(outcome.events.filter(e=>e.type==='codex_start')).toHaveLength(1)
+  expect(outcome.events.filter(e=>e.type==='codex_send' && e.text.includes('iPhone 15'))).toHaveLength(1)
+  const snapshots=outcome.timeline!
+  expect(new Set(snapshots.map(s=>s.matterId)).size).toBe(1)
+  expect(snapshots.filter(s=>s.at<=at(57)).at(-1)).toMatchObject({question:'请提供商户编号',following:false})
+  expect(snapshots.filter(s=>s.at<=at(62)).at(-1)).toMatchObject({question:'请提供商户编号',following:true})
+  expect(snapshots.at(-1)).toMatchObject({progress:'编号成为唯一阻塞',following:false})
 })

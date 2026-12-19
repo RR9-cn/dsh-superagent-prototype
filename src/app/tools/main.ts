@@ -27,7 +27,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'candidate' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'db' | 'get'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'decisions' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'db' | 'get' | 'matterMode' | 'withMatter'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -44,6 +44,7 @@ export interface MainToolsHost {
   /** A recent Codex chat of the operator's that this route may continue, as attribution offered it. */
   continuableChat?(threadId: string): { workspace: string } | undefined
   dingTalkContext?(triggerId: string, signal: AbortSignal): Promise<Record<string, unknown>>
+  authorizedRoute?(trigger: Trigger): boolean
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -129,6 +130,8 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
   const trigger = host.store.triggers.get(item.trigger_id)
   const memorySummary = { progress: item.memory_progress?.trim(), next: item.memory_next?.trim() }
   const dingTalk = trigger?.source === DINGTALK
+  if (trigger && dingTalk && item.kind !== 'stop' && host.authorizedRoute?.(trigger) === false)
+    return { refused: 'DingTalk message version or read authorization changed; the route needs review.' }
   let subscribe = true
   if (item.kind === 'attach' || item.kind === 'stop') {
     const ticket = host.store.tickets.get(item.ticket_id!)
@@ -163,7 +166,7 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       if (writtenElsewhere(host, trigger)) {
         return { refused: 'The operator wrote this to someone else; it is not a request to you. Route kind matter or ignore.' }
       }
-      const draft = item.matter_id ? host.matters?.list().find(matter => matter.id === item.matter_id && !matter.ticketId) : undefined
+      const draft = item.matter_id ? host.matters?.list().find(matter => matter.id === item.matter_id && (!matter.ticketId || host.store.matterMode)) : undefined
       if (item.matter_id && !draft) return { refused: 'Start only from an open, unstarted matter listed in open_matters.' }
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const recorded = before ? host.store.decisions.get(before) : undefined
@@ -186,6 +189,7 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
       if (expectedEval && (host.engine.candidate(item.trigger_id)?.evalId !== expectedEval || host.store.settings().paused)) {
         return { refused: 'The assessment is no longer active.' }
       }
+      if (host.authorizedRoute?.(trigger) === false) return { refused: 'DingTalk message version or read authorization changed; the route needs review.' }
       const openWork = openDingTalkWork(host.store, trigger)
       const completedWork = completedDingTalkWork(host.store, trigger)
       const priorWork = [...openWork, ...completedWork]
@@ -199,9 +203,9 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
         audit: { codexWorkspace: project.path, ...(priorWork.length
           ? { reviewedTicketIds: priorWork.map(ticket => ticket.ticket_id), newWorkReason: item.reason!.trim() } : {}) } }
       return host.store.atomic(() => {
-        const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+        const decision = host.store.withMatter(draft?.id, () => host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
           acknowledgement: item.acknowledgement!, ...note, ...selection,
-          ...(evalId ? { evalId } : {}) })
+          ...(evalId ? { evalId } : {}) }))
         if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
         if (decision.id === before) {
           return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
@@ -209,7 +213,7 @@ async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<
         const ticket = host.store.tickets.get(decision.ticketId)
         if (ticket) host.syncTicketMatter?.(ticket, trigger, memorySummary)
         // The draft's background reaches the executor with the first dispatch.
-        const started = draft && ticket && host.matters?.startTicket(draft.id, ticket.id)
+        const started = draft && ticket && (ticket.matterId === draft.id ? draft : host.matters?.startTicket(draft.id, ticket))
         if (started && ticket) host.quietly(() => host.engine.note(ticket.id, host.matters!.brief(started)))
         return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...(started ? { started_matter: started.id } : {}) }
       })

@@ -70,7 +70,7 @@ function start(judge: (input: FollowInput) => Promise<FollowDecision>, options: 
   const note = vi.fn()
   const send = vi.fn(async () => 'sent' as const)
   const turns = async () => options.turns ?? []
-  const propose = workSteps({ store, effects, engine: { note }, authorized: () => true, paused: () => false, turns, send, announce, now: () => clock })
+  const propose = workSteps({ store, effects, engine: { note }, authorized: () => true, paused: () => false, turns, announce, now: () => clock })
   const judged = vi.fn(judge)
   followWork({ store, effects, judge: judged, authorized: () => true, paused: () => false, propose, turns, now: () => clock,
     ticketChat: () => ({ threadId: 'dsh-chat', workspace: '/w' }), activities: async () => options.activities ?? [],
@@ -140,6 +140,28 @@ it('judges a ticket once its conversation is quiet and turns an advance into an 
   clock += 10 * MINUTE
   await effects.idle()
   expect(judged).toHaveBeenCalledTimes(1)
+  await effects.drain()
+})
+
+it('keeps follow-up evidence unjudged after a review timeout and retries it after recovery', async () => {
+  clock = Date.parse(later(0))
+  ticket()
+  const forward = vi.fn((_ticket: Ticket, ids: readonly string[]) => [...ids])
+  const { effects, judged, announce } = start(async () => ({ kind: 'record' }), { forward })
+  judged.mockRejectedValueOnce(new Error('DSH did not return a follow-up decision'))
+  message('release', 4, '测试环境已发布')
+  clock = Date.parse(later(10))
+  await effects.idle()
+  expect(judged).toHaveBeenCalledTimes(1)
+  expect(store.get(workFollowup('ticket-1'))).toBeUndefined()
+  expect(effects.pending('work-followup', 'ticket-1')).toBe(true)
+  expect(forward).not.toHaveBeenCalled()
+  expect(announce).not.toHaveBeenCalled()
+  clock += MINUTE
+  await effects.idle()
+  expect(judged).toHaveBeenCalledTimes(2)
+  expect(judged.mock.calls[1]![0].new_evidence).toEqual(judged.mock.calls[0]![0].new_evidence)
+  expect(store.get(workFollowup('ticket-1'))?.judged).toBe(1)
   await effects.drain()
 })
 
@@ -254,4 +276,151 @@ it('proposes no step when the Eval settings allow none a day, and only records',
   expect(judged).toHaveBeenCalledTimes(1)
   expect(announce).not.toHaveBeenCalled()
   await effects.drain()
+})
+
+it('confirms only actual formal batches, carries previous restrictions, and keeps intermediate or invalidated judgments read-only', async () => {
+  ticket()
+  clock=Date.parse(later(20))
+  const evidence=Array.from({length:31},(_,i)=>{
+    const trigger=message('formal-'+i,2,i===0?'仅限测试环境':i===30?'等等':'反馈 '+i)
+    return {id:trigger.id,at:trigger.at,from:'other' as const,text:trigger.text}
+  })
+  const effects=new Effects(store,new HealthBoard(),()=>clock)
+  const proposed=vi.fn(()=>true), forwarded=vi.fn((_ticket:Ticket,ids:readonly string[])=>[...ids])
+  const confirmed: FollowDecision[]=[]
+  let valid=true
+  const judge=vi.fn(async(input:FollowInput)=>{
+    if (input.collection_batch?.more) return {kind:'advance' as const,step:'复测接口',evidence_ids:[input.new_evidence[0]!.id],
+      constraints:['仅限测试环境'],unresolved:[]}
+    expect(input.collection_batch?.prior[0]?.constraints).toEqual(['仅限测试环境'])
+    valid=false // a concurrent hold invalidates this review before the commit
+    return {kind:'advance' as const,step:'执行下一步',evidence_ids:[input.new_evidence[0]!.id],
+      constraints:['仅限测试环境'],unresolved:[]}
+  })
+  followWork({store,effects,judge,authorized:()=>true,paused:()=>false,now:()=>clock,forward:forwarded,propose:proposed,
+    usesLiveEvidence:()=>true,liveEvidence:()=>{
+      const offset=confirmed.length*30
+      return {evidence:evidence.slice(offset,offset+30),more:offset+30<31,latest:Date.parse(later(2)),
+        prior:confirmed,priorValid:true,proof:{connection:'c',generation:'g',groups:['group'],waterline:10,batchId:'b'+offset},
+        valid:()=>valid,confirm:decision=>{confirmed.push(decision)}}
+    }})
+  effects.start()
+  try {
+    await effects.idle()
+    expect(confirmed).toHaveLength(1)
+    expect(confirmed[0]?.kind).toBe('record')
+    expect(proposed).not.toHaveBeenCalled()
+    expect(forwarded).not.toHaveBeenCalled()
+    clock+=MINUTE
+    await effects.idle()
+    expect(judge).toHaveBeenCalledTimes(2)
+    expect(confirmed).toHaveLength(1)
+    expect(proposed).not.toHaveBeenCalled()
+    expect(effects.pending('work-followup','ticket-1')).toBe(true)
+  } finally { await effects.drain() }
+})
+
+it('does not confirm an invalid formal model result or a partially attached forward', async () => {
+  ticket()
+  const trigger=message('formal-forward',2,'请核对返回值')
+  clock=Date.parse(later(10))
+  const effects=new Effects(store,new HealthBoard(),()=>clock)
+  const confirm=vi.fn(), forward=vi.fn(()=>[])
+  let malformed=true
+  const judge=vi.fn(async():Promise<FollowDecision>=>malformed ? {kind:'record'} :
+    {kind:'forward',evidence_ids:[trigger.id],constraints:[],unresolved:[]})
+  followWork({store,effects,judge,authorized:()=>true,paused:()=>false,now:()=>clock,forward,
+    liveEvidence:()=>({evidence:[{id:trigger.id,at:trigger.at,from:'other',text:trigger.text}],more:false,
+      latest:Date.parse(trigger.at),prior:[],priorValid:true,proof:{connection:'c',generation:'g',groups:['group'],waterline:1,batchId:'batch'},
+      valid:()=>true,confirm})})
+  effects.start()
+  try {
+    await effects.idle()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(forward).not.toHaveBeenCalled()
+    malformed=false
+    clock+=MINUTE
+    await effects.idle()
+    expect(forward).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(store.get(workFollowup('ticket-1'))).toBeUndefined()
+    expect(effects.pending('work-followup','ticket-1')).toBe(true)
+  } finally{await effects.drain()}
+})
+
+it('retries mobile waiting evidence without confirming a partial attach or promoting it to an instruction', async () => {
+  const value = ticket()
+  value.attention = { id:'q', question:'手机型号和 App 版本是什么？' }
+  value.assignments[0]!.report = { state:'waiting', at:later(1), summary:'等待补充' }
+  store.tickets.save(value)
+  const answer = message('model',2,'App 版本是 3.1','me')
+  const question = message('question',3,'手机型号是什么','me')
+  const guess = message('guess',4,'也许是网络问题','me')
+  const unrelated = message('other',5,'App 版本是 9.0','me')
+  store.set(attribution(unrelated.id), {workId:'another',kind:'ticket',via:'judgment',at:later(5)})
+  const evidence = [answer,question,guess,unrelated].map(item => ({id:item.id,at:item.at,text:item.text,from:'operator' as const}))
+  clock=Date.parse(later(10))
+  const effects=new Effects(store,new HealthBoard(),()=>clock)
+  const confirm=vi.fn(), forward=vi.fn().mockReturnValueOnce([]).mockReturnValue([answer.id])
+  followWork({store,effects,authorized:()=>true,paused:()=>false,now:()=>clock,forward,
+    judge:async()=>({kind:'forward',evidence_ids:evidence.map(e=>e.id),constraints:[],unresolved:[]}),
+    liveEvidence:()=>confirm.mock.calls.length ? undefined : {evidence,more:false,latest:Date.parse(later(5)),
+      prior:[],priorValid:true,proof:{connection:'c',generation:'g',groups:['group'],waterline:1,batchId:'batch'},
+      valid:()=>true,confirm}})
+  effects.start()
+  try {
+    await effects.idle()
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({id:value.id}),[answer.id],true)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(store.get(workFollowup(value.id))).toBeUndefined()
+    clock+=MINUTE
+    await effects.idle()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({kind:'forward'}),{forwarded:[answer.id]})
+    expect(store.tickets.get(value.id)?.attention).toEqual(value.attention)
+  } finally { await effects.drain() }
+})
+
+it('holds the whole mobile waiting batch on a stop even when the reviewer asks for a step', async () => {
+  const value = ticket()
+  value.attention = { id:'q', question:'手机型号和 App 版本是什么？' }
+  value.assignments[0]!.report = { state:'waiting', at:later(1), summary:'等待补充' }
+  store.tickets.save(value)
+  message('app',2,'App 版本是 3.1','me')
+  message('stop',3,'不用做了','me')
+  clock=Date.parse(later(0))
+  const forward=vi.fn()
+  const { effects,announce } = start(async()=>({kind:'advance',step:'开始修改',evidence_ids:['app']}),{forward})
+  clock=Date.parse(later(10))
+  try {
+    await effects.idle()
+    expect(store.get(workFollowup(value.id))?.decisions.at(-1)?.decision.kind).toBe('record')
+    expect(forward).not.toHaveBeenCalled()
+    expect(announce).not.toHaveBeenCalled()
+  } finally { await effects.drain() }
+})
+
+it.each(['record','forward'] as const)('keeps export evidence separate from unrelated group messages under %s',async kind=>{
+  const value=ticket()
+  value.title='账单导出超时'
+  value.attention={id:'question',question:'账单导出卡在哪一步，批次编号是什么？'}
+  value.assignments[0]!.report={state:'waiting',at:later(1),summary:'等待批次号'}
+  store.tickets.save(value)
+  clock=Date.parse(later(0))
+  const forward=vi.fn((_ticket:Ticket, ids:readonly string[])=>[...ids])
+  const {effects}=start(async input=>({kind,evidence_ids:input.new_evidence.map(item=>item.id)}),{forward})
+  message('observed',2,'账单导出卡在生成文件','me')
+  message('hypothesis',3,'从日志看账单导出可能碰到锁竞争','me')
+  store.set(attribution('hypothesis'),{workId:value.id,kind:'ticket',via:'judgment',at:later(3)})
+  message('unrelated',4,'我自测下单失败','me')
+  message('untrusted',5,'账单导出卡在上传文件','other')
+  message('guess',6,'估计是网络问题','me')
+  message('approval',7,'同意账单导出上线','me')
+  clock=Date.parse(later(10))
+  try {
+    await effects.idle()
+    expect(forward).toHaveBeenCalledTimes(1)
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({id:value.id}),
+      kind==='record'?['observed']:['observed','hypothesis'],true)
+  } finally { await effects.drain() }
 })

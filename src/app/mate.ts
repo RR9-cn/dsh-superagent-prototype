@@ -1,4 +1,7 @@
 /** Read-only desktop companion data and loopback endpoint discovery. */
+import { record } from '../kv.ts'
+import { primaryTickets, following,nextForMatter,operatorWorking } from './matter-return.ts'
+import { matterProtocol } from './matter-schema.ts'
 import { randomUUID } from 'node:crypto'
 import { renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -10,9 +13,10 @@ import { preview } from './views/text.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince, waitingDue } from './ticket-waiting.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
-import { currentStep, stepQuote, type WorkStep } from './work-steps.ts'
+import { initiative, currentStep, stepQuote, type WorkStep } from './work-steps.ts'
 
 /** At most this many matters and proposals reach the panel; the rest are counted. */
+export const quietMode = record<boolean>('mate-quiet')
 const MATTER_LIMIT = 6
 const PROPOSAL_LIMIT = 4
 const PROPOSAL_WINDOW_MS = 3 * 24 * 3_600_000
@@ -37,7 +41,7 @@ function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string,
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
     ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}),
     ...(next ? { next: preview(next, 160) } : {}), ...(startedAt ? { startedAt } : {}), ...(waiting ? { waiting } : {}),
-    ...(step ? { step: { id: step.id, text: preview(step.step, 200), quote: stepQuote(step), reason: preview(step.reason, 200), dueAt: step.dueAt } } : {}) }
+    ...(step ? { step: { id: step.id, preference:step.preference, proposedAt:step.proposedAt, visibleAt:step.visibleAt, text: preview(step.step, 200), quote: stepQuote(step), reason: preview(step.reason, 200), dueAt: step.dueAt } } : {}) }
 }
 
 /** What an idle ticket waits for from someone else, and whether its reminder already says it is overdue. */
@@ -100,19 +104,31 @@ function proposals(store: Store, now: number) {
   }).slice(0, PROPOSAL_LIMIT)
 }
 
-export function mateSnapshot(store: Store, now = Date.now()) {
+export function mateSnapshot(store: Store, now = Date.now(), denied=new Set<string>()) {
   const memory = new MatterMemory(store)
   const notes = new Map(memory.ticketNotes(store.tickets.open()).map(note => [note.id, note]))
   const boundThread = store.db.prepare("SELECT json_extract(value, '$.threadId') AS threadId FROM codex_ticket_binding WHERE ticket = ?")
-  const present = (ticket: Ticket) => {
+  const all=store.tickets.list().filter(t=>!t.matterId||!denied.has(t.matterId))
+  const open=all.filter(t=>!t.ended)
+  const active=new Set(open.map(t=>t.matterId))
+  const matters=memory.list().filter(m=>!denied.has(m.id))
+  const index=new Map(matters.map(m=>[m.id,m]))
+  const rules=store.matterMode ? new Map(store.settings().policy.rules.map(rule=>[rule.id,rule.name])):new Map<string,string>()
+  const present = (ticket: Ticket, primary=true) => {
     const row = ticket.executionTarget === 'codex' ? boundThread.get(ticket.id) as { threadId?: unknown } | undefined : undefined
-    return mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined, currentReminder(store, ticket)?.at,
+    const card = mateTicket(ticket, typeof row?.threadId === 'string' ? row.threadId : undefined, currentReminder(store, ticket)?.at,
       notes.get(ticket.id)?.next, waitingOf(store, ticket), currentStep(store, ticket.id))
+    const owner=ticket.matterId && index.get(ticket.matterId)
+    return { ...card,...(store.matterMode?{policyVersion:ticket.mandate.policyVersion,
+      ruleNames:(ticket.mandate.basis.rules??[]).map(id=>rules.get(id)??id),initiative:store.get(initiative)??'announce'}:{}), ...(owner ? {matterId:owner.id,matterTitle:owner.title,matterProgress:owner.progress,paused:!!owner.paused} : {}),
+      ...(!primary ? {} : following(store,ticket) && owner ? {summary:owner.progress,next:nextForMatter(store,owner,ticket)} : {}),
+      ...(primary && following(store,ticket) ? {stage:'idle' as const,action:undefined,mine:operatorWorking(store,ticket)} : {}) }
   }
   return {
-    tickets: store.tickets.open().sort(newestFirst).map(present),
-    results: store.tickets.recentCompleted(8).map(present),
-    ...watchedMatters(store, memory.list(), now),
+    ...(store.matterMode ? {version:matterProtocol,quiet:store.get(quietMode),initiative:store.get(initiative)??'announce',linkedTickets:all.filter(t=>t.matterId && index.has(t.matterId)).map(t=>present(t,false))} : {}),
+    tickets: primaryTickets(store,open).sort(newestFirst).map(t=>present(t)),
+    results: primaryTickets(store,store.tickets.recentCompleted(8).filter(t=>!t.matterId || !denied.has(t.matterId)&&!index.has(t.matterId))).map(t=>present(t)),
+    ...watchedMatters(store, matters.filter(m=>!active.has(m.id)).map(m => store.matterMode ? {...m,ticketId:undefined} : m), now),
     proposals: proposals(store, now),
   }
 }

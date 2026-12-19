@@ -17,7 +17,7 @@ it('lists Tickets and matters under Work by whom they wait on, with the Executor
   await mount()
   await click(zh['tab.execution'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
-  expect(server.requests.some(request => request.path === 'works?group=active&limit=30')).toBe(true)
+  expect(server.requests.some(request => request.path === 'works?group=active&limit=30&tracking=all')).toBe(true)
   expect(text()).toContain(zh.executorRunning)
   expect(all('.dt-chip').map(chip => chip.textContent)).toContain('GitHub#7自动合并已开启')
   expect(text()).toContain('中转站接入流水线')

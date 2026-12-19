@@ -1,4 +1,5 @@
 /** Tells the operator about their Codex tickets in their own DingTalk self-chat, through their own DWS account. */
+import { following,needsApproval,primaryTickets } from './matter-return.ts'
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { z } from 'zod'
@@ -60,7 +61,7 @@ export function attentionKey(ticket: Ticket): string | undefined {
 function keyOf(store: Pick<Store, 'get'>, ticket: Ticket, kind: NoticeKind): string | undefined {
   switch (kind) {
     case 'created': return ticket.createdAt
-    case 'attention': return attentionKey(ticket)
+    case 'attention': return following(store,ticket) ? undefined : attentionKey(ticket)
     case 'reminder': return currentReminder(store, ticket)?.key
     case 'completed': return ticket.ended?.outcome === 'completed' ? ticket.ended.at : undefined
     case 'stopped': return ticket.ended?.outcome === 'stopped' && ticket.ended.by === 'human' ? ticket.ended.at : undefined
@@ -156,6 +157,7 @@ export function dingTalkNotices(host: {
   authorized(ticket: Ticket): boolean
   paused(): boolean
   lifetime: AbortSignal
+  collected?(message: { conversationId: string; messageId: string; work: string; at: number; text?: string }): void
   /** Whether the operator is working in the ticket's Codex chat right now, where they already see what needs them. */
   operatorActive?(ticket: Ticket): boolean
 }): ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, workId: string): void } {
@@ -183,7 +185,11 @@ export function dingTalkNotices(host: {
     if (!ticket || !host.authorized(ticket) || keyOf(store, ticket, kind) !== key) { store.set(receipt(id), { state: 'skipped' }); return }
     if (!operator) { store.set(receipt(id), { state: 'skipped' }); return }
     if (host.paused() || host.lifetime.aborted) throw new Later('DingTalk notices are paused.')
-    if (!previous && kind === 'attention' && host.operatorActive?.(ticket)) { store.set(receipt(id), { state: 'skipped' }); return }
+    if (!previous && kind === 'attention' && host.operatorActive?.(ticket) && !needsApproval(ticket)) {
+      if (ticket.matterId) throw new Later('Recheck the question after operator activity',60_000)
+      store.set(receipt(id), { state: 'skipped' })
+      return
+    }
     let taskId = previous?.state === 'sending' ? previous.taskId : undefined
     if (!taskId) {
       const self = selfChat()
@@ -215,9 +221,10 @@ export function dingTalkNotices(host: {
       store.set(receipt(id), { state: 'sent', messageId, conversationId })
       store.set(sentNotice(messageId), { ticketId, conversationId, at: new Date().toISOString() })
     })
+    host.collected?.({ conversationId, messageId, work: ticketId, at: Date.now() })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   effects.handle('dingtalk-notify-scan', async () => {
-    if (!host.paused()) store.atomic(() => { for (const ticket of store.tickets.open()) notify(ticket, 'attention') })
+    if (!host.paused()) store.atomic(() => { for (const ticket of primaryTickets(store,store.tickets.open())) notify(ticket, 'attention') })
     throw new PollAgain('Next check for tickets that need you', SCAN_MS)
   }, { limit: () => host.paused() ? 0 : 1 })
   if (!effects.pending('dingtalk-notify-scan', 'scan')) effects.enqueue('dingtalk-notify-scan', 'scan', {})
@@ -244,6 +251,7 @@ export function dingTalkNotices(host: {
       store.set(receipt(id), { state: 'sent', messageId, conversationId })
       store.set(sentNotice(messageId), { ticketId: '', conversationId, at: new Date().toISOString(), workId })
     })
+    host.collected?.({ conversationId, messageId, work: workId, at: Date.now(), text })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   const say = (id: string, text: string, workId: string) => {
     if (!operator || store.get(receipt(id)) || effects.pending('dingtalk-say', id)) return

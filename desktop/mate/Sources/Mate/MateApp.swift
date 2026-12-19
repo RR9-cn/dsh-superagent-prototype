@@ -4,6 +4,11 @@ import SwiftUI
 @MainActor
 @Observable
 final class MateState {
+    var supplement: (String,String) async throws -> Void = { _,_ in throw URLError(.notConnectedToInternet) }
+    var setLevel: (String) async throws -> Void = { _ in throw URLError(.notConnectedToInternet) }
+    var approve: (Ticket) async throws -> Void = { _ in throw URLError(.notConnectedToInternet) }
+    var picked: [String:Date] = [:]
+    var notes: [Ticket] { (feed.tickets.filter(\.canConfirmCompletion) + feed.results).filter { picked[$0.id] != $0.updatedAt } }
     var feed = TicketFeed.empty
     var connected = false
     var selected: Ticket?
@@ -22,15 +27,16 @@ final class MateState {
     /// Matters dismissed on the panel, hidden until the next snapshot drops them.
     var dismissing: Set<String> = []
     /// Steps whose 「等等」 is on its way.
+    var holdFailed = false
     var holdingSteps: Set<String> = []
     var panelOpen = false
     /// Set for about two seconds after a ticket ends, so it shows that something just finished.
     var finishedAt: Date?
 
-    var attention: [Ticket] { feed.tickets.filter(\.needsYou) }
-    var working: [Ticket] { feed.tickets.filter { $0.stage == .working } }
+    var attention: [Ticket] { feed.tickets.filter { ticket in (ticket.needsYou || ticket.step != nil) && !heldTickets.contains { $0.id == ticket.id } } }
+    var working: [Ticket] { feed.tickets.filter { $0.stage == .working && $0.step == nil } }
     /// Waiting on someone else and not yet overdue.
-    var watching: [Ticket] { feed.tickets.filter { $0.stage == .idle && !$0.overdue } }
+    var watching: [Ticket] { feed.tickets.filter { $0.stage == .idle && !$0.overdue && $0.step == nil } }
     var reviews: [Ticket] { feed.tickets.filter(\.awaitsReview) }
     var blocked: Ticket? { attention.first(where: \.isBlocked) }
     /// A ticket with a step counting down, which it wants to tell you about.
@@ -87,6 +93,10 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var companion: NSPanel?
     private var detailWindow: NSPanel?
     private var panelWindow: NSPanel?
+    private var panelContentHeight: CGFloat = 208
+    private var monitors: [Any] = []
+    private var retract: Task<Void, Never>?
+    private var isSuggestion = false
     private var bubble: NSPanel?
     /// The step whose countdown bubble is up, and the steps seen in the last snapshot.
     private var presentedStep: String?
@@ -114,6 +124,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.supplement = { [weak self] id,text in try await self?.client.supplement(id,text:text); await self?.refresh() }
+        model.setLevel = { [weak self] level in try await self?.client.setLevel(level); await self?.refresh() }
+        model.approve = { [weak self] ticket in try await self?.client.approve(ticket); await self?.refresh() }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.setAccessibilityLabel("Mate")
         item.button?.imagePosition = .imageLeading
@@ -139,13 +152,18 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func togglePanel() {
-        if panelWindow?.isVisible == true { closePanel(); return }
-        clearNotice()
+        if model.panelOpen { closePanel(); return }
+        retract?.cancel()
+        if isSuggestion || (presented != nil && !presentedReminder && presented?.needsYou != true) { clearNotice() }
         if detailWindow?.isVisible == true { closeDetail(showsNotice: false) }
         if panelWindow == nil {
-            let panel = floating(size: NSSize(width: 380, height: 580), interactive: true)
+            let panel = floating(size: NSSize(width: 368, height: panelContentHeight + 20), interactive: true)
             panel.title = "Mate"
-            panel.contentView = NSHostingView(rootView: PanelView(model: model,
+            let host = NSHostingView(rootView: PanelView(measured: { [weak self] height in
+                guard let self, panelContentHeight != height else { return }
+                panelContentHeight = height
+                placeWindows()
+            }, model: model,
                 open: { [weak self] in self?.open($0) }, accept: { [weak self] in self?.acceptReview($0) },
                 waitLonger: { [weak self] in self?.waitLonger($0) }, hold: { [weak self] in self?.holdStep($0) },
                 holdMatter: { [weak self] in self?.holdMatterStep($0) },
@@ -153,17 +171,60 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 close: { [weak self] in self?.closePanel() }, toggleQuiet: { [weak self] in self?.toggleQuiet() },
                 toggleCompanion: { [weak self] in self?.toggleCompanion() }, toggleNotes: { [weak self] in self?.toggleNotes() },
                 quit: { NSApp.terminate(nil) }))
+            host.sizingOptions = []
+            panel.contentView = host
             panelWindow = panel
         }
         placeWindows()
+        panelWindow?.contentView?.layoutSubtreeIfNeeded()
+        panelWindow?.ignoresMouseEvents = false
+        panelWindow?.makeKeyAndOrderFront(nil)
         model.panelOpen = true
-        if let panelWindow { reveal(panelWindow, key: true) }
+        placeWindows()
+        bubble?.orderFrontRegardless()
+        watchOutsideClicks()
     }
 
-    private func closePanel() {
-        panelWindow?.orderOut(nil)
+    private func watchOutsideClicks() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
+            self?.closePanel()
+        }) { monitors.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown), handler: { [weak self] event in
+            guard let self, let window = event.window else { return event }
+            if event.type == .keyDown {
+                if window === panelWindow, event.keyCode == 53,
+                   (window.firstResponder as? NSTextView)?.hasMarkedText() != true {
+                    closePanel()
+                    return nil
+                }
+            } else if window !== panelWindow && window !== companion && window !== statusItem?.button?.window
+                        && window.parent !== panelWindow && window.level < .popUpMenu {
+                closePanel()
+            }
+            return event
+        }) { monitors.append(local) }
+    }
+
+    private func closePanel(immediate: Bool = false) {
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+        retract?.cancel()
         model.panelOpen = false
-        showNextNotice()
+        panelWindow?.ignoresMouseEvents = true
+        if immediate || Motion.reduced {
+            panelWindow?.orderOut(nil)
+            placeWindows()
+            if !immediate { showNextNotice() }
+            return
+        }
+        retract = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self else { return }
+            panelWindow?.orderOut(nil)
+            placeWindows()
+            showNextNotice()
+        }
     }
 
     /// Fades a window in over 220ms, or shows it at once when the person asked for reduced motion.
@@ -225,14 +286,13 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             let feed = try await client.snapshot()
             guard !Task.isCancelled else { return }
-            let tickets = feed.tickets + feed.results
+            if let quiet = feed.quiet, quiet != model.quiet { applyQuiet(quiet) }
+            let tickets = feed.linkedTickets + feed.tickets + feed.results
             let current = Dictionary(feed.tickets.compactMap { ticket in ticket.noticeKey.map { (ticket.id, $0) } },
                 uniquingKeysWith: { first, _ in first })
             pending = pending.filter { current[$0.key] == $0.value.noticeKey }
-            if let previous {
-                for ticket in feed.tickets where current[ticket.id] != nil && current[ticket.id] != previous[ticket.id] {
-                    pending[ticket.id] = ticket
-                }
+            for ticket in feed.tickets where current[ticket.id] != nil && current[ticket.id] != previous?[ticket.id] {
+                pending[ticket.id] = ticket
             }
             let reminded = Dictionary(feed.tickets.compactMap { ticket in ticket.remindedAt.map { (ticket.id, $0) } },
                 uniquingKeysWith: { first, _ in first })
@@ -249,24 +309,43 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let finished = Set(feed.results.map(\.id))
             if let previousResults, !finished.subtracting(previousResults).isEmpty { flashDone() }
             previousResults = finished
+            model.connected = true
             model.feed = feed
             let steps = Set(feed.tickets.compactMap(\.step?.id) + feed.matters.compactMap(\.step?.id))
             model.holdingSteps.formIntersection(steps)
-            if let previousSteps, let fresh = feed.tickets.first(where: { $0.step.map { !previousSteps.contains($0.id) } ?? false }) {
+            if let presentedStep, !steps.contains(presentedStep) { clearNotice() }
+            if !model.quiet, presentedStep == nil, let fresh = feed.tickets.first(where: { $0.step.map { $0.preference == nil && !(previousSteps ?? []).contains($0.id) } ?? false }) {
                 presentStep(fresh)
-            } else if let previousSteps, let fresh = feed.matters.first(where: { $0.step.map { !previousSteps.contains($0.id) } ?? false }) {
+            } else if !model.quiet, presentedStep == nil, let previousSteps, let fresh = feed.matters.first(where: { $0.step.map { !previousSteps.contains($0.id) } ?? false }) {
                 presentMatterStep(fresh)
             }
-            if let presentedStep, !steps.contains(presentedStep) { clearNotice() }
-            previousSteps = steps
+            previousSteps = model.quiet ? [] : (previousSteps ?? []).intersection(steps)
+            if let presentedStep { previousSteps?.insert(presentedStep) }
+            if !model.quiet && !model.panelOpen && detailWindow?.isVisible != true && presentedStep == nil,
+               let suggestion = feed.tickets.first(where: { $0.step.map { $0.preference != nil && !(previousSteps ?? []).contains($0.id) } ?? false }),
+               let step = suggestion.step {
+                previousSteps?.insert(step.id)
+                clearNotice()
+                let view = NSHostingView(rootView: SuggestionView(ticket: suggestion, step: step, model: model,
+                    hold: { [weak self] in self?.holdStep(suggestion); self?.clearNotice() },
+                    dismiss: { [weak self] in self?.clearNotice() }))
+                let panel = floating(size: view.fittingSize, interactive: false)
+                panel.contentView = view
+                isSuggestion = true
+                presentedStep = step.id
+                bubble = panel
+                placeWindows()
+                panel.orderFrontRegardless()
+            }
             let reviews = Dictionary(uniqueKeysWithValues: model.reviews.map { ($0.id, $0.updatedAt) })
             model.acceptingReviews.formIntersection(reviews.keys)
             model.failedReviews = model.failedReviews.filter { reviews[$0.key] == $0.value }
-            model.connected = true
             syncNotes()
             updateHeld()
-            if let selected = model.selected, let fresh = tickets.first(where: { $0.id == selected.id }), fresh != selected {
-                select(fresh)
+            if let selected = model.selected {
+                if let fresh = tickets.first(where: { $0.id == selected.id }) {
+                    if fresh != selected { select(fresh) }
+                } else { closeDetail() }
             }
             showNextNotice()
         } catch {
@@ -293,16 +372,20 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func placeWindows() {
-        let pointer = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
+        let screens = NSScreen.screens
+        let anchor = model.showsCompanion && companion?.isVisible == true ? companion?.screen
+            : panelWindow?.isVisible == true ? panelWindow?.screen : nil
+        guard let screen = anchor.flatMap({ screens.contains($0) ? $0 : nil })
+                ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let frame = screen.visibleFrame
-        companion?.setFrameOrigin(NSPoint(x: frame.maxX - 104, y: frame.minY + 18))
+        let layout = PanelLayout(desktop: frame, showsCompanion: model.showsCompanion, contentHeight: panelContentHeight)
+        companion?.setFrameOrigin(layout.companion)
         if let detailWindow {
             detailWindow.setFrameOrigin(NSPoint(x: frame.maxX - detailWindow.frame.width - 26,
                 y: max(frame.minY + 10, frame.minY + min(108, frame.height - detailWindow.frame.height - 10))))
         }
-        bubble?.setFrameOrigin(NSPoint(x: frame.maxX - 366, y: frame.minY + 104))
-        panelWindow?.setFrameOrigin(NSPoint(x: frame.maxX - 396, y: max(frame.minY + 10, min(frame.minY + 96, frame.maxY - 590))))
+        if let bubble { bubble.setFrameOrigin(layout.notice(size: bubble.frame.size, panelOpen: model.panelOpen)) }
+        if let panelWindow, panelWindow.frame != layout.panel { panelWindow.setFrame(layout.panel, display: true) }
         placeNotes()
     }
 
@@ -311,9 +394,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rows = max(1, Int((desktop.height - 62 + 8) / (TicketNoteView.height + 8)))
         let column = index / rows
         let row = index % rows
-        return NSPoint(x: max(desktop.minX + 16, desktop.maxX - TicketNoteView.width - 24
-                              - CGFloat(column) * (TicketNoteView.width + 8)),
-                       y: max(desktop.minY + 16, desktop.maxY - TicketNoteView.height - 34
+        return NSPoint(x: max(desktop.minX + 16, desktop.minX + 50
+                              + CGFloat(column) * (TicketNoteView.width + 8)),
+                       y: max(desktop.minY + 16, desktop.maxY - TicketNoteView.height - 100
                               - CGFloat(row) * (TicketNoteView.height + 8)))
     }
 
@@ -333,7 +416,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func placeNotes() {
-        for (index, ticket) in model.attention.enumerated() {
+        for (index, ticket) in model.notes.enumerated() {
             guard let panel = noteWindows[ticket.id], let origin = noteOrigin(ticket.id, index: index),
                   panel.frame.origin != origin else { continue }
             panel.setFrameOrigin(origin)
@@ -347,18 +430,18 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func syncNotes() {
-        let current = Set(model.attention.map(\.id))
+        let current = Set(model.notes.map(\.id))
         for id in noteWindows.keys.filter({ !current.contains($0) }) {
             noteWindows.removeValue(forKey: id)?.close()
         }
-        guard model.showsNotes else {
+        guard model.showsNotes, !model.quiet else {
             for panel in noteWindows.values { panel.orderOut(nil) }
             return
         }
         let level: NSWindow.Level = model.quiet
             ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
             : .floating
-        for (index, ticket) in model.attention.enumerated() {
+        for (index, ticket) in model.notes.enumerated() {
             let panel: NSPanel
             if let existing = noteWindows[ticket.id] {
                 panel = existing
@@ -380,7 +463,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if !model.quiet {
             // A new note already shows a new request. A reminder means the note went unnoticed, so it keeps its bubble.
-            for ticket in model.attention where !reminders.contains(ticket.id) {
+            for ticket in model.notes where !reminders.contains(ticket.id) {
                 pending.removeValue(forKey: ticket.id)
                 if presented?.id == ticket.id && !presentedReminder { clearNotice() }
             }
@@ -432,7 +515,15 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func holdStep(_ ticket: Ticket) {
         guard let step = ticket.step, model.holdingSteps.insert(step.id).inserted else { return }
         Task {
-            try? await client.holdStep(ticket, step: step)
+            do {
+                try await client.holdStep(ticket, step: step)
+                model.holdFailed = false
+            } catch {
+                model.holdFailed = true
+                model.holdingSteps.remove(step.id)
+                previousSteps?.remove(step.id)
+                if !model.quiet && !model.panelOpen { togglePanel() }
+            }
             await refresh()
         }
     }
@@ -440,7 +531,8 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func holdMatterStep(_ matter: WatchedMatter) {
         guard let step = matter.step, model.holdingSteps.insert(step.id).inserted else { return }
         Task {
-            try? await client.holdStep(step)
+            do { try await client.holdStep(step) }
+            catch { model.holdingSteps.remove(step.id); model.holdFailed = true }
             await refresh()
         }
     }
@@ -449,8 +541,17 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func presentStep(_ ticket: Ticket) {
         guard let step = ticket.step else { return }
         present(step: step.id, StepNoticeView(title: ticket.title, quote: step.quote, action: "我让 Codex 接着做：\(step.text)",
-            dueAt: step.dueAt, hold: { [weak self] in self?.holdStep(ticket); self?.clearNotice() },
+            dueAt: step.visibleAt == nil ? Date().addingTimeInterval(step.dueAt.timeIntervalSince(step.proposedAt ?? .now)) : step.dueAt, ticket: ticket, hold: { [weak self] in self?.holdStep(ticket); self?.clearNotice() },
             open: { [weak self] in self?.open(ticket) }, dismiss: { [weak self] in self?.clearNotice() }))
+        if !model.quiet, presentedStep == step.id, bubble?.isVisible == true {
+            Task {
+                do { try await client.visibleStep(ticket, step: step) }
+                catch {
+                    previousSteps?.remove(step.id)
+                    if presentedStep == step.id { clearNotice() }
+                }
+            }
+        }
     }
 
     private func presentMatterStep(_ matter: WatchedMatter) {
@@ -458,7 +559,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         present(step: step.id, StepNoticeView(title: matter.title, quote: step.quote,
             action: "我在你的 Codex 会话「\(step.chat)」里接着做：\(step.text)", dueAt: step.dueAt,
             hold: { [weak self] in self?.holdMatterStep(matter); self?.clearNotice() },
-            open: { [weak self] in self?.togglePanel() }, dismiss: { [weak self] in self?.clearNotice() }))
+            open: { [weak self] in if self?.model.panelOpen == false { self?.togglePanel() } }, dismiss: { [weak self] in self?.clearNotice() }))
     }
 
     private func present(step id: String, _ notice: StepNoticeView) {
@@ -511,8 +612,9 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func open(_ ticket: Ticket) {
-        panelWindow?.orderOut(nil)
-        model.panelOpen = false
+        model.picked[ticket.id] = ticket.updatedAt
+        syncNotes()
+        closePanel(immediate: true)
         clearNotice()
         select(ticket)
         if detailWindow == nil {
@@ -541,7 +643,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updateHeld() {
-        model.heldTickets = model.quiet ? pending.values.sorted { $0.updatedAt > $1.updatedAt } : []
+        model.heldTickets = model.quiet ? model.feed.tickets.filter { pending[$0.id] != nil || $0.step != nil }.sorted { $0.updatedAt > $1.updatedAt } : []
     }
 
     private func select(_ ticket: Ticket) {
@@ -563,9 +665,16 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func toggleQuiet() {
-        model.quiet.toggle()
+        let quiet = !model.quiet
+        applyQuiet(quiet)
+        Task { do { try await client.setQuiet(quiet) } catch { NSSound.beep() } }
+    }
+
+    private func applyQuiet(_ quiet: Bool) {
+        model.quiet = quiet
         UserDefaults.standard.set(model.quiet, forKey: "quiet")
         if model.quiet {
+            previousSteps = []
             if let presented { pending[presented.id] = presented; if presentedReminder { reminders.insert(presented.id) } }
             clearNotice()
         }
@@ -588,6 +697,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             companion?.orderFrontRegardless()
         } else {
             companion?.orderOut(nil)
+            placeWindows()
         }
     }
 
@@ -606,14 +716,18 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         bubble = nil
         presented = nil
+        isSuggestion = false
         presentedStep = nil
         presentedReminder = false
     }
 
     private func showNextNotice() {
-        guard model.connected, !model.quiet, detailWindow?.isVisible != true, panelWindow?.isVisible != true, presented == nil,
-              presentedStep == nil,
-              let ticket = pending.values.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
+        guard model.connected, !model.quiet, detailWindow?.isVisible != true,
+              presented == nil, presentedStep == nil else { return }
+        let eligible = pending.values.filter { ticket in
+            panelWindow?.isVisible != true || ticket.needsYou || reminders.contains(ticket.id)
+        }
+        guard let ticket = eligible.max(by: { $0.updatedAt < $1.updatedAt }) else { return }
         pending.removeValue(forKey: ticket.id)
         let reminder = reminders.remove(ticket.id) != nil
         let view = NSHostingView(rootView: NoticeView(ticket: ticket, reminder: reminder, at: .now, open: { [weak self] in
@@ -630,7 +744,7 @@ final class MateApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         placeWindows()
         panel.orderFrontRegardless()
         // A reminder needs the person and waits until dismissed or opened.
-        if reminder { return }
+        if reminder || ticket.needsYou { return }
         dismissNotice = Task { [weak self] in
             try? await Task.sleep(for: .seconds(NoticeView.life))
             if !Task.isCancelled { self?.clearNotice() }

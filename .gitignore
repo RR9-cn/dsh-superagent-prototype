@@ -4,3 +4,4 @@ lib/
 .env
 coverage/
 .DS_Store
+desktop/mate/.build/

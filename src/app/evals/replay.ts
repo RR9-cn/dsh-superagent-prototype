@@ -19,6 +19,7 @@ import type { IntakeReview } from '../intake-review.ts'
 import { routeIntake } from '../intake-route.ts'
 import { attribution, workChats, type RecentChat } from '../attribution.ts'
 import { candidateCard, candidateTrigger } from '../links.ts'
+import { following, relatedAfterDispatch, observeTurn } from '../matter-return.ts'
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
 import { followWork, forwardTo, type FollowDecision, type FollowInput } from '../work-followup.ts'
@@ -45,7 +46,9 @@ export type ReplayEvent = { at: string } & (
   | { type: 'error'; message: string })
 
 export interface WorkSnapshot { kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string }
-export interface ReplayOutcome { events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string }
+export interface ReplayOutcome {
+  timeline?: {at:string;matterId:string;ticketId:string;question?:string;following:boolean;progress:string}[]
+  events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string }
 
 export interface ReplayHost {
   sandboxRoot: string
@@ -62,7 +65,8 @@ const iso = (time: number) => new Date(time).toISOString()
 
 export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<ReplayOutcome> {
   const directory = mkdtempSync(join(host.sandboxRoot, 'sandbox-'))
-  const store = new Store(join(directory, 'state.sqlite'))
+  const store = new Store(join(directory, 'state.sqlite'),undefined,kase.signals.some(s=>s.kind==='codex' && s.role==='dsh'))
+  const timeline:NonNullable<ReplayOutcome['timeline']>=[]
   const events: ReplayEvent[] = []
   let calls = 0
   const dingtalk = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk')
@@ -101,6 +105,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     }
 
     let engine!: Engine
+    const delivering = new Set<string>()
     const executor = {
       start(ticket: Ticket, assignment: Assignment) {
         const existing = ticket.codexTarget?.threadId
@@ -110,12 +115,19 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         later.push(() => { engine.assignmentStarted(ticket.id, assignment.id) })
       },
       deliver(ticket: Ticket, assignment: Assignment) {
-        const texts = ticket.inputs.filter(input => ticket.undelivered.includes(input.id))
-          .map(input => input.kind === 'note' || input.kind === 'text' ? input.text : input.kind === 'trigger' ? store.triggers.get(input.triggerId)?.text ?? '' : input.kind)
-        if (!texts.length) return
-        log({ type: 'codex_send', target: boundChat.get(ticket.id) ?? `ticket:${ticket.id}`, ticketId: ticket.id, text: texts.join('\n---\n').slice(0, 2000) })
-        const ids = [...ticket.undelivered]
-        later.push(() => { engine.inputsDelivered(ticket.id, assignment.id, ids) })
+        // Match the executor's coalescing. Read committed inputs once after
+        // the whole attach transaction, including any rollback, has finished.
+        if (delivering.has(ticket.id)) return
+        delivering.add(ticket.id)
+        later.push(() => {
+          delivering.delete(ticket.id)
+          const current = store.tickets.get(ticket.id)
+          if (!current || current.ended || !current.undelivered.length) return
+          const texts = current.inputs.filter(input => current.undelivered.includes(input.id))
+            .map(input => input.kind === 'note' || input.kind === 'text' ? input.text : input.kind === 'trigger' ? store.triggers.get(input.triggerId)?.text ?? '' : input.kind)
+          log({ type: 'codex_send', target: boundChat.get(ticket.id) ?? `ticket:${ticket.id}`, ticketId: ticket.id, text: texts.join('\n---\n').slice(0, 2000) })
+          engine.inputsDelivered(ticket.id, assignment.id, current.undelivered)
+        })
       },
       stop() {},
     }
@@ -124,12 +136,13 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       assessor: { request: (candidate: Candidate) => effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) },
       assessOnIntake: trigger => trigger.source !== 'dingtalk' || !!trigger.addressed,
       requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
-      prepareTicket: (ticket, outcome) => ({ ...ticket, executionTarget: 'codex', ...(outcome.codexTarget ? { codexTarget: outcome.codexTarget } : {}) }),
+      prepareTicket: (ticket, outcome) => ({ ...ticket, ...(store.matterMode ? {matterId:store.prepareMatter(ticket)} : {}), executionTarget: 'codex', ...(outcome.codexTarget ? { codexTarget: outcome.codexTarget } : {}) }),
       now: () => iso(clock),
       emit: event => {
         if (event.type !== 'ticket.created') return
         const ticket = store.tickets.get(event.data.ticketId)
         const origin = ticket && dingTalkMeta(store.triggers.get(ticket.origin.triggerId)?.meta)
+        if (ticket?.matterId) new MatterMemory(store).syncTicket(ticket)
         if (ticket) log({ type: 'ticket', ticketId: ticket.id, title: ticket.title, ...(origin ? { messageId: origin.messageId } : {}),
           ...(ticket.codexTarget?.threadId ? { existingChat: ticket.codexTarget.threadId } : {}) })
       } })
@@ -164,14 +177,14 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const turnsFor = async (chat: { threadId: string }) => turnsOf(chat.threadId)
     const propose = workSteps({ store, effects, now: () => clock, authorized: () => true, paused: () => false, turns: turnsFor,
       engine: { note: (ticketId, text) => engine.note(ticketId, text) },
-      send: async (chat, prompt) => { log({ type: 'codex_send', target: chat.threadId, text: prompt.slice(0, 2000) }); return 'sent' },
+
       announce: step => log({ type: 'step', workId: step.workId, kind: step.kind, id: step.id, text: step.step,
         evidence: step.evidence.map(item => item.id), ...(step.chat ? { chat: step.chat.threadId } : {}) }) })
     const activities = (): CodexActivity[] => [...new Set(codex.filter(turn => turn.role === 'operator' && Date.parse(turn.at) <= clock).map(turn => turn.threadId))]
       .map(threadId => { const turn = codex.find(item => item.threadId === threadId)!
         return { threadId, workspace: turn.workspace, title: threadId.slice(0, 8), state: 'finished' as const, at: turn.at } })
     followWork({ store, effects, now: () => clock, authorized: () => true, paused: () => false, propose, turns: turnsFor,
-      forward: (ticket, ids) => { const sent = forwardTo(engine)(ticket, ids); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
+      forward: (ticket, ids, contextOnly) => { const sent = forwardTo(engine)(ticket, ids, contextOnly); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
       ticketChat: ticket => (threadId => threadId ? { threadId, workspace: codex.find(turn => turn.threadId === threadId)?.workspace ?? '' } : undefined)(boundChat.get(ticket.id)),
       operatorActive: ticket => operatorActiveIn(boundChat.get(ticket.id)),
       activities: async () => activities(),
@@ -201,6 +214,21 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
             : { state: 'review', question: null, summary: (turn.final ?? 'Codex 本轮结束。').slice(0, 1500) }
           try { engine.report(ticketId, report) } catch (error) { log({ type: 'error', message: String(error).slice(0, 300) }) }
         }
+      }
+      for (const [ticketId,thread] of boundChat) {
+        const ticket=store.tickets.get(ticketId)
+        if (!ticket?.matterId || ticket.ended) continue
+        const turns=turnsOf(thread)
+        const dispatch=turns.findLast(t=>t.by==='dsh' && t.status==='completed')
+        if (!dispatch) continue
+        const request=store.triggers.get(ticket.origin.triggerId)?.text??''
+        for (const turn of relatedAfterDispatch(turns,ticket,request,dispatch.id,Date.parse(ticket.createdAt)))
+          observeTurn(store,ticket,thread,turn)
+        const progress=matters.list(true).find(m=>m.id===ticket.matterId)?.progress??''
+        const snapshot={matterId:ticket.matterId,ticketId,question:ticket.attention?.question,following:following(store,ticket),progress}
+        const previous=timeline.findLast(t=>t.ticketId===ticketId)
+        if (!previous || previous.progress!==progress || previous.question!==snapshot.question || previous.following!==snapshot.following)
+          timeline.push({at:iso(clock),...snapshot})
       }
       // Steps end by being sent, held or dropped; record how, once.
       for (const name of store.keys(workStep)) {
@@ -244,13 +272,13 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           .flatMap(id => (meta => meta ? [meta.messageId] : [])(dingTalkMeta(store.triggers.get(id)?.meta))).concat(attributed(ticket.id)),
         chats: [...new Set([...(boundChat.get(ticket.id) ? [boundChat.get(ticket.id)!] : []), ...picked(ticket.id)])],
         ...(ticket.ended ? { ended: ticket.ended.outcome } : {}) })),
-      ...matters.list(true).map(matter => ({ kind: 'matter' as const, id: matter.id, title: matter.title,
+      ...matters.list(true).filter(matter=>!store.matterMode || !matter.ticketId).map(matter => ({ kind: 'matter' as const, id: matter.id, title: matter.title,
         messages: [...new Set([...matter.sources.filter(source => source.source === 'DingTalk').map(source => source.reference), ...attributed(matter.id), ...filed(matter.id)])],
         chats: picked(matter.id),
         ...(matter.ticketId ? { ended: `ticket:${matter.ticketId}` } : matter.closed ? { ended: 'closed' } : {}) })),
     ]
     await effects.drain()
-    return { events, works, calls }
+    return { events, works, calls, timeline }
   } catch (error) {
     return { events, works: [], calls, error: error instanceof Error ? error.message : String(error) }
   } finally {

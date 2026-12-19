@@ -49,6 +49,38 @@ Codex results require a correlated turn and a structured completion report with 
 
 The DingTalk listener sends group messages, incoming direct messages, operator self-chat messages, and verified mentions through the same intake. Direct messages the operator sends to other people go through intake too. Once DSH knows the operator's self-chat and sender ID, their card, and their entry in another message's batch, carry `operator_wrote_to_someone_else`, so the evaluation keeps them as a matter or ignores them and never takes them as a request. They also count as evidence for an open ticket's conversation. An unaddressed group message is evaluated using the configured admission policy. A verified mention can strengthen the same message's admission even if the group copy arrived first.
 
+## Local message collection
+
+The **Collection** tab reads the local SQLite index. DingTalk uses the existing authenticated listener and personal history command. Codex uses the existing workspace allowlist and original local rollouts. SuperAgent state changes are indexed as references in the owning SQLite transaction. Collection continues when processing is paused. By default the index is diagnostic. The opt-in DingTalk formal consumers use the authorized index as evidence for existing business paths. Set `collectionEnabled: false` in the plugin configuration to turn off the index and its reads at the next plugin load.
+
+### Optional Jenkins test instance
+
+Jenkins collection is disabled by default. This example leaves the test instance disabled.
+
+```yaml
+jenkins:
+  instances:
+    - id: acktest
+      name: 测试环境
+      environment: test
+      url: http://ci-acktest.fshows.com:8888/jenkins/
+      allowHttp: true
+      enabled: false
+      discovery: local-repositories
+```
+
+While disabled, scheduled and manual collection skip repository discovery, credentials, and network access. The test instance uses `DSH_COLLECTION_JENKINS_ACKTEST_USER` and `DSH_COLLECTION_JENKINS_ACKTEST_TOKEN` from the host's managed secrets. The dedicated account needs read access to the Job configuration, build projection, and console evidence. HTTP is permitted only for the exact test URL above with `allowHttp: true`. Basic credentials and build data travel without encryption on that HTTP connection. The adapter rejects redirects. Production is outside the current instance configuration. Existing opt-in `jenkinsCollection` configurations retain their separate HTTPS-only connection and legacy secrets.
+
+Discovery reads Git origin metadata under configured `codexProjectPaths`. Without those paths it uses `~/coding` and `~/.codex/worktrees`. It queries only candidate Job paths from company Codeup repositories, gives the seven verified Storemate names priority, and requires matching GitSCM. Other same-name bindings and Codeup aliases require a locally available commit witness. Git checks never fetch missing objects. A removed local repository, SCM mismatch, or denied Job is hidden after the next scope check. Cached Job grants expire after five minutes and are re-established after a restart.
+
+At most five candidates are checked per pull. Each bootstrap starts with the latest 20 builds per Job. Running builds are checked at 30-second intervals when scheduled, and idle Jobs are checked every two minutes. Live metadata is checked before background evidence.
+
+All Jobs on the test instance share a persistent 30-second background admission budget. A window admits up to two history pages, two completed-build evidence tasks, and one running-build console task. That bounds the optional requests to ten, including tail retries and changeset requests. Jobs rotate through the budget. Manual pulls and restarts reuse the existing budget, and queued work resumes in later windows. Bootstrap projections and live metadata checks use the normal polling limits. A large console may require a bounded tail request. Available evidence is stored as selected fields and offsets. Raw configuration, consoles, change messages and paths are discarded. Job parameter values are requested only when the configuration exposes a single recognized `BRANCH` definition.
+
+The collection surface charts checked periods and known gaps. Earlier history, unreturned source records, and intervals without evidence remain unknown. No attachment downloads are made. Historic records and cursors stay in the local state database when collection is turned off.
+
+Codex delegation evidence is enabled with Codex collection. The collector indexes new evidence alongside messages and fills the last seven days in idle slices using a separate cursor. Set `DSH_COLLECTION_CODEX_DELEGATIONS=0` in the host environment before startup to stop evidence collection and hide the panel entry. The stored evidence remains available for reuse when the feature is re-enabled.
+
 ## Draft tickets
 
 A DingTalk message that aligns a future task without asking SuperAgent to start it, such as a question, scope, plan, owner or decision, becomes part of a draft ticket. The main Session appends it to the related open matter listed on the candidate card, or starts a new one, and records only decisions and questions the message states. A draft never runs or sends anything; it appears under 在留意的事 in Mate. When an explicit request starts it, the new Ticket carries the draft's background to Codex as a note marked as reference, and the draft is bound to that Ticket. A manual routing decision stays on the Eval page and no longer counts as a system problem.
@@ -208,6 +240,9 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | Request | Answer |
 | --- | --- |
 | `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` with local repository and Feishu details once setup resolves them; the DingTalk listener state under `dingTalk.listener`; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
+| `GET collection?source=&offset=` | Coverage, collection health, record counts and a page of source logs |
+| `GET collection/records` | Current record versions by occurrence time. Optional filters are `source`, `group` (conversation, thread or job), `work`, `build`, `from`, `to`, `offset` and `limit`. Times are Unix milliseconds. Pass `after` to read added versions by local sequence |
+| `POST collection/check`, `POST collection/readback` | Accept an optional `source` in a JSON object. Run independent connection checks or source scans and return updated status |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
@@ -302,3 +337,20 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. |
+
+### Follow-up consumption diagnostics
+
+Set `followConsumerEnabled: true` in the local DSH machine configuration to enable the DingTalk shadow consumer (default false). Set `followConsumerPush: false` to exercise restart and minute polling without commit notifications (default true). Requires enabled DingTalk collection and existing direct Codex configuration. Diagnostics appear under Collection and do not execute judgments or actions.
+
+### Optional DeepSeek account fallback for isolated reviews
+
+The default is off. To opt in for a desktop state directory, create a private file named `review-account-fallback` directly under that directory with the single line `inferoute-timeout`. Remove it to disable future switches. This permits the same review input to be sent to the signed-in DSH DeepSeek account (`deepseek-account/deepseek-flash`) when the primary inferoute request reports a structured TIMEOUT. This applies to isolated intake, follow-up, acceptance and matter reviews, including replays using those methods. It does not change the main session or the global model, and does not requeue past decisions. The original result tool loses its submission binding before a fresh isolated session starts. Only one fallback is attempted per review, within the original deadline. Rate limits and permission failures do not trigger a switch. If the fallback also fails, the normal unavailable or retry handling applies.
+
+
+### DingTalk formal collection modes
+
+The default is `legacy` for both `discoveryMode` and `followMode`. `shadow` records diagnostics without replacing business decisions. `live` selects the collection-backed consumer. The existing `followConsumerEnabled` and `followConsumerPush` remain compatible.
+
+For a staged rollout select `followMode: live` with optional `followLiveWorkIds` (work IDs), and then `discoveryMode: live` with optional `discoveryLiveConversations` (native DingTalk conversation IDs on the configured connection). An empty list selects the entire configured connection or eligible work set. `discoveryMatterEnabled` is independently false by default. It enables ordinary group review and source-backed independent matter creation in the selected discovery scope when both formal consumers are live. Work in a selected conversation follows all its authorized conversations through the formal follow consumer to avoid concurrent legacy decisions. Discovered matters may record evidence and progress but require an explicit handoff to execute. Explicit controls continue to use authenticated real-time handling.
+
+Switching back to legacy retains the formal ledger for diagnostics and reconciles positively admitted discovery inputs against the current authorized source before passing them to the old intake. Unverified inputs remain visible for reconciliation. Do not enable live in a production profile until its model route, batch checkpoints, rollback and permission transitions have been validated in isolation and with natural messages.

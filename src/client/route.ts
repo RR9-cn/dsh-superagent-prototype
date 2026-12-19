@@ -4,16 +4,16 @@ import type { SetupPlace } from '../setup.ts'
 import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
 import type { T } from './text.ts'
 
-export const TABS = ['overview', 'messages', 'execution', 'replay', 'settings'] as const
+export const TABS = ['overview', 'execution', 'messages', 'collection', 'replay', 'settings'] as const
 export type Tab = typeof TABS[number]
-export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'connections', 'prompts', 'deployment'] as const
+export const SETTINGS_GROUPS = ['general', 'source', 'eval', 'execution', 'connections', 'prompts', 'deployment'] as const
 export type SettingsGroup = typeof SETTINGS_GROUPS[number]
-export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
+export type Route = { page: 'overview' | 'source' | 'collection'; id?: undefined; query?: undefined }
   | { page: 'messages'; id?: undefined; query?: { result?: MessageResult } }
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
   | { page: 'trigger'; id: string; query?: { trigger?: string } }
   | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h' } }
-  | { page: 'execution'; id?: undefined; query?: { filter?: WorkGroup } }
+  | { page: 'execution'; id?: undefined; query?: { filter?: WorkGroup; tracking?:string;today?: string; q?: string } }
   | { page: 'execution'; id: string; query?: undefined }
   | { page: 'replay'; id?: string | undefined; query?: { run?: string } }
   | { page: 'settings'; id?: undefined; query: { group: SettingsGroup; source?: string; version?: string } }
@@ -39,15 +39,15 @@ export function parseRoute(value: unknown): Route | undefined {
   const text = (name: string) => typeof query?.[name] === 'string' ? query[name] as string : undefined
   const record = typeof id === 'string' && id ? id : undefined
   switch (page) {
-    case 'overview': case 'source': return { page }
+    case 'overview': case 'source': case 'collection': return { page }
     case 'messages': return { page, query: compact({ result: pick(MESSAGE_RESULTS, query?.result) }) }
     case 'trigger': return record ? { page, id: record, query: compact({ trigger: text('trigger') }) }
       : { page, query: compact({ filter: pick(THREAD_FILTERS, query?.filter) }) }
     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
       window: query?.window === '24h' ? '24h' as const : undefined }) }
-    case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(WORK_GROUPS, query?.filter) }) }
+    case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(WORK_GROUPS, query?.filter), tracking:text('tracking'),today:text('today'), q:text('q') }) }
     case 'replay': return record ? { page, id: record } : { page, query: compact({ run: text('run') }) }
-    case 'settings': return { page, query: { group: pick(SETTINGS_GROUPS, query?.group) ?? 'source',
+    case 'settings': return { page, query: { group: pick(SETTINGS_GROUPS, query?.group) ?? (text('source') ? 'source' : text('version') ? 'eval' : 'general'),
       ...compact({ source: text('source'), version: text('version') }) } }
     default: return undefined
   }
@@ -56,7 +56,7 @@ export function parseRoute(value: unknown): Route | undefined {
 const ROUTE_KEY = 'dsh-superagent/route'
 export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined }
 export const lastSettingsGroup = ({ route, group }: Location): SettingsGroup => route.page === 'settings' ? route.query.group
-  : group ?? 'source'
+  : group ?? 'general'
 export function initialLocation(): Location {
   try {
     const stored = JSON.parse(sessionStorage.getItem(ROUTE_KEY) ?? 'null') as { route?: unknown; stack?: unknown; group?: unknown } | null

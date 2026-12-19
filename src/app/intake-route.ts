@@ -36,6 +36,7 @@ export interface IntakeRouteHost {
   signal: AbortSignal
   /** False once the evaluation ended, DSH paused or is closing; the route is then dropped. */
   live(): boolean
+  strictAttribution?: boolean
   now(): number
 }
 export interface IntakeRouted { messageId: string; route: string; judged: string; ticketId?: string; matterId?: string; reason?: string
@@ -63,7 +64,9 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   const meta = dingTalkMeta(trigger.meta)
   if (!meta || !host.live()) return undefined
   const chats = await host.chats().catch(() => [])
-  const placed = attribute(host.store, trigger, chats, host.now())
+  const found = attribute(host.store, trigger, chats, host.now())
+  const placed = host.strictAttribution && found.via==='conversation' && found.work
+    ? { candidates: [found.work,...found.candidates] } : found
   host.engine.candidateDelivered(evalId)
   const { next_action: _mainSessionInstructions, ...evidence } = card
   const input = { candidate: { ...evidence, attribution: attributionCard(placed, chats) }, workspaces: null }

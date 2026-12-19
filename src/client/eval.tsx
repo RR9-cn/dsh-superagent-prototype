@@ -192,11 +192,10 @@ function PolicyBlock() {
 function EvalBlock() {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.eval
-  const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds), stepCountdownSeconds: String(block.value.stepCountdownSeconds),
-    followDailySteps: String(block.value.followDailySteps), followDailyJudgments: String(block.value.followDailyJudgments) }
-  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds),
-    stepCountdownSeconds: numberOf(value.stepCountdownSeconds), followDailySteps: numberOf(value.followDailySteps),
-    followDailyJudgments: numberOf(value.followDailyJudgments) }))
+  const saved = { mode: block.value.mode, timeoutSeconds: String(block.value.timeoutSeconds) }
+  const draft = useBlockDraft('eval', saved, block.revision, value => ({
+    ...block.value, mode: value.mode, timeoutSeconds: numberOf(value.timeoutSeconds),
+  }), 'eval/mode')
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
@@ -212,6 +211,24 @@ function EvalBlock() {
           onChange={event => edit({ timeoutSeconds: event.target.value })} />
       </Field>
       <Section title={t('assessorModel')}><p className="dt-hint">{t('assessorModelHint')}</p></Section>
+    </Fields>
+    <SaveBar {...draft} onDiscard={draft.discard} />
+  </form>
+}
+
+// Independent drafts share the server's Eval revision and preserve the other group's saved fields.
+export function FollowSettings() {
+  const { t } = usePanel()
+  const block = useSettings().settings.blocks.eval
+  const saved = { stepCountdownSeconds: String(block.value.stepCountdownSeconds),
+    followDailySteps: String(block.value.followDailySteps), followDailyJudgments: String(block.value.followDailyJudgments) }
+  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...block.value,
+    stepCountdownSeconds: numberOf(value.stepCountdownSeconds), followDailySteps: numberOf(value.followDailySteps),
+    followDailyJudgments: numberOf(value.followDailyJudgments) }), 'eval/follow')
+  const value = draft.value
+  const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
+  return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
+    <Fields disabled={draft.busy}>
       <Section title={t('followSettings')} hint={t('followSettingsHint')}>
         <Field label={t('stepCountdown')} hint={t('stepCountdownHint')}>
           <Input type="number" min={LIMITS.stepCountdownSeconds.min} max={LIMITS.stepCountdownSeconds.max} required value={value.stepCountdownSeconds}

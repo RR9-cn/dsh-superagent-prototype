@@ -51,6 +51,7 @@ export function MessagesPage({ result }: { result: MessageResult }) {
   const { data, error } = usePoll(() => call('GET messages', { query: { result, limit } }), [result, limit])
   const show = (value: MessageResult) => { setLimit(50); navigate({ page: 'messages', query: value === 'all' ? {} : { result: value } }, true) }
   return <>
+    <h1 className="dt-page-heading">{t("tab.messages")}</h1>
     <MessagePages current="messages" />
     <Hint>{t('messages.intro')}{data?.since && <> {t('messages.window')} <When at={data.since} /></>}</Hint>
     {data && data.counts.filtered > 0 && result !== 'filtered' && <p className="dt-banner">
@@ -62,7 +63,7 @@ export function MessagesPage({ result }: { result: MessageResult }) {
         onClick={() => show(value)}>{t(value === 'all' ? 'messages.all' : `messages.result.${value}`)}{data ? ` ${data.counts[value]}` : ''}</Pill>)}
     </div>
     <LoadState error={error} loading={!data} />
-    {data && (data.items.length ? <ul className="dt-list">{data.items.map(item => <MessageLine key={item.id} item={item} />)}</ul> : <Hint>{t('none')}</Hint>)}
+    {data && (data.items.length ? <ul className="dt-list dt-message-stream">{data.items.map(item => <MessageLine key={item.id} item={item} />)}</ul> : <Hint>{t('none')}</Hint>)}
     {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 50)} />}
   </>
 }

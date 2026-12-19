@@ -9,11 +9,19 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
     let stage: Stage
+    let matterId: String?
+    let matterTitle: String?
+    let matterProgress: String?
+    let mine: Bool?
+    let paused: Bool?
     let action: String?
     let executionTarget: String?
     let source: String
     /// What its Mandate allows, and whether the request was explicit or inferred. An older DSH sends neither.
     let scope: String?
+    let policyVersion: String?
+    let ruleNames: [String]?
+    let initiative: String?
     let strength: String?
     let codexThreadId: String?
     let updatedAt: Date
@@ -30,6 +38,9 @@ struct Ticket: Decodable, Identifiable, Equatable {
     let step: Step?
 
     struct Step: Decodable, Equatable {
+        let preference: String?
+        let proposedAt: Date?
+        let visibleAt: Date?
         let id: String
         let text: String
         /// What was said that unlocked it, such as 原会话里对方说「已发布预发」.
@@ -246,6 +257,9 @@ struct Proposal: Decodable, Identifiable, Equatable {
 }
 
 struct TicketFeed: Decodable {
+    var quiet: Bool?
+    var initiative = "announce"
+    let linkedTickets: [Ticket]
     let tickets: [Ticket]
     let results: [Ticket]
     let matters: [WatchedMatter]
@@ -258,6 +272,7 @@ struct TicketFeed: Decodable {
 
     init(tickets: [Ticket], results: [Ticket], matters: [WatchedMatter], mattersMore: Int, staleMatters: [WatchedMatter],
          staleCount: Int, proposals: [Proposal]) {
+        self.linkedTickets = []
         self.tickets = tickets
         self.results = results
         self.matters = matters
@@ -267,10 +282,16 @@ struct TicketFeed: Decodable {
         self.proposals = proposals
     }
 
-    private enum CodingKeys: String, CodingKey { case tickets, results, matters, mattersMore, staleMatters, staleCount, proposals }
-    /// An older DSH sends only tickets and results.
+    private enum CodingKeys: String, CodingKey { case version, quiet, initiative, linkedTickets, tickets, results, matters, mattersMore, staleMatters, staleCount, proposals }
+    /// Require a matching matter protocol before exposing any actions.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard try container.decode(Int.self, forKey: .version) == 1 else {
+            throw DecodingError.dataCorruptedError(forKey: .version, in: container, debugDescription: "事项协议版本不匹配，请更新 Mate 和插件。")
+        }
+        quiet = try container.decodeIfPresent(Bool.self, forKey: .quiet)
+        initiative = try container.decodeIfPresent(String.self, forKey: .initiative) ?? "announce"
+        linkedTickets = try container.decode([Ticket].self, forKey: .linkedTickets)
         tickets = try container.decode([Ticket].self, forKey: .tickets)
         results = try container.decode([Ticket].self, forKey: .results)
         matters = try container.decodeIfPresent([WatchedMatter].self, forKey: .matters) ?? []
@@ -331,6 +352,36 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
+    struct Change: Decodable { let changed: Bool }
+    func setQuiet(_ quiet: Bool) async throws {
+        let _: Change = try await send("mate/quiet", body: JSONEncoder().encode(["quiet":quiet]))
+    }
+    func setLevel(_ level: String) async throws {
+        let _: Change = try await send("mate/initiative", body: JSONEncoder().encode(["level": level]))
+    }
+
+    func approve(_ ticket: Ticket) async throws {
+        guard let step = ticket.step else { throw URLError(.badURL) }
+        let _: Change = try await send("mate/steps/approve", body: JSONEncoder().encode(["workId":ticket.id,"stepId":step.id]))
+    }
+
+    func supplement(_ id: String, text: String) async throws {
+        struct Work: Decodable {
+            struct Aggregate: Decodable { let revision: Int }
+            let aggregate: Aggregate
+        }
+        struct Request: Encodable {
+            let revision: Int
+            let text: String
+            let action = "supplement"
+            let type = "fact"
+        }
+        let key = try ticketPathSegment(id)
+        let work: Work = try await send("works/\(key)")
+        let request = Request(revision: work.aggregate.revision, text: text)
+        let _: Change = try await send("matters/\(key)/change", body: JSONEncoder().encode(request))
+    }
+
     func snapshot() async throws -> TicketFeed { try await send("mate/snapshot") }
 
     func detail(_ id: String) async throws -> TicketDetail {
@@ -359,6 +410,13 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
         let updatedAtMs = Int64((ticket.updatedAt.timeIntervalSince1970 * 1000).rounded())
         let body = try JSONEncoder().encode(["updatedAtMs": updatedAtMs])
         let _: Extended = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/wait-longer", body: body)
+    }
+
+    func visibleStep(_ ticket: Ticket, step: Ticket.Step) async throws {
+        struct Receipt: Decodable { let visible: Bool }
+        let body = try JSONEncoder().encode(["stepId": step.id])
+        let receipt: Receipt = try await send("mate/tickets/\(ticketPathSegment(ticket.id))/visible-step", body: body)
+        guard receipt.visible else { throw URLError(.cannotParseResponse) }
     }
 
     func holdStep(_ ticket: Ticket, step: Ticket.Step) async throws {

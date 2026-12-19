@@ -24,8 +24,10 @@ export interface Work {
   title: string
   /** For a matter started as a ticket, and for a ticket, the ticket it is. */
   ticketId?: string
+  matterId?: string
   conversations: string[]
   messages: string[]
+  references?: {group:string; message:string; ticket?:string}[]
   chats: string[]
   updatedAt: string
   next?: string
@@ -52,7 +54,7 @@ export function tokens(text: string): string[] {
 }
 
 /** Every open piece of work with what already belongs to it. */
-export function openWorks(store: Store, now = Date.now()): Work[] {
+export function openWorks(store: Store, now = Date.now(), follow = false): Work[] {
   const memory = new MatterMemory(store)
   const since = new Date(now - ACTIVE_MS).toISOString()
   const bound = store.db.prepare(BOUND)
@@ -63,21 +65,47 @@ export function openWorks(store: Store, now = Date.now()): Work[] {
     return meta ? [meta] : []
   })
   const picked = (id: string) => (store.get(workChats(id)) ?? []).map(chat => chat.threadId)
-  const tickets = store.tickets.open().filter(ticket => ticket.executionTarget === 'codex').map((ticket: Ticket): Work => {
+  const opened=store.tickets.open()
+  const notes=new Map(memory.list().map(m=>[m.id,m]))
+  const tickets = opened.filter(ticket => ticket.executionTarget === 'codex').map((ticket: Ticket): Work => {
     const own = [ticket.origin.triggerId, ...ticket.origin.triggerIds, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])]
       .flatMap(id => (meta => meta ? [meta] : [])(dingTalkMeta(store.triggers.get(id)?.meta)))
-    const metas = [...own, ...linked(ticket.id)]
+    const prior=ticket.matterId && !opened.some(other=>other.id!==ticket.id && other.matterId===ticket.matterId) ? notes.get(ticket.matterId)?.sources.flatMap(s=>s.source==='DingTalk'?
+      [{conversationId:s.group,messageId:s.reference}]:[])??[] : []
+    const metas = [...own, ...linked(ticket.id), ...prior]
     const thread = (bound.get(ticket.id) as { thread?: unknown } | undefined)?.thread
-    return { kind: 'ticket', id: ticket.id, ticketId: ticket.id, title: ticket.title, updatedAt: ticket.updatedAt,
+    return { kind: 'ticket', id: ticket.id, ticketId: ticket.id, matterId:ticket.matterId, title: ticket.title, updatedAt: ticket.updatedAt,
       conversations: [...new Set(metas.map(meta => meta.conversationId))], messages: [...new Set(metas.map(meta => meta.messageId))],
       chats: [...new Set([...typeof thread === 'string' ? [thread] : [], ...picked(ticket.id)])], next: ticketStage(ticket).stage }
   })
-  const matters = memory.list().filter(matter => !matter.ticketId && !matter.dismissed && matter.action !== 'none' && matter.at >= since)
+  const history = follow && store.matterMode ? store.tickets.list() : []
+  const matters = memory.list().filter(matter => !matter.dismissed && (store.matterMode && follow
+    || !matter.ticketId && matter.action !== 'none' && matter.at >= since))
     .map((matter: Matter): Work => {
       const dingtalk = matter.sources.filter(source => source.source === 'DingTalk')
       const extra = linked(matter.id)
-      return { kind: 'matter', id: matter.id, title: matter.title, updatedAt: matter.at, next: matter.next,
-        conversations: [...new Set([...dingtalk.map(source => source.group), ...extra.map(meta => meta.conversationId)])],
+      // A completed delivery can still be quoted after its ticket leaves the open set.
+      const groups: string[] = []
+      const references: NonNullable<Work['references']> = [
+        ...dingtalk.map(s=>({group:s.group,message:s.reference})),
+        ...extra.map(m=>({group:m.conversationId,message:m.messageId}))
+      ]
+      for (const ticket of history) {
+        if (ticket.matterId !== matter.id) continue
+        for (const channel of ticket.channels) {
+          const group = channel.source === 'dingtalk' && (channel.address as { conversationId?: string })?.conversationId
+          if (group) groups.push(group)
+        }
+        const links = linked(ticket.id)
+        for (const id of [ticket.origin.triggerId, ...ticket.origin.triggerIds, ...ticket.inputs.flatMap(i=>i.kind==='trigger'?[i.triggerId]:[])]) {
+          const meta = dingTalkMeta(store.triggers.get(id)?.meta)
+          if (meta) links.push(meta)
+        }
+        extra.push(...links)
+        references.push(...links.map(m=>({group:m.conversationId,message:m.messageId,ticket:ticket.id})))
+      }
+      return { kind: 'matter', id: matter.id, ...(follow && store.matterMode && {references}), title: matter.title, updatedAt: matter.at, next: matter.next,
+        conversations: [...new Set([...groups, ...dingtalk.map(source => source.group), ...extra.map(meta => meta.conversationId)])],
         messages: [...new Set([...dingtalk.map(source => source.reference), ...extra.map(meta => meta.messageId)])],
         chats: [...new Set(picked(matter.id))] }
     })
@@ -106,24 +134,30 @@ export function attribute(store: Store, trigger: Trigger, chats: readonly Recent
     ({ work, via, detail, ...(chat && !work.chats.includes(chat.threadId) ? { chat } : {}), candidates: works.filter(item => item !== work).slice(0, 5) })
   // A reply to one of its messages.
   const quoted = meta.quotedMessageId ?? meta.replyToMessageId
-  const byQuote = quoted ? works.find(work => work.messages.includes(quoted) && work.conversations.includes(meta.conversationId)) : undefined
+  const matches = quoted ? here.filter(work => work.messages.includes(quoted)) : []
+  if (matches.length > 1) return { candidates: matches }
+  const byQuote = matches[0]
   if (byQuote) return done(byQuote, 'quote', '引用了这件事里的消息')
   // Text the operator carried over from a Codex chat.
   const body = plain(trigger.text)
   const pasted = trigger.actor.id === operator && body.length >= 24
     ? chats.find(chat => chat.turns.some(turn => turn.final && plain(turn.final).includes(body.slice(0, 40)))) : undefined
   if (pasted) {
-    const holder = works.find(work => work.chats.includes(pasted.threadId)) ?? (here.length === 1 ? here[0] : undefined)
+    const holders=works.filter(work=>work.chats.includes(pasted.threadId))
+    if (holders.length>1) return {candidates:holders}
+    const holder = holders[0] ?? (!store.matterMode && here.length === 1 ? here[0] : undefined)
     if (holder) return done(holder, 'pasted', `贴的是 Codex 会话「${pasted.title}」的回复`, pasted)
   }
   // Exactly one open piece of work in this conversation; the operator's self-chat holds many unrelated requests.
-  if (here.length === 1 && meta.conversationId !== selfChat) return done(here[0]!, 'conversation', '同一个会话里只有这一件开着的事')
+  if (!store.matterMode && here.length === 1 && meta.conversationId !== selfChat) return done(here[0]!, 'conversation', '同一个会话里只有这一件开着的事')
   // A name, link or number it shares with a piece of work or its Codex chat.
   const own = tokens(trigger.text)
   if (own.length) {
     const textOf = (work: Work) => work.conversations.flatMap(conversation => work.messages
       .flatMap(id => (found => found ? [found.text] : [])(store.triggers.get(key('dingtalk', conversation, id))))).join('\n')
-    for (const work of here.length ? here : works) {
+    const matched=(here.length?here:works).filter(work=>own.some(token=>tokens(work.title+' '+textOf(work)).includes(token)))
+    if (matched.length>1) return {candidates:matched}
+    for (const work of matched) {
       const shared = own.find(token => tokens(`${work.title}\n${textOf(work)}`).includes(token))
       if (shared) return done(work, 'token', `都提到 ${shared}`)
     }
@@ -157,7 +191,7 @@ export function recordAttribution(store: Pick<Store, 'get' | 'set'>, trigger: Tr
 
 /** What the intake card says about where a message belongs. */
 export function attributionCard(result: AttributionResult, chats: readonly RecentChat[]) {
-  const card = (work: Work) => ({ work_id: work.id, kind: work.kind, title: work.title, ...(work.ticketId ? { ticket_id: work.ticketId } : {}),
+  const card = (work: Work) => ({ work_id: work.id, ...(work.matterId ? {matter_id:work.matterId} : {}), kind: work.kind, title: work.title, ...(work.ticketId ? { ticket_id: work.ticketId } : {}),
     updated_at: work.updatedAt, ...(work.next ? { next: work.next } : {}), codex_chats: work.chats })
   return {
     belongs_to: result.work ? { ...card(result.work), via: result.via, why: result.detail } : null,

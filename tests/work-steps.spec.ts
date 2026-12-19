@@ -54,7 +54,7 @@ function start(options: { active?: () => boolean; turns?: () => ThreadTurn[]; se
   })
   const send = vi.fn(options.send ?? (async () => 'sent' as const))
   const announce = vi.fn<(step: WorkStep) => void>()
-  const propose = workSteps({ store, effects, engine: { note }, authorized: () => true, paused: () => false, send,
+  const propose = workSteps({ store, effects, engine: { note }, authorized: () => true, paused: () => false,
     turns: async () => options.turns?.() ?? [], ...(options.active ? { operatorActive: options.active } : {}), announce, now: () => clock })
   effects.start()
   return { effects, note, send, announce, propose }
@@ -142,7 +142,7 @@ it('waits while the operator works in the ticket chat', async () => {
   expect(note).toHaveBeenCalledTimes(1)
   await effects.drain()
 })
-it('sends a matter step to the operator’s own Codex chat, waits out a running turn, and drops one for a matter gone', async () => {
+it('never sends to an operator chat without an authorized ticket', async () => {
   const memory = new MatterMemory(store)
   memory.observe('e1', { source: 'DingTalk', at, group: 'chat', reference: 'm1', content: '中转站接入流水线' })
   memory.save({ evidence_id: 'e1', title: '中转站接入流水线', background: '', progress: '等白名单', next: '', action: 'wait', reason: '' })
@@ -158,15 +158,11 @@ it('sends a matter step to the operator’s own Codex chat, waits out a running 
   expect(mateSnapshot(store, clock).matters[0]).toMatchObject({ step: { id: 'step-m', workId: matter.id, chat: '中转站流水线' } })
   clock += STEP_COUNTDOWN_MS
   await effects.idle()
-  expect(currentStep(store, matter.id)).toMatchObject({ id: 'step-m' })
-  busy = false
-  clock += MINUTE
-  await effects.idle()
-  expect(send).toHaveBeenCalledTimes(2)
-  expect(send.mock.calls[1]).toEqual([chat, expect.stringContaining('DSH 根据钉钉对话的新消息，替你在这个会话里推进下一步')])
-  expect(store.get(workStep(matter.id))).toMatchObject({ state: 'sent' })
+  expect(currentStep(store,matter.id)).toBeUndefined()
+  expect(send).not.toHaveBeenCalled()
+  expect(store.get(workStep(matter.id))?.state).toBe('dropped')
   expect(note).not.toHaveBeenCalled()
-  memory.startTicket(matter.id, 'ticket-x')
+  memory.startTicket(matter.id, ticket('ticket-x'))
   propose({ ...step, id: 'step-n' })
   clock += STEP_COUNTDOWN_MS
   await effects.idle()
@@ -187,4 +183,29 @@ it('counts a step down for as long as the Eval settings say, and its announcemen
   await effects.idle()
   expect(note).toHaveBeenCalledTimes(1)
   await effects.drain()
+})
+
+it('drops a formal action when there is no authorized ticket and never sends on retry', async () => {
+  const memory=new MatterMemory(store)
+  const id=memory.applyFollowup(undefined,{title:'导出回归',progress:'待复测',next:'复测',action:'wait'},
+    [{evidenceId:'seed',source:'DingTalk',group:'group',reference:'m1',at,content:'测试环境已修复'}])!
+  store.db.exec('CREATE TABLE follow_action(intent_id TEXT PRIMARY KEY,batch_id TEXT,work_id TEXT,kind TEXT,ref TEXT,state TEXT,updated_at INTEGER)')
+  store.db.prepare('INSERT INTO follow_action VALUES(?,?,?,?,?,?,?)').run('s1','b1',id,'step','s1','pending',clock)
+  const effects=new Effects(store,new HealthBoard(),()=>clock)
+  const send=vi.fn(async()=>{throw new Error('response lost')})
+  const propose=workSteps({store,effects,engine:{note:vi.fn()},authorized:()=>true,paused:()=>false,collectionValid:()=>true,
+    now:()=>clock})
+  effects.start()
+  try {
+    expect(propose({id:'s1',workId:id,kind:'matter',title:'导出回归',chat,step:'复测接口',reason:'已修复',evidence,
+      collectionProof:{connection:'c',generation:'g',groups:['group'],waterline:10,batchId:'b1'}})).toBe(true)
+    clock+=STEP_COUNTDOWN_MS
+    await effects.idle()
+    expect(send).not.toHaveBeenCalled()
+    expect(store.db.prepare("SELECT state FROM follow_action WHERE intent_id='s1'").get()?.state).toBe('dropped')
+    expect(store.get(workStep(id))).toMatchObject({state:'dropped',why:'没有受权工单，保留建议'})
+    clock+=MINUTE
+    await effects.idle()
+    expect(send).not.toHaveBeenCalled()
+  } finally {await effects.drain()}
 })

@@ -1,4 +1,5 @@
 /** One reminder for a Codex ticket that waited for a person too long, or whose awaited reply is overdue, without any change. */
+import { following, primaryTickets } from './matter-return.ts'
 import { ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { PollAgain, type Effects } from './effects.ts'
@@ -19,7 +20,7 @@ export const ticketReminder = family<{ key: string; at: string }>('ticket-remind
  * reply was promised by, a day after the wait began without one. Any change to the ticket or its due starts a new state.
  */
 export function reminderState(store: Pick<Store, 'get'>, ticket: Ticket, operatorAt?: number): { key: string; due: number; overdue: boolean } | undefined {
-  if (ticket.ended || ticket.executionTarget !== 'codex') return undefined
+  if (ticket.ended || following(store,ticket) || ticket.executionTarget !== 'codex') return undefined
   const stage = ticketStage(ticket)
   if (stage.stage === 'person') {
     // The operator working in the ticket's Codex chat is attention too: the four hours count from their last turn there.
@@ -73,7 +74,7 @@ export function ticketReminders(host: {
     if (wait) throw new PollAgain('Ticket reminders resume at 09:00 Beijing time', wait)
     let next = Infinity
     store.atomic(() => {
-      for (const ticket of store.tickets.open()) {
+      for (const ticket of primaryTickets(store,store.tickets.open())) {
         const state = reminderState(store, ticket, host.operatorAt?.(ticket))
         if (!state || store.get(ticketReminder(ticket.id))?.key === state.key) continue
         const { key, due } = state

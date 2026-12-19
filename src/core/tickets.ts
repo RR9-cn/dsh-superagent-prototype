@@ -118,7 +118,7 @@ export class Tickets extends EnginePart {
    * then decides it, as it decides a message that reached the ticket on its own Thread; a worker that does not hold the
    * message as its ticket's takes it as a new Input, which wakes an ended ticket as any attached message does.
    */
-  attach(ticketId: string, trigger: Trigger, note?: string, subscribe = true, verifiedResultReply = false): void {
+  attach(ticketId: string, trigger: Trigger, note?: string, subscribe = true, verifiedResultReply = false, contextOnly = false): void {
     if (subscribe) for (const ref of trigger.threads) this.subscribe(ticketId, ref)
     // A person's sending it to Eval, which routed it here, is over, and so is the ticket's reading it for context only.
     const current: TriggerDisposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
@@ -130,10 +130,10 @@ export class Tickets extends EnginePart {
     const id = key('input', ticketId, 'trigger', trigger.id)
     const existing = ticket.inputs.find(input => input.id === id)
     const at = this.now()
-    const requesterFollowup = !current.filtered && (verifiedResultReply || !!trigger.addressed)
+    const requesterFollowup = !contextOnly && !current.filtered && (verifiedResultReply || !!trigger.addressed)
       && this.requesterFollowup(ticket, trigger, verifiedResultReply)
     const input = (inputId: string): TicketInput => ({ id: inputId, kind: 'trigger', triggerId: trigger.id, at, ...(note ? { note } : {}),
-      ...trigger.human ? { human: true } : {}, ...requesterFollowup ? { requesterFollowup: true } : {} })
+      ...contextOnly ? { context: true } : {}, ...trigger.human ? { human: true } : {}, ...requesterFollowup ? { requesterFollowup: true } : {} })
     if (existing?.kind !== 'trigger') this.addInput(ticket, input(id))
     else if (note && ticket.undelivered.includes(id)) { existing.note = note; ticket.updatedAt = at; this.repo.tickets.save(ticket) }
     // A person sent it to Eval, or the ticket let it go before its worker took it up, read it for context only, or ended after

@@ -1,3 +1,5 @@
+import type { Matter } from './matter-memory.ts'
+import { checkMatterDatabase, createMatterDatabase } from './matter-schema.ts'
 import { retiredSource } from '../sources/kind.ts'
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
@@ -5,7 +7,7 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
-import { KV, type Family, type Key } from '../kv.ts'
+import { family, KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { retireFeishu } from './retire-feishu.ts'
 import { retireHiFox } from './retire-hifox.ts'
@@ -58,19 +60,23 @@ export class Store implements Repositories {
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
    * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (11), or when migration fails; in every case the database file is left unchanged and the SQLite handle is closed so a later attempt in the same process can open it.
    */
-  constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
+  constructor(path: string, private readonly report: (error: unknown) => void = () => {}, readonly matterMode = false) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.read = storeReads(this.db)
     try {
+      this.db.exec('PRAGMA foreign_keys=ON')
+      if (matterMode) checkMatterDatabase(this.db, path)
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
       const version = this.get(KV.store.schema)
       if (version !== undefined && version > SCHEMA_VERSION) throw new Error(`Unsupported orchestrator database version ${version}`)
       if (version !== undefined && version < OLDEST_SCHEMA) throw new Error(tooOld(version))
+      if (matterMode && version !== undefined && version !== SCHEMA_VERSION) throw new Error('Incompatible matter schema ' + path)
       const migrating = version !== undefined && version < SCHEMA_VERSION
       try {
         this.atomic(() => {
+          if (matterMode) createMatterDatabase(this.db)
           this.db.exec(`
             CREATE TABLE IF NOT EXISTS trigger (id TEXT PRIMARY KEY, value TEXT NOT NULL, at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS disposition (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -124,6 +130,7 @@ export class Store implements Repositories {
       const sql = String(this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? '')
       const generated = this.db.prepare('SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)').all(table).map(row => String(row.name))
       for (const name of generated) {
+        if (this.matterMode && table === 'ticket' && ['matter','decision'].includes(name)) continue
         if (definitions[name] && sql.includes(`${name} ${definitions[name]}`)) continue
         this.db.exec(`DROP INDEX IF EXISTS ${table}_${name}; ALTER TABLE ${table} DROP COLUMN ${name}`)
       }
@@ -177,24 +184,58 @@ export class Store implements Repositories {
     if (this.depth) this.committed[this.depth - 1]!.push(action)
     else action()
   }
+  private readonly workListeners = new Set<() => void>()
+  private workVersion = 0
+  get workRevision() { return this.workVersion }
+  onWorkChange(listener: () => void) {
+    this.workListeners.add(listener)
+    return () => { this.workListeners.delete(listener) }
+  }
+  private workChanged() {
+    if (this.workListeners.size) this.afterCommit(() => {
+      this.workVersion++
+      for (const listener of this.workListeners) {
+        try { listener() } catch (error) { this.report(error) }
+      }
+    })
+  }
+  private workKeyChanged(name: string) {
+    if (name.startsWith('matter:') || name.startsWith('attribution:') || name.startsWith('work-followup:') || name === KV.settings.revision) this.workChanged()
+  }
+  private table(name: string) { return this.matterMode && name.startsWith('matter:') ? 'matter' : 'kv' }
+  private selected?: string
+  withMatter<T>(id: string | undefined, run: () => T): T {
+    const prior = this.selected
+    try { this.selected = id; return run() } finally { this.selected = prior }
+  }
+  prepareMatter(ticket: Ticket) {
+    const id = this.selected ?? key('matter', ticket.origin?.triggerId ?? ticket.decisionId)
+    const row = this.db.prepare('SELECT value FROM matter WHERE id=?').get(id)
+    if (this.selected && (!row || JSON.parse(String(row.value)).closed)) throw new Error('Matter is no longer open')
+    if (!row) this.db.prepare('INSERT INTO matter(key,value) VALUES (?,?)').run('matter:'+id,JSON.stringify({
+      id,title:ticket.title,at:ticket.createdAt,progress:ticket.title,next:'',action:'wait',reason:'',background:'',sources:[]
+    }))
+    return id
+  }
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
+    const row = this.db.prepare(`SELECT value FROM ${this.table(name)} WHERE key=?`).get(name)
     return row === undefined ? undefined : JSON.parse(String(row.value)) as V
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {
-    this.db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
+    this.db.prepare(`INSERT INTO ${this.table(name)}(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(name, JSON.stringify(value))
+    this.workKeyChanged(name)
   }
   /** Deletes the KV record at `name`. */
-  delete(name: string): void { this.db.prepare('DELETE FROM kv WHERE key=?').run(name) }
+  delete(name: string): void { this.db.prepare(`DELETE FROM ${this.table(name)} WHERE key=?`).run(name); this.workKeyChanged(name) }
   /** Returns all KV keys belonging to `family` or starting with `prefix`. */
   keys<V>(family: Family<V, never>): Key<V>[]
   keys(prefix: string): string[]
   keys(family: string | { prefix: string }): string[] {
     const prefix = typeof family === 'string' ? family : family.prefix
     const pattern = `${prefix.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
+    return this.db.prepare("SELECT key FROM "+this.table(prefix)+" WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
@@ -227,7 +268,7 @@ export class Store implements Repositories {
       this.indexThreads(trigger)
     }),
     disposition: (id: string): TriggerDisposition | undefined => { const row = this.db.prepare('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
+    saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)); this.workChanged() },
   }
   readonly threads = {
     get: (keyValue: string): Thread | undefined => { const row = this.db.prepare('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
@@ -252,9 +293,35 @@ export class Store implements Repositories {
       if (JSON.stringify(meta) !== JSON.stringify(thread.meta)) this.threads.save({ ...thread, meta })
     }),
   }
+  private recordTicketEvidence(ticket:Ticket,owner:string) {
+    const name=family<Matter>('matter:')(owner)
+    const matter=this.get(name)
+    if (!matter) throw new Error('Missing matter')
+    const assignment=ticket.assignments.at(-1)
+    const report=assignment?.report
+    const source=key('ticket',ticket.id,assignment?.id??'')
+    const record=this.db.prepare('INSERT OR IGNORE INTO matter_evidence VALUES (?,?,?,?,?)')
+    if(report) record.run(owner,source,key(JSON.stringify(report)),report.state,report.at)
+    if(ticket.ended) record.run(owner,source,key(JSON.stringify(ticket.ended)),ticket.ended.outcome,ticket.ended.at)
+    // ticketId is only the primary open ticket hint for intake. Ownership lives on each ticket.
+    const hint=this.db.prepare('SELECT id FROM ticket WHERE matter=? AND open=1 ORDER BY rowid DESC LIMIT 1').get(owner)?.id
+    const ticketId=typeof hint==='string'?hint:undefined
+    if (ticketId!==matter.ticketId) this.set(name,{...matter,ticketId,
+      ...(ticketId ? {} : {action:'wait' as const,reason:'工单已结束，事项目标待核对'})})
+  }
   readonly tickets = {
     get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
-    save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
+    save: (ticket: Ticket): void => this.atomic(() => {
+      if (this.matterMode && !ticket.matterId) ticket.matterId = this.prepareMatter(ticket)
+      this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket))
+      if (this.matterMode && ticket.matterId) this.recordTicketEvidence(ticket,ticket.matterId)
+      const assignment = ticket.assignments.at(-1)
+      if (this.matterMode && assignment && ticket.matterId) {
+        this.db.prepare(`INSERT INTO matter_action VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state`)
+          .run(key(ticket.id,assignment.id),ticket.matterId,ticket.id,assignment.id,assignment.state,ticket.updatedAt)
+      }
+      this.workChanged()
+    }),
     /** Newest first. */
     list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
     recentCompleted: (limit: number): Ticket[] => this.db.prepare(

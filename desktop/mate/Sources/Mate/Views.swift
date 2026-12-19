@@ -15,11 +15,19 @@ struct CompanionView: View {
                     .opacity(model.mood == .working ? 1 : 0)
                     .frame(width: 70, height: 70)
                     .animation(Motion.ease(), value: model.mood)
-                Face(mood: model.mood, size: 54)
+                Face(mood: model.mood, size: 56)
                     .frame(width: 70, height: 70)
                     .compositingGroup()
                     .shadow(color: .black.opacity(0.35), radius: 7, y: 4)
-                if model.connected && badge > 0 {
+                if let step = model.countingDown?.step, step.preference == nil, !model.quiet {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let duration = step.dueAt.timeIntervalSince(step.visibleAt ?? step.proposedAt ?? step.dueAt.addingTimeInterval(-120))
+                        Circle().trim(from: 0, to: min(1, max(0, step.dueAt.timeIntervalSince(context.date) / max(duration, 1))))
+                            .stroke(Palette.attn, lineWidth: 2).rotationEffect(.degrees(-90)).frame(width: 70,height: 70)
+                    }
+                } else if model.connected && badge > 0 && !model.quiet {
+                    Circle().fill(Palette.attn).frame(width: 10,height: 10).padding(10)
+                } else if model.connected && badge > 0 {
                     Text(badge.formatted())
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 6).frame(minWidth: 18, minHeight: 18)
@@ -41,7 +49,61 @@ struct CompanionView: View {
 }
 
 /// A bubble. A reminder needs you and waits; a fresh request fades with a progress line.
+struct SuggestionView: View {
+    let ticket: Ticket
+    let step: Ticket.Step
+    let model: MateState
+    let hold: () -> Void
+    let dismiss: () -> Void
+    @State private var why = false
+    @State private var sending = false
+    @State private var failed = false
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(ticket.matterTitle ?? ticket.title).font(.system(size:13,weight:.semibold))
+            Text(step.quote + " · 我建议" + step.text).lineLimit(4)
+            ticket.sourceChip
+            if let scope = ticket.scope { ScopeChip(text:scope) }
+            Button("为什么能做") { why.toggle() }.buttonStyle(.plain)
+                .popover(isPresented:$why) { AuthorityView(ticket:ticket) }
+            HStack {
+                if step.preference == "ask" {
+                    Button("同意执行") {
+                        sending = true
+                        Task {
+                            do { try await model.approve(ticket); dismiss() }
+                            catch { failed = true; sending = false }
+                        }
+                    }.buttonStyle(MateButtonStyle(kind:.go)).disabled(sending)
+                }
+                Button("不用了",action:hold).buttonStyle(MateButtonStyle())
+                Button("稍后",action:dismiss).buttonStyle(MateButtonStyle(kind:.plain))
+            }
+            if failed { Text("没送达，请核对工单后重试。").foregroundStyle(Palette.failInk) }
+        }.font(.system(size:12)).padding(14).frame(width:310,alignment:.leading)
+            .foregroundStyle(Palette.n900).background(Palette.n0,in:RoundedRectangle(cornerRadius:14))
+            .fixedSize(horizontal:false,vertical:true).environment(\.colorScheme,.light)
+    }
+}
+
+struct AuthorityView: View {
+    let ticket: Ticket
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("为什么能做").font(.system(size: 13, weight: .semibold))
+            Text("授权 · " + (ticket.strength == "explicit" ? "明确" : ticket.strength == "inferred" ? "推断" : "未提供"))
+            if let scope = ticket.scope { ScopeChip(text: scope) }
+            Text("团队规则 · " + ((ticket.ruleNames ?? []).isEmpty ? "无命中记录" : (ticket.ruleNames ?? []).joined(separator: "、")))
+            Text("主动程度 · " + levelName(ticket.initiative ?? "announce"))
+            Text("合并和发布只提醒。")
+            Text("策略版本 · " + (ticket.policyVersion ?? "未提供")).font(.system(size: 11, design: .monospaced))
+        }.font(.system(size: 12)).frame(width: 248, alignment: .leading).fixedSize(horizontal: false,vertical: true)
+        .padding(14).foregroundStyle(Palette.n900).background(Palette.n0).environment(\.colorScheme,.light)
+    }
+}
+
 struct NoticeView: View {
+    @State private var why = false
     static let width: CGFloat = 316
     static let life: Double = 12
 
@@ -63,25 +125,35 @@ struct NoticeView: View {
                 Text("Mate").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.n900)
                 Text(clock(at)).font(.system(size: 11, design: .monospaced))
                 Spacer()
-                LevelTag(level: reminder ? .heavy : .medium)
+                LevelTag(level: ticket.needsYou ? .heavy : .medium)
             }
             .font(.system(size: 11)).foregroundStyle(Palette.n500)
             .padding(.bottom, 6)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                Text(ticket.matterTitle ?? ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                 Spacer(minLength: 0)
                 ticket.stageTag
             }
-            Text(reminder ? ticket.reminderText : ticket.summary.isEmpty ? "\(ticket.sourceLabel)来的请求在等你。" : ticket.summary)
+            Text(reminder && ticket.remindedAt != nil ? ticket.reminderText : ticket.summary.isEmpty ? "\(ticket.sourceLabel)来的请求在等你。" : ticket.summary)
                 .font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(3)
                 .padding(.top, 3)
             VStack(alignment: .leading, spacing: 6) {
                 ticket.sourceChip
-                if let scope = ticket.scope, reminder { ScopeChip(text: scope) }
+                HStack {
+                    if let scope = ticket.scope { ScopeChip(text: scope) }
+                    Button("为什么能做") { why.toggle() }
+                        .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.n600)
+                        .fixedSize().popover(isPresented: $why) { AuthorityView(ticket: ticket) }
+                }
             }
             .padding(.top, 8)
             HStack(spacing: 6) {
-                Button("查看工单", action: open).buttonStyle(MateButtonStyle(kind: .go))
+                if let url = ticket.codexURL {
+                    Link(destination: url) { HStack(spacing: 5) { MateIcon.codex.image(); Text("打开 Codex") } }
+                        .buttonStyle(MateButtonStyle(kind: .go))
+                }
+                Button(ticket.awaitsAnswer ? "回答" : ticket.awaitsReview ? "查看验收" : "查看工单", action: open)
+                    .buttonStyle(MateButtonStyle())
                 Button(reminder ? "知道了" : "稍后", action: dismiss).buttonStyle(MateButtonStyle(kind: .plain))
                     .help(reminder ? "关掉提醒，便签还在桌上" : "关掉气泡，它还在面板的要你里")
             }
@@ -92,7 +164,7 @@ struct NoticeView: View {
         .background(Palette.n0)
         .overlay(alignment: .leading) { if let edge { Rectangle().fill(edge).frame(width: 3) } }
         .overlay(alignment: .bottomLeading) {
-            if !reminder {
+            if !ticket.needsYou {
                 Rectangle().fill(Palette.n200).frame(height: 2).scaleEffect(x: left, anchor: .leading)
             }
         }
@@ -107,7 +179,7 @@ struct NoticeView: View {
         .environment(\.colorScheme, .light)
         .onAppear {
             withAnimation(Motion.ease(0.35)) { shown = true }
-            if !reminder { withAnimation(.linear(duration: Self.life)) { left = 0 } }
+            if !ticket.needsYou { withAnimation(.linear(duration: Self.life)) { left = 0 } }
         }
     }
 }
@@ -122,7 +194,7 @@ struct TicketNoteView: View {
     let accept: (Ticket) -> Void
 
     var body: some View {
-        if let ticket = model.attention.first(where: { $0.id == ticketId }) {
+        if let ticket = model.notes.first(where: { $0.id == ticketId }) {
             DesktopNoteView(ticket: ticket, accepting: model.acceptingReviews.contains(ticket.id),
                             failed: model.failedReviews[ticket.id] == ticket.updatedAt,
                             open: { open(ticket) }, accept: { accept(ticket) })
@@ -166,14 +238,14 @@ private struct DesktopNoteView: View {
                     .font(.system(size: 11, weight: .medium))
                     .padding(.horizontal, 5).frame(height: 18)
                     .foregroundStyle(.white)
-                    .background(ticket.tone == .fail ? Palette.fail : Palette.attn, in: RoundedRectangle(cornerRadius: 4))
+                    .background(ticket.stage == .ended ? Palette.n600 : ticket.tone == .fail ? Palette.fail : Palette.attn, in: RoundedRectangle(cornerRadius: 4))
             }
             .frame(height: 18)
             .overlay { NoteDragArea().frame(maxWidth: .infinity, maxHeight: .infinity).help("按住顶部拖动便签") }
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .top) {
-                        Text(ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                        Text(ticket.matterTitle ?? ticket.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                         Spacer(minLength: 4)
                         Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
                     }
@@ -228,7 +300,7 @@ struct TicketDetailView: View {
     /// The live ticket when it is still open, so actions follow its current stage.
     private var ticket: Ticket? {
         guard let selected = model.selected else { return nil }
-        return model.feed.tickets.first { $0.id == selected.id } ?? selected
+        return model.feed.linkedTickets.first { $0.id == selected.id } ?? model.feed.tickets.first { $0.id == selected.id } ?? selected
     }
 
     var body: some View {
@@ -322,6 +394,7 @@ struct TicketDetailView: View {
                         Text("强度").foregroundStyle(Palette.n500)
                         Text(mandate.strength == "explicit" ? "明确：有人直接交代" : "推断：它从对话里判断出来")
                     }
+                    GridRow { Text("主动程度").foregroundStyle(Palette.n500); Text(levelName(model.feed.initiative)) }
                     if !mandate.scope.isEmpty {
                         GridRow { Text("范围").foregroundStyle(Palette.n500); ScopeChip(text: mandate.scope) }
                     }
@@ -446,6 +519,8 @@ struct StepNoticeView: View {
     let quote: String
     let action: String
     let dueAt: Date
+    var ticket: Ticket? = nil
+    @State private var why = false
     let hold: () -> Void
     let open: () -> Void
     let dismiss: () -> Void
@@ -470,6 +545,14 @@ struct StepNoticeView: View {
                     .font(.system(size: 12)).foregroundStyle(Palette.n600).lineLimit(4)
             }
             .padding(.top, 3)
+            if let ticket {
+                HStack {
+                    ticket.sourceChip
+                    if let scope = ticket.scope { ScopeChip(text: scope) }
+                    Button("为什么能做") { why.toggle() }.buttonStyle(.plain).font(.system(size: 11))
+                        .fixedSize().popover(isPresented:$why) { AuthorityView(ticket:ticket) }
+                }.padding(.top, 6)
+            }
             Text("不用回我，要拦就点等等。").font(.system(size: 11)).foregroundStyle(Palette.n500).padding(.top, 4)
             HStack(spacing: 6) {
                 Button("等等", action: hold).buttonStyle(MateButtonStyle(kind: .go))

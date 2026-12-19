@@ -1,6 +1,8 @@
 import * as codexHistory from '../src/executor/codex-history.ts'
+import { CollectionStore } from '../src/app/collection/store.ts'
 import { ReviewAgent } from '../src/app/review-agent.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
+import { attribution, workChats } from '../src/app/work-keys.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
@@ -97,7 +99,7 @@ function seed(store: Store, accounts: Accounts = {}): void {
 let restarts: ReturnType<typeof vi.fn<() => void>>
 async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
   await runtime.stop()
-  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
+  const store = new Store(join(directory, 'orchestrator.sqlite'), undefined, true); seed(store, accounts); store.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
@@ -184,7 +186,7 @@ beforeEach(async () => {
   services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
-  const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
+  const store = new Store(join(directory, 'orchestrator.sqlite'), undefined, true); seed(store); store.close()
   runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
@@ -607,7 +609,7 @@ function dingTalkMessage(messageId: string, overrides: Partial<DingTalkMessage> 
 }
 const DIRECT_THREAD = '0b6a8f6e-3c1d-4f7a-9e2b-5d4c3b2a1f00'
 /** Start with direct Codex execution against a stand-in Bridge whose dispatched turn keeps running, or ends with `final`. */
-async function startDirect(machine: Partial<Machine> = {}, final?: string): Promise<string> {
+async function startDirect(machine: Partial<Machine> = {}, final?: string, idle = false): Promise<string> {
   const root = join(realpathSync(directory), 'coding')
   const workspace = join(root, 'fixture')
   mkdirSync(workspace, { recursive: true })
@@ -638,7 +640,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string): Prom
       if (name === 'read_codex_thread') {
         let requests = []
         try { requests = readFileSync(calls, 'utf8').trim().split('\\n').map(JSON.parse) } catch {}
-        value = { thread: { id: threadId, hostId: 'local', cwd: workspace, status: { type: 'active' } },
+        value = { thread: { id: threadId, hostId: 'local', cwd: workspace, status: { type: ${idle ? "'idle'" : "'active'"} } },
           turns: requests.map(({ prompt }, i) => ({ id: 'turn-' + i, status: final === null ? 'inProgress' : 'completed',
             items: [{ type: 'userMessage', content: [{ text: prompt }] },
               ...(final === null ? [] : [{ type: 'agentMessage', phase: 'final_answer', text: final }])] })) }
@@ -921,7 +923,7 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   const proof = poll('codex-pulled', evidence)
   await runtime.idle()
   expect(deliveries.mock.calls.some(([delivery]) => /\[Current matters\]|\[Task Run · DingTalk memory\]/u.test(delivery.text))).toBe(false)
-  expect(runtime.effects.pending('matter-memory-review', 'current')).toBe(true)
+  expect(runtime.effects.pending('matter-memory-review', 'current')).toBe(false)
   expect(runtime.store.read.dingTalkPulledProgress(ticketId, 8)).toMatchObject([{ id: proof, text: evidence }])
   expect(await applyMemory(proof, 'close')).toEqual({ result: 'ineligible' })
   expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).evidence).toEqual([])
@@ -1074,48 +1076,15 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   expect(replayWrites).toEqual([{ name: 'send_to_codex_thread', threadId, prompt: expect.stringContaining(refund.text) }])
 })
 
-it('calibrates existing SQLite notes once at 02:00 Beijing time and leaves daytime messages out', async () => {
-  const before = Date.parse('2027-01-02T17:59:00Z')
-  const time = vi.spyOn(Date, 'now').mockReturnValue(before)
-  await restart({})
-  await runtime.ready
-  const memory = new MatterMemory(runtime.store)
-  const receipt = { source: 'DingTalk' as const, group: 'cleanup-fixture', reference: 'done',
-    at: new Date(before).toISOString(), content: '验收完成，确认测试环境可用' }
-  memory.observe('cleanup-done', receipt)
-  const finished = memory.save({ evidence_id: 'cleanup-done', title: '已验收样本',
-    background: '', progress: receipt.content, next: '', action: 'none', reason: '' })
-  memory.observe('cleanup-close', { ...receipt, reference: 'confirmed' })
-  memory.close(finished, 'cleanup-close')
-  const review = vi.spyOn(ReviewAgent.prototype, 'reviewMatters').mockImplementation(async (_model, pack) => {
-    const input = pack as { evidence: unknown[]; cleanup: { id: string }[] }
-    expect(input.evidence).toEqual([])
-    expect(input.cleanup.map(item => item.id)).toEqual([finished])
-    return { decisions: [], cleanup: [{ kind: 'discard', id: finished }] }
-  })
-  runtime.effects.enqueue('matter-memory-review', 'current', {})
-  await runtime.effects.idle('matter-memory-review')
-  expect(review).not.toHaveBeenCalled()
-  time.mockReturnValue(before + 61_000)
-  await runtime.effects.idle('matter-memory-review')
-  expect(review).toHaveBeenCalledTimes(1)
-  expect(memory.read([], finished).items).toEqual([])
-  runtime.effects.enqueue('matter-memory-review', 'current', {})
-  await runtime.effects.idle('matter-memory-review')
-  expect(review).toHaveBeenCalledTimes(1)
-})
-
-it('moves a legacy daytime review to the next 02:00 slot on first startup', async () => {
-  const now = Date.parse('2027-01-03T05:00:00Z')
-  vi.spyOn(Date, 'now').mockReturnValue(now)
-  runtime.store.delete('matter-review-schedule:finished')
-  runtime.store.delete('matter-review-schedule:running')
-  runtime.effects.enqueue('matter-memory-review', 'current', {})
+it('preserves matter ownership on restart without the legacy nightly writer', async () => {
+  const workspace = await startDirect()
+  const ticketId = await acceptDirect(workspace)
+  const id = runtime.store.tickets.get(ticketId)!.matterId
+  expect(id).toBeTruthy()
   await restart()
   await runtime.ready
-  await runtime.effects.idle('matter-memory-review')
-  expect(runtime.store.db.prepare("SELECT due, attempts FROM effect WHERE kind = 'matter-memory-review'").get())
-    .toMatchObject({ due: Date.parse('2027-01-03T18:00:00Z'), attempts: 0 })
+  expect(runtime.store.tickets.get(ticketId)?.matterId).toBe(id)
+  expect(runtime.effects.pending('matter-memory-review','current')).toBe(false)
 })
 
 it('shows the SQLite ticket note on the overview without an Obsidian vault', async () => {
@@ -1129,6 +1098,38 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
 })
 
 describe('DingTalk with direct Codex execution', () => {
+  it('routes a formal authenticated message through the real DSH Intake and rejects an in-flight decision after a source conflict', async () => {
+    await startDirect({ discoveryMode:'live',followMode:'live',dingTalkIsolatedRouting:true })
+    const journal=new CollectionStore(runtime.store)
+    const at=new Date().toISOString()
+    const message=dingTalkMessage('formal-intake',{at,addressed:'direct',text:'请核对导出配置'})
+    const record={id:key(message.conversationId,message.messageId),group:message.conversationId,kind:'message',at:Date.parse(at),
+      text:message.text,detail:{message:message.messageId,sender:message.senderId,direct:true}}
+    const account=key('test:direct','*')
+    journal.put('dingtalk',account,record)
+    const review=vi.spyOn(ReviewAgent.prototype,'reviewIntake').mockResolvedValueOnce({kind:'ignore',reason:'测试用通知'})
+    expect(runtime['receiveCollectedDingTalk'](message)).toBe('stored')
+    const id=key('dingtalk',message.conversationId,message.messageId)
+    await vi.waitFor(()=>expect(runtime.store.triggers.disposition(id)?.decisionId).toBeDefined())
+    expect(runtime.store.decisions.get(runtime.store.triggers.disposition(id)!.decisionId!)?.kind).toBe('ignore')
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(runtime['receiveCollectedDingTalk'](message)).toBe('stored')
+    const other={...message,messageId:'formal-conflict',text:'请检查测试环境'}
+    const otherRecord={...record,id:key(other.conversationId,other.messageId),text:other.text,detail:{...record.detail,message:other.messageId}}
+    journal.put('dingtalk',account,otherRecord)
+    let finish!: (result: import('../src/app/intake-review.ts').IntakeReview)=>void
+    review.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    expect(runtime['receiveCollectedDingTalk'](other)).toBe('stored')
+    await vi.waitFor(()=>expect(review).toHaveBeenCalledTimes(2))
+    journal.put('dingtalk',account,{...otherRecord,partial:true,detail:{...otherRecord.detail,identityConflict:true}})
+    finish({kind:'matter',title:'不应写入的事项',reason:'旧判断'})
+    await runtime.idle()
+    const disposition=runtime.store.triggers.disposition(key('dingtalk',other.conversationId,other.messageId))
+    expect(runtime.store.decisions.get(disposition!.decisionId!)?.kind).toBe('unavailable')
+    expect(runtime.store.tickets.open()).toEqual([])
+    expect(new MatterMemory(runtime.store).list()).toEqual([])
+  })
+
   it('routes each admitted request in isolation and checks the workspace before accepting it', async () => {
     const workspace = await startDirect({ dingTalkIsolatedRouting: true })
     const model = { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' }
@@ -1152,6 +1153,75 @@ describe('DingTalk with direct Codex execution', () => {
     expect(review.mock.calls[1]![1]).not.toHaveProperty('previous_decisions')
     expect(deliveries.mock.calls.some(([delivery]) => delivery.text.startsWith('{"kind":"candidate"'))).toBe(false)
     expect(runtime.store.tickets.open().map(ticket => ticket.origin.triggerId)).toEqual([key('dingtalk', request.conversationId, request.messageId)])
+  })
+
+  it.each([
+    ['TIMEOUT', '接单研判期间模型请求超时，会话结束时未提交结果'],
+    ['RATE_LIMIT', 'DSH did not return a routing decision'],
+  ])('records unavailable without exposing raw %s provider errors or starting work', async (code, reason) => {
+    await startDirect({ dingTalkIsolatedRouting: true })
+    deliveries.mockImplementation(({ sessionId }) => {
+      if (!sessionId.includes('-intake-')) return
+      const agent = agents.get(sessionId)!
+      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void }
+      queueMicrotask(() => {
+        agent.inbox.nextTurn.length = 0
+        session.append('turn/start', { turn: 1 })
+        session.append('llm/retry', { failure: { code, message: 'private provider details' } })
+        session.append('turn/end', { turn: 1, reason: { kind: 'error' } })
+        agent.status = 'idle'
+      })
+    })
+    const request = dingTalkMessage('isolated-model-timeout', { text: '请检查测试环境的导出功能。' })
+    expect(runtime.receiveDingTalk(request)).toBe('stored')
+    await runtime.idle()
+    const triggerId = key('dingtalk', request.conversationId, request.messageId)
+    const decision = runtime.store.triggers.disposition(triggerId)?.decisionId
+    expect(decision && runtime.store.decisions.get(decision)).toMatchObject({
+      kind: 'unavailable', reason: [{ code: 'said', values: { text: reason } }],
+    })
+    expect(deliveries.mock.calls.filter(([delivery]) => delivery.sessionId.includes('-intake-'))).toHaveLength(1)
+    expect(runtime.store.tickets.open()).toEqual([])
+    expect(new MatterMemory(runtime.store).list()).toEqual([])
+  })
+
+  it.each(['success', 'timeout', 'rate-limit'])('uses the signed-in DSH account at most once on inferoute timeout (%s)', async outcome => {
+    await startDirect({ dingTalkIsolatedRouting: true })
+    writeFileSync(join(directory, 'review-account-fallback'), 'inferoute-timeout')
+    vi.spyOn(agents.get(runtime.masterId)!.session, 'requestHeader').mockReturnValue({ config: { provider: 'inferoute', model: 'deepseek-v4-pro' } })
+    const ids: string[] = []
+    const selected: unknown[] = []
+    deliveries.mockImplementation(({ sessionId }) => {
+      if (!sessionId.includes('-intake-')) return
+      ids.push(sessionId)
+      const agent = agents.get(sessionId)!
+      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
+      selected.push(session.snapshotEvents().find(e => e.type === 'model/selection')?.data)
+      queueMicrotask(() => {
+        agent.inbox.nextTurn.length = 0
+        session.append('turn/start', { turn: 1 })
+        const submissions = [...runtime['reviewAgent']['submissions']]
+        if (ids.length === 2 && outcome === 'success') {
+          expect(submissions.map(([id]) => id)).toEqual([sessionId])
+          submissions[0]![1]({ decision: { kind: 'ignore', reason: '仅同步进展' } })
+        } else {
+          session.append('llm/retry', { provider: ids.length === 1 ? 'inferoute' : 'deepseek-account',
+            failure: { code: outcome === 'rate-limit' ? 'RATE_LIMIT' : 'TIMEOUT' } })
+        }
+        session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+        agent.status = 'idle'
+      })
+    })
+    const request = dingTalkMessage('fallback-'+outcome, { text: '同步测试进展。' })
+    expect(runtime.receiveDingTalk(request)).toBe('stored')
+    await runtime.idle()
+    expect(selected).toEqual([{ provider: 'inferoute', model: 'deepseek-v4-pro' },
+      ...(outcome === 'rate-limit' ? [] : [{ provider: 'deepseek-account', model: 'deepseek-flash' }])])
+    expect(new Set(ids).size).toBe(ids.length)
+    const id = runtime.store.triggers.disposition(key('dingtalk', request.conversationId, request.messageId))?.decisionId
+    expect(id && runtime.store.decisions.get(id)?.kind).toBe(outcome === 'success' ? 'ignore' : 'unavailable')
+    expect(runtime.store.tickets.open()).toEqual([])
+    expect(runtime['reviewAgent']['submissions'].size).toBe(0)
   })
 
   it('records a missing workspace without accepting an unverified model selection', async () => {
@@ -1216,7 +1286,7 @@ describe('DingTalk with direct Codex execution', () => {
     const triggerId = key('dingtalk', request.conversationId, request.messageId)
     const tickets = runtime.store.tickets.open()
     expect(tickets.map(ticket => ticket.origin.triggerId)).toEqual([triggerId])
-    expect(memory.list().find(item => item.id === matter.id)?.ticketId).toBe(tickets[0]!.id)
+    expect(memory.read([], matter.id).items[0]?.ticketId).toBe(tickets[0]!.id)
   })
 
   it('holds a step for the operator’s own Codex chat from a bare 「等等」 or on Mate', async () => {
@@ -1353,23 +1423,29 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime.effects.pending('codex-executor', ticketId)).toBe(true)
   })
 
-  it('completes a ticket from what the operator finished in its Codex chat once they stop working there', async () => {
-    const workspace = await startDirect({}, '已提交改动。')
+  it.each([false,true])('checks an operator result without DingTalk, pending question %s', async waiting => {
+    const workspace = await startDirect({}, waiting ? '待补充。\nDSH_QUESTION {"question":"测试编号？"}' : '已提交改动。')
     const ticketId = await acceptDirect(workspace, dingTalkMessage('run-tests', { text: '运行 `pnpm test`' }))
     await runtime.idle()
     await runtime.effects.idle('codex-acceptance')
-    expect(runtime.store.tickets.get(ticketId)?.assignments.at(-1)?.report?.summary).toMatch(/^待人工验收/)
-    const minute = 60_000, now = Date.now()
+    if (waiting) expect(runtime.store.tickets.get(ticketId)?.attention?.question).toBe('测试编号？')
+    else expect(runtime.store.tickets.get(ticketId)?.assignments.at(-1)?.report?.summary).toMatch(/^待人工验收/)
+    const minute = 60_000, now = Date.now()+21*minute
     vi.spyOn(codexHistory, 'localCodexTerminalTurn').mockResolvedValue({ status: 'completed', items: [] })
     vi.spyOn(codexThreadLog, 'localCodexThreadTurns').mockResolvedValue([
       { id: 'turn-0', by: 'dsh', startedAt: now - 20 * minute, endedAt: now - 19 * minute, status: 'completed', items: [] },
       { id: 'operator-turn', by: 'operator', startedAt: now - 15 * minute, endedAt: now - 12 * minute, status: 'completed',
         text: '跑一下测试', final: '测试通过。', items: [{ type: 'CommandExecution', id: 'cmd-1', command: 'pnpm test', status: 'completed',
           exit_code: 0, aggregated_output: 'Tests  3 passed (3)' }] }])
-    await (runtime.executor as unknown as { watchOperator(): Promise<void> }).watchOperator()
+    await (runtime.executor as unknown as { watchOperator(now:number): Promise<void> }).watchOperator(now)
     await runtime.effects.idle('codex-acceptance')
     expect(runtime.store.tickets.get(ticketId)?.ended).toMatchObject({ outcome: 'completed' })
     expect(codexTicket(runtime.store, runtime.store.tickets.get(ticketId)!)?.state).toBe('completed')
+    const owner=runtime.store.tickets.get(ticketId)?.matterId
+    const current=new MatterMemory(runtime.store).list().find(m=>m.id===owner)
+    expect(current?.action).toBe('wait')
+    expect(current?.ticketId).toBeUndefined()
+    expect((await api('GET','works')).body).toMatchObject({items:[{id:owner,kind:'matter',group:'waiting'}]})
   })
 
   it('records a question for the requester as needing an answer, and drops it once a later turn reports', async () => {
@@ -1448,7 +1524,7 @@ describe('DingTalk with direct Codex execution', () => {
     await runtime.idle()
     await runtime.effects.idle('codex-acceptance')
     const before = readFileSync(join(directory, 'codex-direct-calls.jsonl'), 'utf8')
-    runtime.store.set(workStep(ticketId), { id: 'step-go', workId: ticketId, kind: 'ticket', title: '换一条', step: '在预发复测「手动写口播 → 换一条」', reason: '对方说已发布预发',
+    runtime.store.set(workStep(ticketId), { id: 'step-go', visibleAt: new Date(Date.now()-180_000).toISOString(), workId: ticketId, kind: 'ticket', title: '换一条', step: '在预发复测「手动写口播 → 换一条」', reason: '对方说已发布预发',
       evidence: [{ id: 'release', at: new Date().toISOString(), from: 'other', text: '@王工 已发布预发' }],
       proposedAt: new Date(Date.now() - 180_000).toISOString(), dueAt: new Date(Date.now() - 60_000).toISOString(), state: 'announced' })
     runtime.effects.enqueue('work-step', ticketId, { workId: ticketId, stepId: 'step-go' })
@@ -1490,6 +1566,10 @@ describe('DingTalk with direct Codex execution', () => {
       text: '先别' }))).toBe('stored')
     expect(runtime.store.get(workStep(ticketId))).toMatchObject({ id: 'step-b', state: 'held' })
     announce('step-c')
+    expect(await api('POST', `mate/tickets/${ticketId}/visible-step`, {stepId:'step-c'})).toMatchObject({body:{visible:true}})
+    const due = currentStep(runtime.store,ticketId)!.dueAt
+    await api('POST', `mate/tickets/${ticketId}/visible-step`, {stepId:'step-c'})
+    expect(currentStep(runtime.store,ticketId)!.dueAt).toBe(due)
     expect(await api('POST', `mate/tickets/${ticketId}/hold-step`, { stepId: 'step-x' }))
       .toMatchObject({ status: 400 })
     expect(await api('POST', `mate/tickets/${ticketId}/hold-step`, { stepId: 'step-c' })).toMatchObject({ status: 200, body: { held: true } })
@@ -1548,7 +1628,12 @@ describe('DingTalk with direct Codex execution', () => {
       acknowledgement: '开始做佣金列表接口。', matter_id: draft.id })
     expect(accepted).toMatchObject({ started_matter: draft.id })
     const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
-    expect(memory.list().find(item => item.id === draft.id)?.ticketId).toBe(ticketId)
+    const noteId = draft.id
+    expect(memory.list().filter(item => item.ticketId === ticketId)).toMatchObject([
+      { id: noteId, ticketRevision: expect.any(String), sources: expect.arrayContaining(grown.sources), entries: grown.entries },
+    ])
+    expect(memory.read([], draft.id).items[0]?.id).toBe(draft.id)
+    expect(memory.handledBy(key('matter-dingtalk', firstId))).toBe(noteId)
     const note = runtime.store.tickets.get(ticketId)!.inputs.find(input => input.kind === 'note')
     expect(note).toMatchObject({ text: expect.stringContaining('预备工单「佣金数据列表接口」') })
     expect(note && 'text' in note ? note.text : '').toContain('按月聚合，内层嵌套日佣金 list')
@@ -1627,4 +1712,113 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime.store.threads.get(channel.thread)?.subscriptions).toEqual([])
     expect((await api('GET', 'tickets/legacy')).body).not.toHaveProperty('hifox')
   })
+})
+
+it('delivers a mobile waiting reply through live discovery, follow and the existing Codex bridge once', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/mobile-waiting-evidence.json',import.meta.url),'utf8'))
+  const time = vi.spyOn(Date,'now').mockReturnValue(Date.now())
+  const workspace = await startDirect({discoveryMode:'live',followMode:'live',dingTalkIsolatedRouting:true},fixture.signals[1].final,true)
+  const review = vi.spyOn(ReviewAgent.prototype,'reviewIntake')
+    .mockResolvedValueOnce({kind:'find_workspace',search_terms:['fixture']})
+    .mockResolvedValueOnce({kind:'accept',title:'视频切片',acknowledgement:'我来排查',codex_workspace:workspace})
+    .mockResolvedValueOnce({kind:'ignore',reason:'补充信息'})
+  vi.spyOn(ReviewAgent.prototype,'reviewFollow').mockResolvedValue({kind:'record',constraints:[],unresolved:[]})
+  const origin=dingTalkMessage('request',{text:fixture.signals[0].text,at:new Date().toISOString()})
+  runtime.receiveDingTalk(origin)
+  await runtime.idle()
+  const ticket=runtime.store.tickets.open()[0]!
+  expect(ticket.attention?.question).toContain('型号')
+  const at = Date.parse(ticket.assignments.at(-1)!.report!.at)+1000
+  const parent=dingTalkMessage('op1',{text:fixture.signals[3].text,at:new Date(at).toISOString(),addressed:undefined,senderId:'me'})
+  runtime.receiveDingTalk(parent)
+  const parentId=key('dingtalk',parent.conversationId,parent.messageId)
+  runtime.store.set(attribution(parentId),{workId:ticket.id,ticketId:ticket.id,kind:'ticket',via:'judgment',at:parent.at})
+  const follow=runtime['followConsumer']!
+  follow.refresh()
+  const reply=fixture.signals.find((s:{messageId:string})=>s.messageId==='reply')
+  const message=dingTalkMessage(reply.messageId,{text:reply.text,senderId:reply.senderId,replyToMessageId:parent.messageId,at:new Date(at+1000).toISOString()})
+  const journal=new CollectionStore(runtime.store)
+  const account=key('test:direct','*')
+  const record={id:key(message.conversationId,message.messageId),group:message.conversationId,kind:'message',at:at+1000,
+    text:message.text,detail:{message:message.messageId,sender:message.senderId,quote:parent.messageId,mention:true}}
+  time.mockReturnValue(at+1000)
+  journal.put('dingtalk',account,record)
+  runtime['receiveCollectedDingTalk'](message)
+  time.mockReturnValue(at+1218)
+  journal.put('dingtalk',account,{...record,detail:{...record.detail,direct:false}})
+  runtime['receiveCollectedDingTalk']({...message,addressed:undefined})
+  await runtime.idle()
+  expect(review).toHaveBeenCalledTimes(3)
+  const triggerId=key('dingtalk',message.conversationId,message.messageId)
+  expect(runtime.store.decisions.get(runtime.store.triggers.disposition(triggerId)!.decisionId!)?.kind).toBe('ignore')
+  expect(runtime.store.get(attribution(triggerId))).toMatchObject({via:'quote',workId:ticket.id})
+  follow.refresh()
+  await vi.waitFor(()=>expect(runtime.store.db.prepare("SELECT state,reason FROM follow_consumption WHERE trigger_id=?").get(triggerId)).toMatchObject({state:'pending'}))
+  time.mockReturnValue(at+180000)
+  await runtime.idle()
+  const current=runtime.store.tickets.get(ticket.id)!
+  expect(runtime.store.db.prepare(`SELECT b.work_id AS owner, t.target FROM follow_binding b
+    JOIN follow_consumption f USING(scope_key) JOIN follow_target t USING(scope_key,message_id)
+    JOIN follow_confirmation c USING(scope_key,message_id,revision,generation) WHERE f.trigger_id=?`).all(triggerId))
+    .toEqual([{owner:ticket.matterId,target:ticket.id}])
+  expect(current.inputs.filter(input=>input.kind==='trigger' && input.triggerId===triggerId)).toMatchObject([{context:true}])
+  expect(current.undelivered).toEqual([])
+  const prompts=readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line).prompt)
+  expect(prompts.filter(prompt=>prompt.includes(reply.text))).toHaveLength(1)
+  expect(prompts.at(-1)).toContain('"context":true')
+  expect(prompts.at(-1)).not.toContain('"requesterFollowup":true')
+})
+
+it('keeps two separately authorized deliveries on one matter across the panel and Mate',async()=>{
+  const workspace=await startDirect({},'已核对，等待验收。')
+  const first=await acceptDirect(workspace,dingTalkMessage('inspect',{text:'排查混剪上传卡住'}),'排查混剪上传')
+  await runtime.idle()
+  const owner=runtime.store.tickets.get(first)!.matterId!
+  expect(runtime.store.db.prepare('SELECT ticket,turn FROM matter_dispatch WHERE matter=?').all(owner))
+    .toMatchObject([{ticket:first,turn:'turn-0'}])
+  const message=dingTalkMessage('verify',{text:'请单独核对混剪上传的兼容性'})
+  expect(runtime.receiveDingTalk(message)).toBe('stored')
+  await runtime.idle()
+  const trigger_id=key('dingtalk',message.conversationId,message.messageId)
+  await route({kind:'accept',trigger_id,codex_workspace:workspace,title:'核对兼容性',matter_id:owner,
+    reviewed_ticket_ids:[first],reason:'独立验证兼容性',acknowledgement:'我来核对兼容性。'})
+  await runtime.idle()
+  const children=runtime.store.tickets.list().filter(t=>t.matterId===owner)
+  expect(children).toHaveLength(2)
+  const list=await api('GET','works')
+  expect(list.body).toMatchObject({version:1,items:[{kind:'matter',id:owner,ticketCount:2}]})
+  const detail=await api('GET','works/'+owner)
+  expect(detail.status).toBe(200)
+  expect(detail.body).toMatchObject({aggregate:{id:owner,tickets:expect.arrayContaining(children.map(t=>expect.objectContaining({id:t.id})))}})
+  const mate=await api('GET','mate/snapshot')
+  expect(mate.body).toMatchObject({version:1,tickets:[{matterId:owner}],linkedTickets:[{matterId:owner},{matterId:owner}]})
+})
+
+it('reconciles an accepted Codex input after a lost send receipt without a second send', async()=>{
+  const workspace=await startDirect({},'已核对，等待验收。',true)
+  const id=await acceptDirect(workspace)
+  await runtime.idle()
+  const before=runtime.store.tickets.get(id)!
+  const db=runtime.store.db
+  const binding=JSON.parse(String(db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(id)?.value))
+  const queued=runtime.engine.note(id,'补充一个测试样本')
+  await runtime.idle()
+  const calls=join(directory,'codex-direct-calls.jsonl')
+  const sent=readFileSync(calls,'utf8').trim().split('\n')
+  expect(sent).toHaveLength(2)
+  const prompt=JSON.parse(sent[1]!).prompt
+  const operation=prompt.match(/Dispatch ([a-f0-9-]+)\./)[1]
+  // Restore the local state at the durable pre-send boundary, keeping the bridge's received turn.
+  runtime.store.atomic(()=>{
+    runtime.store.tickets.save(queued)
+    db.prepare('UPDATE codex_ticket_binding SET value=? WHERE ticket=?').run(JSON.stringify({...binding,state:'running',
+      current:{id:operation,assignment:before.assignments.at(-1)!.id,prompt,inputs:queued.undelivered,creating:false}}),id)
+    db.prepare("UPDATE matter_dispatch SET state='unknown',turn=NULL WHERE id=?").run(operation)
+  })
+  await restart(runtime.machine)
+  await runtime.ready
+  await runtime.idle()
+  expect(readFileSync(calls,'utf8').trim().split('\n')).toHaveLength(2)
+  expect(runtime.store.tickets.get(id)?.undelivered).toEqual([])
+  expect(runtime.store.db.prepare('SELECT turn,state FROM matter_dispatch WHERE id=?').get(operation)).toMatchObject({turn:'turn-1',state:'completed'})
 })

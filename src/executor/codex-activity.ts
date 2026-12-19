@@ -116,6 +116,15 @@ function observe(row: z.infer<typeof indexRow>, workspace: string, lines: string
     progress: state === 'completed' ? excerpt(final) ?? progress : progress, pending }
 }
 
+export function codexIndexRows(home: string, from: number, to?: number, limit?: number) {
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true })
+  try {
+    return db.prepare(`SELECT id, cwd, rollout_path, title, updated_at FROM threads WHERE archived = 0 AND updated_at >= ? AND updated_at < ?
+      AND source IN ('cli', 'vscode', '{"custom":"atlas"}', '{"custom":"chatgpt"}') ORDER BY updated_at DESC, id LIMIT ?`)
+      .all(Math.floor(from / 1000), to === undefined ? Number.MAX_SAFE_INTEGER : Math.floor(to / 1000), limit ?? -1)
+  } finally { db.close() }
+}
+
 export async function localCodexActivity(projectPaths: readonly string[], signal: AbortSignal, now = Date.now(),
   codexHome = process.env.CODEX_HOME || join(homedir(), '.codex'), includeFinished = false,
   range?: { from: number; to: number }): Promise<CodexActivity[]> {
@@ -123,13 +132,7 @@ export async function localCodexActivity(projectPaths: readonly string[], signal
     .flatMap(result => result.status === 'fulfilled' ? [result.value] : []))]
   if (!roots.length && !range) throw new Error('No configured Codex workspace is readable')
   const home = await realpath(codexHome)
-  const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true })
-  let rows
-  try {
-    rows = db.prepare(`SELECT id, cwd, rollout_path, title, updated_at FROM threads WHERE archived = 0 AND updated_at >= ? AND updated_at < ?
-      AND source IN ('cli', 'vscode', '{"custom":"atlas"}', '{"custom":"chatgpt"}') ORDER BY updated_at DESC, id ${range ? '' : 'LIMIT 500'}`)
-      .all(Math.floor((range?.from ?? now - 48 * hour) / 1000), range ? Math.floor(range.to / 1000) : Number.MAX_SAFE_INTEGER)
-  } finally { db.close() }
+  const rows = codexIndexRows(home, range?.from ?? now - 48 * hour, range?.to, range ? undefined : 500)
   const activities: CodexActivity[] = []
   let inspected = 0
   for (const value of rows) {

@@ -90,6 +90,9 @@ it.each(['dingtalk', 'feishu', 'another-source'])('verifies requester follow-ups
   h.engine.receive(trigger('6', { source, actor: { ...owner, source: 'different-source' }, threads: [work] }))
   h.engine.receive(trigger('8', { source, actor: owner, addressed: 'direct', threads: [{ source, id: 'filtered' }], meta: { blocked: true } }))
   h.engine.attach(id, '8')
+  h.engine.receive(trigger('9', { source, actor: owner, addressed: 'mention', threads: [{ source, id: 'evidence' }] }))
+  const attached = h.engine.attach(id, '9', undefined, false, true)
+  expect(attached.inputs.at(-1)).toMatchObject({ kind: 'trigger', triggerId: '9', context: true })
   h.setVersion('revoked')
   h.engine.receive(trigger('7', { source, actor: owner, threads: [work] }))
 

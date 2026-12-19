@@ -27,7 +27,7 @@ function go(next) {
   const hash = state.tab === 'work' ? `work/${state.id}` : state.tab
   if (location.hash.slice(1) !== hash) history.replaceState(null, '', `#${hash}`)
   document.querySelectorAll('[data-tab]').forEach(a => a.classList.toggle('on', a.dataset.tab === (state.tab === 'work' ? 'works' : state.tab)))
-  view.innerHTML = { home, works, work, messages, settings }[state.tab](); window.scrollTo(0, 0)
+  view.innerHTML = { home, works, work, messages, collection, settings }[state.tab](); window.scrollTo(0, 0)
 }
 
 function workRow(w) {
@@ -158,4 +158,4 @@ document.addEventListener('click', event => {
     <div class="foot"><button class="btn" data-close>取消</button><a class="btn primary" href="../eval/index.html#case/zhongzhuan">建案例</a></div></div>`
 })
 const [route, id] = location.hash.slice(1).split('/')
-go(route === 'work' && P.works.some(w => w.id === id) ? { tab: 'work', id } : ['works', 'messages', 'settings'].includes(route) ? { tab: route } : { tab: 'home' })
+go(route === 'work' && P.works.some(w => w.id === id) ? { tab: 'work', id } : ['works', 'messages', 'collection', 'settings'].includes(route) ? { tab: route } : { tab: 'home' })

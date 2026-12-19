@@ -180,3 +180,9 @@ An Eval in progress does not expire during a pause; its deadline moves later by 
 ### Invalid configuration
 
 A stored Source configuration that its kind rejects disables that Source instance.
+
+## 事项协议 v1（工作区）
+
+人工轮次只对绑定目标复核。静默只触发复核，保留未解决的问题。
+
+运行时开启 live 跟进后，钉钉订阅按事项、连接、会话和采集代次唯一。工单增减不改变游标。版本确认归事项，批次和动作记录实际目标。共同引用、仅有相同编号和已结束目标的后续消息只供事项研判。延迟动作执行前重新检查目标、来源版本、权限和会话积压。暂停期间保留游标，恢复后补读。共享上下文涉及已撤权工单时暂停整个事项的消费。

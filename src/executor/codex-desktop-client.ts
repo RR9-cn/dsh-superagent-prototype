@@ -25,7 +25,7 @@ interface Vendor {
   DesktopTaskDelivery: new (options: { relay: unknown; security: Security; accountContext: () => { codex: string } }) => Delivery
   NativeDesktopRelay: new () => unknown
   BridgeSecurityPolicy: new (env: Record<string, string | undefined>) => Security
-  readCodexAccountContext(): AccountContext
+  readCodexAccountContext(options?: { root: string }): AccountContext
   nativeRelayStatus(): { enabled: boolean; socketPath: string; reason: string | null }
   readRelayConfig(): RelayConfig | null
   resolveCodexDesktopNodeBin(): { path: string; source: string }

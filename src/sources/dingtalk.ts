@@ -63,7 +63,7 @@ export function dingTalkRequesterConfirmation(trigger: Trigger): boolean {
 }
 
 export type DingTalkIntakeResult = ReceiveResult
-  | { manual: 'invalid_message' | 'outside_pilot' }
+  | { manual: 'invalid_message' | 'outside_pilot' | 'collection_unavailable' }
 export interface DingTalkIntake {
   readonly scope: DingTalkPilotScope
   getTrigger(id: string): Trigger | undefined

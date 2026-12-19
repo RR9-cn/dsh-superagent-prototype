@@ -45,6 +45,14 @@ describe('configuration schema', () => {
     expect(machineOf(Config(minimal({ repositoryPath: '/srv/widgets' }))).repositoryPath).toBe('/srv/widgets')
     expect(() => Config(minimal({ repositoryPath: 'widgets' }))).toThrow()
   })
+  it('leaves the test Jenkins instance disabled unless explicitly enabled', () => {
+    const instance = { id: 'acktest', environment: 'test', discovery: 'local-repositories',
+      url: 'http://ci-acktest.fshows.com:8888/jenkins/' }
+    const legacy = { enabled: true, url: 'https://legacy.invalid/ci/', jobs: ['test'] }
+    expect(machineOf(Config(minimal({ jenkins: { instances: [instance] } }))).jenkins?.instances?.[0])
+      .toMatchObject({ ...instance, enabled: false, allowHttp: false })
+    expect(machineOf(Config(minimal({ jenkinsCollection: legacy }))).jenkinsCollection).toEqual(legacy)
+  })
   it('runs direct Codex execution on the built-in client unless an external Bridge launcher is configured', () => {
     const codex = { codexProjectPaths: ['/srv/coding'], dingTalkProfile: 'corp:user' }
     expect(machineOf(Config(minimal(codex))).codexExecutor)
@@ -76,4 +84,16 @@ describe('setup', () => {
     program(join(dir, 'bin', 'lark-cli'), 'echo "not configured" >&2; exit 1')
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
   })
+})
+
+it('keeps formal discovery and ordinary-group matter creation opt-in and accepts scoped rollout settings', () => {
+  const baseline=machineOf(Config(minimal()))
+  expect(baseline.discoveryMode).toBeUndefined()
+  expect(baseline.followMode).toBeUndefined()
+  expect(baseline.discoveryMatterEnabled).toBeUndefined()
+  const config=machineOf(Config(minimal({discoveryMode:'live',followMode:'live',discoveryLiveConversations:['room'],
+    followLiveWorkIds:['ticket'],discoveryMatterEnabled:false})))
+  expect(config).toMatchObject({discoveryMode:'live',followMode:'live',discoveryLiveConversations:['room'],followLiveWorkIds:['ticket']})
+  expect(config.discoveryMatterEnabled).toBeUndefined()
+  expect(machineOf(Config(minimal({discoveryMatterEnabled:true}))).discoveryMatterEnabled).toBe(true)
 })

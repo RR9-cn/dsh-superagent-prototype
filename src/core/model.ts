@@ -239,7 +239,7 @@ export interface Assignment {
 export type TicketInput =
   /** A Trigger on one of its Threads, or attached to it; `human` when a person wrote it. */
   | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
-    /** It reached the ticket only on a Thread its Executor follows for context. */
+    /** Background evidence from a context subscription or a partial answer. Carries no authority. */
     context?: true
     /** The host verified the requester and linked this follow-up to this ticket. */
     requesterFollowup?: true
@@ -281,6 +281,7 @@ export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'sto
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
+  matterId?: string
   id: string
   title: string
   decisionId: string

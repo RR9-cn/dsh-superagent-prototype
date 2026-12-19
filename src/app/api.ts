@@ -1,3 +1,7 @@
+import type { DelegationQuery } from './collection/codex-delegation-read.ts'
+import type { ChangeQuery, MessageQuery } from './collection/read.ts'
+import type { Collection } from './collection/index.ts'
+import type { CollectionFilter, CollectionSource } from './collection/store.ts'
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
@@ -26,6 +30,9 @@ interface Paged { offset?: number; limit?: number }
 type Delivery = 'injected' | 'pending'
 
 export interface Api {
+  'POST mate/quiet': {body:{quiet:boolean};response:{changed:true}}
+  'POST mate/initiative': {body:{level:'remind'|'ask'|'announce'};response:{changed:true}}
+  'POST mate/steps/approve': {body:{workId:string;stepId:string};response:{changed:true}}
   'GET mate/snapshot': { response: ReturnType<typeof import('./mate.ts').mateSnapshot> }
   'POST mate/tickets/:id/accept-review': { body: { updatedAtMs: number; reason?: string }; response: { completed: true } }
   'POST mate/tickets/:id/answer': { body: { updatedAtMs: number; text: string }; response: { answered: true } }
@@ -39,11 +46,20 @@ export interface Api {
   'POST evals/runs': { body: { cases?: string[]; repeat?: number }; response: { id: string } }
   'GET evals/runs/:id': { response: NonNullable<ReturnType<import('./evals/api.ts').EvalApi['run']>> }
   'POST evals/runs/stop': { response: { stopped: boolean } }
+  'GET collection': { query?: { source?: CollectionSource; offset?: number; consumptionOffset?: number }; response: ReturnType<Collection['view']> }
+  'GET collection/records': { query?: Partial<CollectionFilter>; response: ReturnType<Collection['records']> }
+  'GET collection/delegations': { query: Omit<DelegationQuery, 'limit'> & { limit?: number }; response: Awaited<ReturnType<Collection['delegations']>> }
+  'GET collection/messages': { query?: Partial<MessageQuery>; response: ReturnType<Collection['messages']> }
+  'GET collection/changes': { query: Omit<ChangeQuery, 'limit'> & { limit?: number }; response: ReturnType<Collection['changes']> }
+  'POST collection/check': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
+  'POST collection/readback': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
   'GET messages': { query?: Paged & { result?: MessageResult }; response: import('./views/messages.ts').MessageListView }
-  'GET works': { query?: Paged & { group?: WorkGroup }; response: import('./views/works.ts').WorkListView }
+  'POST matters/:id/change': {body:{revision:number;action:'pause'|'resume'|'supplement'|'complete';text:string;type:'fact'|'hypothesis'|'decision'|'question'};response:{changed:boolean}}
+  'GET works': { query?: Paged & { group?: WorkGroup; q?:string; today?:string; tracking?:string; feed?:string }; response: import('./views/works.ts').WorkListView }
   'GET works/:id': { response: import('./views/works.ts').WorkDetailView }
   'GET works/:id/followup': { response: ReturnType<typeof import('./work-followup.ts').followView> }
   'POST mate/steps/hold': { body: { workId: string; stepId: string }; response: { held: true } }
+  'POST mate/tickets/:id/visible-step': { body: { stepId:string }; response: { visible:boolean } }
   'POST mate/tickets/:id/hold-step': { body: { stepId: string }; response: { held: true } }
   'POST mate/tickets/:id/wait-longer': { body: { updatedAtMs: number }; response: { until: string } }
   'POST mate/matters/dismiss': { body: { items: { id: string; at: string }[] }; response: { dismissed: string[] } }

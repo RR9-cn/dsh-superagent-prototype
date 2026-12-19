@@ -1,0 +1,270 @@
+{
+  "id": "mobile-waiting-evidence",
+  "title": "视频切片卡住后分批收到复测、机型答复与兼容性线索",
+  "from": "2026-12-19 11:05:00",
+  "to": "2026-12-19 11:40:00",
+  "conversations": [
+    "room"
+  ],
+  "operator": {
+    "id": "me",
+    "selfChat": "self"
+  },
+  "builtAt": "2026-12-19T03:40:00.000Z",
+  "codex": [
+    {
+      "threadId": "test-chat",
+      "workspace": "/work/relay",
+      "role": "dsh"
+    }
+  ],
+  "signals": [
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:05:00.000Z",
+      "conversationId": "room",
+      "messageId": "request",
+      "senderId": "requester",
+      "sender": "requester",
+      "messageType": "text",
+      "text": "请排查 relay 视频上传一直显示切片中，核对兼容性",
+      "operator": false,
+      "seenLive": true,
+      "addressed": "mention"
+    },
+    {
+      "threadId": "test-chat",
+      "workspace": "/work/relay",
+      "role": "dsh",
+      "kind": "codex",
+      "at": "2026-12-19T03:05:30.000Z",
+      "endedAt": "2026-12-19T03:06:00.000Z",
+      "by": "dsh",
+      "turnId": "question",
+      "status": "completed",
+      "tools": 1,
+      "final": "DSH_QUESTION {\"question\":\"请补充卡住时的录屏、手机型号、应用版本和时间，点「知道了」之后是否仍显示切片中？\"}"
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:08:00.000Z",
+      "conversationId": "room",
+      "messageId": "op0",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "我这边试了两次，处理还是挺快的",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:08:06.000Z",
+      "conversationId": "room",
+      "messageId": "op1",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "你用的手机型号是什么",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:08:10.000Z",
+      "conversationId": "room",
+      "messageId": "op2",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "看录屏还没到视频识别那一步，卡在切片里了",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:08:13.000Z",
+      "conversationId": "room",
+      "messageId": "op3",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "可能吧",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "threadId": "test-chat",
+      "workspace": "/work/relay",
+      "role": "dsh",
+      "kind": "codex",
+      "at": "2026-12-19T03:11:40.000Z",
+      "endedAt": "2026-12-19T03:12:20.000Z",
+      "by": "dsh",
+      "turnId": "review",
+      "status": "completed",
+      "tools": 1,
+      "final": "已记录复测情况，机型仍待核对。"
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:16:20.000Z",
+      "conversationId": "room",
+      "messageId": "op4",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "另一个库存项目也失败了",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:16:44.000Z",
+      "conversationId": "room",
+      "messageId": "reply",
+      "senderId": "tester",
+      "sender": "tester",
+      "messageType": "text",
+      "text": "示例机型 A90@同事",
+      "operator": false,
+      "seenLive": true,
+      "addressed": "mention",
+      "quotedMessageId": "op1"
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:17:00.000Z",
+      "conversationId": "room",
+      "messageId": "op5",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "好的收到",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:17:30.000Z",
+      "conversationId": "room",
+      "messageId": "op6",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "能不能再试试？",
+      "operator": true,
+      "seenLive": true
+    },
+    {
+      "kind": "dingtalk",
+      "at": "2026-12-19T03:17:56.000Z",
+      "conversationId": "room",
+      "messageId": "op7",
+      "senderId": "me",
+      "sender": "me",
+      "messageType": "text",
+      "text": "看日志应该是前端切片，估计需要兼容新系统",
+      "operator": true,
+      "seenLive": true
+    }
+  ],
+  "labels": [
+    {
+      "when": "11:05:00",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "request",
+      "action": "ticket",
+      "work": "视频切片"
+    },
+    {
+      "when": "11:08:00",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": true,
+      "work": "视频切片",
+      "action": "existing"
+    },
+    {
+      "when": "11:08:06",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": false
+    },
+    {
+      "when": "11:08:10",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": true,
+      "work": "视频切片",
+      "action": "existing"
+    },
+    {
+      "when": "11:08:13",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": false
+    },
+    {
+      "when": "11:16:20",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": false
+    },
+    {
+      "when": "11:16:44",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "followup",
+      "delivered": true,
+      "work": "视频切片",
+      "action": "existing"
+    },
+    {
+      "when": "11:17:00",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": false
+    },
+    {
+      "when": "11:17:30",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": false
+    },
+    {
+      "when": "11:17:56",
+      "status": "confirmed",
+      "step": "none",
+      "sent": false,
+      "category": "operator_out",
+      "delivered": true,
+      "work": "视频切片",
+      "action": "existing"
+    }
+  ],
+  "checks": [
+    {
+      "then": "work_count",
+      "equals": 1
+    }
+  ],
+  "origin": "脱敏合成，引用答复由 at-me 先到，218ms 后 all-group 补全"
+}

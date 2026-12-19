@@ -1,3 +1,8 @@
+import { Collection } from '../src/app/collection/index.ts'
+import { CollectionStore } from '../src/app/collection/store.ts'
+import { CodexCollection } from '../src/app/collection/codex.ts'
+import { DingTalkCollection } from '../src/app/collection/dingtalk.ts'
+import { JenkinsCollection } from '../src/app/collection/jenkins.ts'
 import { expect, it, vi } from 'vitest'
 import { z } from "zod"
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -170,4 +175,96 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('requires the local management headers and a valid source for collection actions', async () => {
+  const run = vi.fn()
+  const view = vi.fn(() => ({ sources: [], logs: { items: [], total: 0 } }))
+  const records = vi.fn(() => ({ items: [], more: false }))
+  const call = serve({ collection: { run, view, records } })
+  expect((await call('POST', 'collection/readback', { source: 'jenkins' }, { origin: 'https://example.invalid' })).status).toBe(403)
+  expect((await call('GET', 'collection/records', undefined, { 'x-orchestrator-request': undefined })).status).toBe(403)
+  expect((await call('POST', 'collection/check', { source: 'unrecognized' })).status).toBe(400)
+  expect(run).not.toHaveBeenCalled()
+  expect((await call('POST', 'collection/check', { source: 'jenkins' })).status).toBe(200)
+  expect(run).toHaveBeenCalledExactlyOnceWith('check', 'jenkins')
+  expect((await call('GET', 'collection?source=dingtalk&offset=5')).status).toBe(200)
+  expect(view).toHaveBeenLastCalledWith('dingtalk', 5)
+  expect((await call('GET', 'collection?consumptionOffset=30')).status).toBe(200)
+  expect(view).toHaveBeenLastCalledWith(undefined, 0, 30)
+  expect((await call('GET', 'collection/records?source=jenkins&build=5&after=10&instance=acktest&sourceEnvironment=test')).status).toBe(200)
+  expect(records).toHaveBeenLastCalledWith({ source: 'jenkins', build: 5, after: 10, instance: 'acktest', sourceEnvironment: 'test', offset: 0, limit: 20 })
+})
+
+it('checks management access and requires exactly one delegation anchor', async () => {
+  const delegations = vi.fn(() => ({ items: [], pending: [], agentActivity: [], more: false }))
+  const call = serve({ collection: { delegations } })
+  const id = '01234567-1234-7123-8123-000000000001'
+  const base = 'collection/delegations'
+  expect((await call('GET', base + '?workId=work', undefined, { 'x-orchestrator-request': undefined })).status).toBe(403)
+  for (const query of ['', '?workId=w&threadId=' + id, '?workId=w&turnId=' + id, '?threadId=bad'])
+    expect((await call('GET', base + query)).status).toBe(400)
+  expect(delegations).not.toHaveBeenCalled()
+  expect((await call('GET', base + '?threadId=' + id + '&direction=incoming')).status).toBe(200)
+  expect(delegations).toHaveBeenCalledExactlyOnceWith({ threadId: id, direction: 'incoming', limit: 20 })
+  expect((await call('GET', base + '?workId=w&limit=101')).status).toBe(200)
+  expect(delegations).toHaveBeenLastCalledWith({ workId: 'w', limit: 100 })
+})
+
+it('serves authorized normalized message snapshots and incremental changes with strict query scope', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'collection-http-'))
+  const store = new Store(join(directory, 'db.sqlite'))
+  try {
+    const journal = new CollectionStore(store)
+    const signal = new AbortController().signal
+    const ding = new DingTalkCollection(journal, { cli: 'fixture', profile: 'corp:actor' }, vi.fn(), signal, () => true)
+    const collection = new Collection(journal, { dingtalk: ding, codex: new CodexCollection(journal, [], signal),
+      jenkins: new JenkinsCollection(journal, undefined, signal) }, signal, () => ({ state: 'unavailable' }))
+    const call = serve({ store, collection })
+    const base = 'collection/messages?source=dingtalk&conversationId=room'
+    expect((await call('GET', base, undefined, { 'x-orchestrator-request': undefined })).status).toBe(403)
+    const at = Date.now()
+    const write = (id: string, text: string) => ding.live({ message_id: id, conversation_id: 'room',
+      create_time: at, content: text, sender_open_dingtalk_id: 'test-peer' }, 'all-group')
+    write('first', 'isolated first message')
+    const snapshot = await call('GET', base)
+    expect(snapshot).toMatchObject({ status: 200, body: { waterline: 1, items: [{
+      kind: 'message', conversationId: 'room', parts: [{ type: 'text', text: 'isolated first message' }],
+    }] } })
+    write('second', 'isolated second message')
+    const changes = 'collection/changes?source=dingtalk&conversationId=room&after=' + encodeURIComponent(String(snapshot.body.changeCursor))
+    expect(await call('GET', changes)).toMatchObject({ status: 200, body: { more: false, items: [
+      { op: 'upsert', seq: 2, item: { parts: [{ type: 'text', text: 'isolated second message' }] } },
+    ] } })
+    expect((await call('GET', changes + '&offset=1')).status).toBe(400)
+    expect((await call('GET', base + '&replyTo=' + '1'.repeat(32))).status).toBe(400)
+    expect(await call('GET', changes.replace('conversationId=room', 'conversationId=other'))).toMatchObject({
+      status: 409, body: { code: 'collection_reset_required' },
+    })
+    const legacy = await call('GET', 'collection/records?source=dingtalk&after=1')
+    expect(legacy.body.items).toMatchObject([{ kind: 'message', text: 'isolated second message' }])
+    expect(legacy.body.items).not.toMatchObject([{ normalized: expect.anything() }])
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+it('shares Mate preferences, holds pending steps on change and rejects bypassing the notice',async()=>{
+  const directory=mkdtempSync(join(tmpdir(),'mate-level-'))
+  const store=new Store(join(directory,'db.sqlite'),undefined,true)
+  try {
+    const {workStep}=await import('../src/app/work-steps.ts')
+    const call=serve({store})
+    const at=new Date().toISOString()
+    const step={id:'proposal',workId:'one',kind:'ticket' as const,title:'核对',step:'查进度',reason:'有更新',
+      proposedAt:at,dueAt:at,state:'announced' as const,evidence:[]}
+    store.set(workStep('one'),step)
+    expect((await call('POST','mate/initiative',{level:'do'})).status).toBe(400)
+    expect((await call('POST','mate/initiative',{level:'ask'})).status).toBe(200)
+    expect(store.get(workStep('one'))?.state).toBe('held')
+    expect((await call('POST','mate/quiet',{quiet:true})).status).toBe(200)
+    expect((await call('GET','mate/snapshot')).body).toMatchObject({quiet:true,initiative:'ask'})
+    expect((await call('POST','mate/steps/approve',{workId:'one',stepId:'proposal'})).status).toBe(400)
+  }finally{ store.close();rmSync(directory,{recursive:true,force:true}) }
 })
