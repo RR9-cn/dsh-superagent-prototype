@@ -2,7 +2,7 @@
  * Messages: every message that came in, newest first, with what DSH did with it and the work it went to. The Source state,
  * Threads and Decision log it replaces as tabs stay one click away under it.
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { MESSAGE_RESULTS, type ApiResponse, type MessageResult } from '../app/api.ts'
 import { usePoll } from './api.ts'
 import { Pill, Tag, type TagTone } from './controls.tsx'
@@ -48,7 +48,13 @@ function MessageLine({ item }: { item: Item }) {
 export function MessagesPage({ result }: { result: MessageResult }) {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(50)
-  const { data, error } = usePoll(() => call('GET messages', { query: { result, limit } }), [result, limit])
+  const { data, error, reload } = usePoll(() => call('GET messages', { query: { result, limit } }), [result, limit])
+  // One early refresh while names warm up. Slow or unavailable DWS falls back to normal polling.
+  useEffect(() => {
+    if (!data?.namesPending) return
+    const timer = setTimeout(() => { if (!document.hidden) void reload() }, 1000)
+    return () => clearTimeout(timer)
+  }, [data?.namesPending, result, limit, reload])
   const show = (value: MessageResult) => { setLimit(50); navigate({ page: 'messages', query: value === 'all' ? {} : { result: value } }, true) }
   return <>
     <h1 className="dt-page-heading">{t("tab.messages")}</h1>

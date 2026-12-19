@@ -36,7 +36,7 @@ import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
 import { localCodexActivity, type CodexActivity } from '../executor/codex-activity.ts'
 import { dingTalkRoutingContext, DINGTALK_CONTEXT_LIMIT } from '../sources/dingtalk-context.ts'
-import { dingTalkOriginLabels, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
+import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult, type DingTalkMeta } from '../sources/dingtalk.ts'
 import { MasterAssessor } from './assessment.ts'
@@ -144,6 +144,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly dingTalk?: DingTalkIntake
   private notifyDingTalk?: ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, followup: string): void }
   private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
+  messageSenders?: ReturnType<typeof messageSenders>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private dingTalkListener?: DingTalkListener
   private readonly collection: Collection
@@ -296,6 +297,7 @@ export class Runtime extends Service implements SourceHost {
           () => !this.closing() && setup.configured() && sources.instance(DINGTALK)?.enabled === true)
         this.readDingTalkContext = dingTalkRoutingContext(pilotCommand, dws)
         this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws)
+        this.messageSenders = messageSenders(pilotCommand, dws, this.lifetime)
         if (memory && machine.dingTalkMemoryPull !== false) {
           dingTalkMemoryPull({ store, effects, config: dws, command: sharedRead, signal: this.lifetime,
             enabled: () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true,
@@ -829,6 +831,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+      get messageSenders() { return runtime.messageSenders },
       dingTalkOriginLabels: origin => runtime.dingTalkOriginLabels?.(origin) ?? Promise.resolve({}),
       backfillCodexMatters: this.backfillCodexMatters, codexConnection: this.codexConnection,
       evals: this.evals, collection: this.collection,

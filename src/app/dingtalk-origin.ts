@@ -51,3 +51,49 @@ export function dingTalkOriginLabels(command: PilotCommand, config: DingTalkCli)
     }
   }
 }
+
+/** Per-profile sender labels for the message stream. Detail views still verify exact origins. */
+export function messageSenders(command: PilotCommand, config: DingTalkCli, signal: AbortSignal) {
+  const cache = new Map<string, { name?: string; expires: number }>()
+  let busy = false
+  async function fill(batch: DingTalkOrigin[]) {
+    const found = new Map<string, string>()
+    try {
+      const ids = [...new Set(batch.map(o => o.messageId))]
+      const result = await command(config.cli, ['chat', '+messages-mget', '--msg-ids', ids.join(','), '--no-reactions',
+        '--profile', config.profile, '--format', 'json'], { signal, timeoutMs: 8000 })
+      for (const row of messages.parse(readPilotJson(result, 'DWS message senders')).messages) {
+        if (row.sender?.trim() && batch.some(o => o.senderId === row.senderId && o.messageId === row.messageId
+          && o.conversationId === row.conversationId)) found.set(row.senderId, row.sender.trim())
+      }
+    } catch {
+      // Names are optional. Back off on failures rather than retrying on every panel poll.
+    } finally {
+      for (const { senderId } of batch) {
+        const name = found.get(senderId)
+        const previous = cache.get(senderId)?.name
+        cache.delete(senderId)
+        cache.set(senderId, { name: name ?? previous, expires: Date.now() + (name ? 30 * 60_000 : 60_000) })
+      }
+      while (cache.size > 2000) cache.delete(cache.keys().next().value!)
+      busy = false
+    }
+  }
+  return (origins: DingTalkOrigin[]) => {
+    const names = new Map<string, string>()
+    const missing = new Map<string, DingTalkOrigin>()
+    const now = Date.now()
+    for (const origin of origins) {
+      const entry = cache.get(origin.senderId)
+      if (entry?.name) names.set(origin.senderId, entry.name)
+      if (entry && entry.expires > now || missing.size >= 50 || missing.has(origin.senderId)) continue
+      if (id.safeParse(origin.senderId).success && id.safeParse(origin.conversationId).success &&
+          /^[\w:@.+=/-]{1,160}$/.test(origin.messageId)) missing.set(origin.senderId, origin)
+    }
+    if (!busy && missing.size && !signal.aborted) {
+      busy = true
+      void fill([...missing.values()])
+    }
+    return { names, pending: busy && missing.size > 0 }
+  }
+}

@@ -68,4 +68,4 @@ export function messageList(host: ViewHost, result: MessageResult, offset: numbe
     ...row, ...({} as { senderName?: string }) }))
   return { items, counts, since: rows.at(-1)?.trigger.at ?? null, next_offset: offset + limit < shown.length ? offset + limit : null }
 }
-export type MessageListView = ReturnType<typeof messageList>
+export type MessageListView = ReturnType<typeof messageList> & { namesPending?: boolean }

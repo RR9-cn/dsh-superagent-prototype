@@ -38,3 +38,17 @@ it('lists each message with what DSH did and the work it went to, keeps filtered
   await click('修复回归')
   expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
 })
+
+it('renders the list before sender lookup and refreshes names without waiting for the normal poll', async () => {
+  const { act } = await import('react')
+  server.messages = { ...server.messages, namesPending:true, items:[
+    {id:'early',at:'2026-09-23T00:00:00Z',source:'dingtalk',actor,human:true,text:'先显示消息',result:'ignored'},
+  ] }
+  await mount()
+  await click(tab(zh['tab.messages']))
+  expect(text()).toContain('先显示消息')
+  expect(text()).toContain('赵工')
+  server.messages = {...server.messages,namesPending:false,items:[{...server.messages.items[0]!,senderName:'姓名已补齐'}]}
+  await act(async()=>{await new Promise(resolve=>setTimeout(resolve,1200))})
+  expect(text()).toContain('姓名已补齐')
+})

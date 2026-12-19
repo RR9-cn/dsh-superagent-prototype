@@ -48,6 +48,7 @@ import type { EvalApi } from './evals/api.ts'
 export interface HttpHost {
   readonly store: Store
   readonly lifetime?: AbortSignal
+  messageSenders?: ReturnType<typeof import('./dingtalk-origin.ts').messageSenders>
   dingTalkOriginLabels?(origin: DingTalkOrigin): Promise<DingTalkOriginLabels>
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
@@ -139,13 +140,6 @@ export function stateView(runtime: HttpHost) {
     ...(runtime.machine.codexExecutor ? { codexExecution: true as const } : {}),
     ...(runtime.codexConnection ? { codex: runtime.codexConnection.summary() } : {}),
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
-}
-/** DingTalk display names of the senders of `origins`, one lookup per sender by one of their messages, at most 12. */
-async function senderNames(runtime: HttpHost, origins: readonly DingTalkOrigin[]): Promise<Map<string, string | undefined>> {
-  const first = new Map<string, DingTalkOrigin>()
-  for (const origin of origins) if (!first.has(origin.senderId)) first.set(origin.senderId, origin)
-  return new Map(await Promise.all([...first.values()].slice(0, 12).map(async origin =>
-    [origin.senderId, (await runtime.dingTalkOriginLabels?.(origin).catch((): DingTalkOriginLabels => ({})))?.senderName] as const)))
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
@@ -342,8 +336,12 @@ function routes(runtime: HttpHost): Routes {
     'GET messages': async ({ query }) => {
       const { result, offset, limit } = MessagesQuery.parse(query)
       const list = messageList(views(runtime), result, offset, limit)
-      const names = await senderNames(runtime, list.items.flatMap(item => item.origin ? [item.origin] : []))
-      return { ...list, items: list.items.map(item => item.origin && names.get(item.origin.senderId) ? { ...item, senderName: names.get(item.origin.senderId)! } : item) }
+      const senders = runtime.messageSenders?.(list.items.flatMap(item => item.origin && !item.operator ? [item.origin] : []))
+      if (!senders) return list
+      return { ...list, namesPending: senders.pending, items: list.items.map(item => {
+        const senderName = item.origin && senders.names.get(item.origin.senderId)
+        return senderName ? { ...item, senderName } : item
+      }) }
     },
     'POST matters/:id/change': async ({params,body})=>{
       const input=z.object({revision:z.number().int().positive(),action:z.enum(['pause','resume','supplement','complete']),
