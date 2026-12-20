@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<resources>
+  <color name="card">#242528</color>
+  <color name="ink">#faf9f6</color>
+  <color name="sub">#bbbdc4</color>
+  <color name="inner">#303135</color>
+  <color name="line">#19ffffff</color>
+  <color name="orange">#ff9a72</color>
+  <style name="MateTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowBackground">@color/card</item>
+  </style>
+</resources>

@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:orientation="vertical" android:background="@drawable/paper" android:paddingHorizontal="14dp" android:layout_width="match_parent" android:layout_height="match_parent">
+  <LinearLayout android:id="@+id/heading" android:layout_width="match_parent" android:layout_height="36dp" android:gravity="center_vertical">
+    <ImageView android:id="@+id/face" android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/mate"/>
+    <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="事项看板" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold" android:layout_marginStart="6dp"/>
+    <TextView android:id="@+id/sync" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:26 更新" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+  </LinearLayout>
+  <FrameLayout android:id="@+id/slot0" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center_vertical">
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="●" android:textSize="12sp" android:textColor="#E2683C" android:textStyle="bold"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+          <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="视频切片异常" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold"/>
+          <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:18" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+        </LinearLayout>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="视频已生成，等你定修复范围" android:textSize="13sp" android:textColor="@color/sub" android:textStyle="normal"/>
+      </LinearLayout>
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/line"/>
+  </FrameLayout>
+  <FrameLayout android:id="@+id/slot1" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center_vertical">
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="●" android:textSize="12sp" android:textColor="#4C9A6A" android:textStyle="bold"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+          <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="官网扫码下载页" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold"/>
+          <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:23" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+        </LinearLayout>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="iOS 已通过，还在验证安卓" android:textSize="13sp" android:textColor="@color/sub" android:textStyle="normal"/>
+      </LinearLayout>
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/line"/>
+  </FrameLayout>
+  <FrameLayout android:id="@+id/slot2" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center_vertical">
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="●" android:textSize="12sp" android:textColor="#5C7CA3" android:textStyle="bold"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+          <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="订单导出超时" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold"/>
+          <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:12" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+        </LinearLayout>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="分批导出已跑通，等数据组复核" android:textSize="13sp" android:textColor="@color/sub" android:textStyle="normal"/>
+      </LinearLayout>
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/line"/>
+  </FrameLayout>
+  <FrameLayout android:id="@+id/slot3" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center_vertical">
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="●" android:textSize="12sp" android:textColor="#4C9A6A" android:textStyle="bold"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+          <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="商户后台登录" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold"/>
+          <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:03" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+        </LinearLayout>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="登录已恢复，正在观察稳定性" android:textSize="13sp" android:textColor="@color/sub" android:textStyle="normal"/>
+      </LinearLayout>
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/line"/>
+  </FrameLayout>
+  <LinearLayout android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:visibility="gone" android:paddingHorizontal="14dp">
+    <ImageView android:layout_width="38dp" android:layout_height="38dp" android:src="@drawable/mate"/>
+    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="手上没有待跟进的事" android:textSize="15sp" android:textColor="@color/ink" android:textStyle="bold"/>
+      <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="有新进展时，我会放在这里。" android:textSize="12sp" android:textColor="@color/sub" android:textStyle="normal"/>
+    </LinearLayout>
+  </LinearLayout>
+  <TextView android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/line"/>
+  <LinearLayout android:layout_width="match_parent" android:layout_height="36dp" android:gravity="center_vertical">
+    <TextView android:id="@+id/all" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="全部 4 件　›" android:textSize="12sp" android:textColor="@color/ink" android:textStyle="bold"/>
+    <TextView android:id="@+id/need" android:layout_width="wrap_content" android:layout_height="match_parent" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="1 件需要你　›" android:textSize="12sp" android:textColor="@color/orange" android:textStyle="bold"/>
+  </LinearLayout>
+</LinearLayout>

@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:orientation="vertical" android:background="@drawable/paper" android:paddingHorizontal="14dp" android:layout_width="match_parent" android:layout_height="match_parent">
+  <LinearLayout android:id="@+id/heading" android:layout_width="match_parent" android:layout_height="30dp" android:gravity="center_vertical">
+    <ImageView android:id="@+id/face" android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/wants"/>
+    <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="今日简报" android:textSize="14sp" android:textColor="@color/ink" android:textStyle="bold" android:layout_marginStart="6dp"/>
+    <TextView android:id="@+id/sync" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="10:26 更新" android:textSize="11sp" android:textColor="@color/sub" android:textStyle="normal"/>
+  </LinearLayout>
+  <TextView android:id="@+id/lead" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="视频已切好，等你定修复范围" android:textSize="17sp" android:textColor="@color/ink" android:textStyle="bold" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="13sp" android:autoSizeMaxTextSize="18sp" android:autoSizeStepGranularity="1sp"/>
+  <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1.55" android:gravity="center_vertical" android:background="@drawable/strip" android:layout_marginBottom="7dp" android:minHeight="40dp">
+    <LinearLayout android:id="@+id/work" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_vertical" android:paddingHorizontal="7dp">
+      <ImageView android:layout_width="17dp" android:layout_height="17dp" android:src="@drawable/progress" android:tint="#4C9A6A"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <TextView android:id="@+id/workCount" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="2 件推进中" android:textSize="13sp" android:textColor="@color/ink" android:textStyle="bold"/>
+        <TextView android:id="@+id/workTitle" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="官网扫码下载页" android:textSize="12sp" android:textColor="@color/sub" android:textStyle="normal" android:layout_marginTop="2dp"/>
+      </LinearLayout>
+    </LinearLayout>
+    <TextView android:layout_width="1dp" android:layout_height="30dp" android:background="@color/line"/>
+    <LinearLayout android:id="@+id/waitGroup" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:gravity="center_vertical" android:paddingHorizontal="7dp">
+      <ImageView android:layout_width="17dp" android:layout_height="17dp" android:src="@drawable/waiting" android:tint="#5C7CA3"/>
+      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:gravity="center_vertical" android:orientation="vertical" android:layout_marginStart="7dp">
+        <TextView android:id="@+id/waitCount" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="1 件等回复" android:textSize="13sp" android:textColor="@color/ink" android:textStyle="bold"/>
+        <TextView android:id="@+id/waitTitle" android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical" android:includeFontPadding="false" android:singleLine="true" android:ellipsize="end" android:text="订单导出超时" android:textSize="12sp" android:textColor="@color/sub" android:textStyle="normal" android:layout_marginTop="2dp"/>
+      </LinearLayout>
+    </LinearLayout>
+  </LinearLayout>
+</LinearLayout>

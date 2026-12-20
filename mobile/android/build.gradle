@@ -1,0 +1,6 @@
+plugins { id 'base' }
+
+tasks.register('test', Exec) { commandLine 'bash', 'build.sh', 'test' }
+tasks.register('assembleDebug', Exec) { commandLine 'bash', 'build.sh', 'apk' }
+assemble.dependsOn assembleDebug
+check.dependsOn test
