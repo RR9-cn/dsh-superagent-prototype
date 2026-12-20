@@ -89,7 +89,7 @@ export class CodexConsumer {
         thread: String(binding.threadId), boundary: Number(binding.sentAt ?? Date.parse(ticket.createdAt)), binding: String(binding.turnId)}] : []
     })
     if (store.matterMode) for (const matter of new MatterMemory(store).list()) {
-      if (matter.ticketId || matter.dismissed || matter.closed || matter.paused) continue
+      if (matter.ticketId || matter.dismissed || matter.closed || matter.paused || matter.tracking==='record' || store.tickets.open().some(ticket=>ticket.matterId===matter.id)) continue
       for (const chat of store.get(workChats(matter.id)) ?? []) targets.push({target: matter.id, workspace:chat.workspace,
         thread:chat.threadId, boundary:Date.parse(chat.at), binding:chat.at})
     }
@@ -111,7 +111,7 @@ export class CodexConsumer {
     for (const subscription of subscriptions) {
       try {
         const workspace=String(subscription.workspace),threadId=String(subscription.thread)
-        const changed=Number(subscription.routed)===0 || await this.collection.codexThreadChanged(access,workspace,threadId,Number(subscription.routed),access.waterline)
+        const changed=!!thread || Number(subscription.routed)===0 || await this.collection.codexThreadChanged(access,workspace,threadId,Number(subscription.routed),access.waterline)
         const scopeKey=key(workspace,threadId)
         if(changed&&!snapshots.has(scopeKey)) snapshots.set(scopeKey,await this.collection.readCodexTurns(access,workspace,threadId,access.waterline))
         const turns=changed?snapshots.get(scopeKey)!:[]
@@ -135,14 +135,17 @@ export class CodexConsumer {
             if ((turn.startedAt ?? 0) <= boundary || turn.origin !== 'operator') continue
             const due = turn.endedAt === undefined ? null : turn.endedAt + 600_000
             const reason = turn.gaps.join(',') || null
-            store.db.prepare("UPDATE codex_delivery SET state='superseded' WHERE subscription=? AND epoch=? AND turn=? AND revision<>? AND state IN ('candidate','gap')")
+            store.db.prepare("UPDATE codex_delivery SET state='superseded' WHERE subscription=? AND epoch=? AND turn=? AND revision<>? AND state IN ('candidate','gap','assessment_pending')")
               .run(String(subscription.id),Number(subscription.epoch),turn.id,turn.revision)
             const receipt=store.db.prepare(`SELECT state,reason FROM codex_delivery WHERE subscription=? AND principal=? AND turn=? AND revision=?
               AND state IN ('adopted','excluded','discoverable') ORDER BY epoch DESC LIMIT 1`)
               .get(String(subscription.id),access.principal,turn.id,turn.revision)
+            const assessed=this.collection.assessment?.turnDisposition(scope,threadId,turn.id,String(subscription.target))
+            if(assessed&&!reason) store.db.prepare(`UPDATE codex_delivery SET state=?,reason=NULL WHERE subscription=? AND epoch=? AND turn=? AND revision=?
+              AND state IN ('candidate','assessment_pending')`).run(assessed,String(subscription.id),Number(subscription.epoch),turn.id,turn.revision)
             store.db.prepare(`INSERT OR IGNORE INTO codex_delivery VALUES(?,?,?,?,?,?,?,?,?,0)`)
               .run(String(subscription.id),Number(subscription.epoch),turn.id,turn.revision,
-                receipt?String(receipt.state):reason?'gap':'candidate',Date.now(),due,receipt?.reason??reason,access.principal)
+                receipt?String(receipt.state):reason?'gap':this.collection.assessment?.turnDisposition(scope,threadId,turn.id,String(subscription.target))??'candidate',Date.now(),due,receipt?.reason??reason,access.principal)
           }
           if (relations) {
             store.db.prepare('DELETE FROM codex_delegation_candidate WHERE subscription=? AND epoch=?').run(String(subscription.id),Number(subscription.epoch))

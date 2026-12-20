@@ -48,6 +48,11 @@ export class Intake extends EnginePart {
       }
       this.repo.threads.save(thread)
     }
+    const assessedMatter = this.options.intakeMatter?.(trigger)
+    if (assessedMatter) {
+      for (const [id,entry] of reached) if (entry.ticket.matterId!==assessedMatter) reached.delete(id)
+      for (const [id,ticket] of previouslyConfirmed) if (ticket.matterId!==assessedMatter) previouslyConfirmed.delete(id)
+    }
     if (this.options.requesterConfirmation) {
       const open = [...reached.values()].filter(({ ticket, context }) => !context && liveTicket(ticket))
       const eligible = open.length ? open.map(({ ticket }) => ticket) : [...previouslyConfirmed.values()]

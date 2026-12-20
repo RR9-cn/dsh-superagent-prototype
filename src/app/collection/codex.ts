@@ -119,12 +119,33 @@ export class CodexCollection {
   }
   async verifiedThread(workspace: string, threadId: string, principal: string) {
     const context = await this.delegationPartition()
-    if (!context?.verified || context.principal !== principal || canonical(workspace) !== workspace ||
-      !readableDirectory(workspace) || !this.roots().some(root => within(root, workspace))) return
+    if (!context?.verified || context.principal !== principal) return
+    const row = codexIndexRows(context.home, 0).find(row => row.id === threadId)
+    return this.verifyIndexedThread(workspace, threadId, context, row)
+  }
+  /** A page shares a single index snapshot. Never retain an authorization decision across reads. */
+  async verifiedFiles(requests: Map<string, { workspace: string; thread: string }>, principal: string) {
+    const files = new Map<string, string>()
+    if (!requests.size) return files
+    const context = await this.delegationPartition()
+    if (!context?.verified || context.principal !== principal) return files
+    const index = new Map(codexIndexRows(context.home, 0).map(row => [row.id, row]))
+    const batch = [...requests]
+    for (let start = 0; start < batch.length; start += 12) {
+      await Promise.all(batch.slice(start, start + 12).map(async ([id, { workspace, thread }]) => {
+        const verified = await this.verifyIndexedThread(workspace, thread, context, index.get(thread))
+        if (verified) files.set(id, verified.file)
+      }))
+    }
+    return files
+  }
+  private async verifyIndexedThread(workspace: string, threadId: string, context: DelegationPartition,
+    row: ReturnType<typeof codexIndexRows>[number] | undefined) {
+    if (canonical(workspace) !== workspace || !readableDirectory(workspace) ||
+      !this.roots().some(root => within(root, workspace))) return
     const cursor = this.journal.cursor<Cursor>(key('codex-rollout', context.home, threadId))
     if (!cursor || cursor.scope !== key(workspace) ||
-      this.journal.cursor<string>(key('codex-evidence-account', context.home, threadId, cursor.file)) !== principal) return
-    const row = codexIndexRows(context.home, 0).find(row => row.id === threadId)
+      this.journal.cursor<string>(key('codex-evidence-account', context.home, threadId, cursor.file)) !== context.principal) return
     if (!row || typeof row.cwd !== 'string' || canonical(row.cwd) !== workspace || typeof row.rollout_path !== 'string') return
     const file = await originalRollout(context.home, { id: threadId, cwd: row.cwd, rollout_path: row.rollout_path })
     if (!file || !within(join(context.home, 'sessions'), file)) return

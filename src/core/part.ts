@@ -14,6 +14,8 @@ export interface EngineOptions {
   outbox: Outbox
   /** Whether to assess an incoming message that has no worker deciding it. Explicit replays are separate. */
   assessOnIntake?: (trigger: Trigger) => boolean
+  /** An already assessed matter constrains delivery to its children. */
+  intakeMatter?: (trigger: Trigger) => string | undefined
   requesterConfirmation?: (ticket: Ticket, trigger: Trigger) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string

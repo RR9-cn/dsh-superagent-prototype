@@ -1,3 +1,4 @@
+import { MessageAssessmentConsumer } from '../src/app/message-assessment.ts'
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, renameSync, symlinkSync, realpathSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -780,15 +781,94 @@ describe('Codex delegation evidence', () => {
       }
     }
     const roots = [sender, receiver]
-    const start = (enabled = true, superagent = false) => {
+    const start = (enabled = true, superagent = false, dingtalk?: DingTalkCollection) => {
       const codex = new CodexCollection(journal, roots, f.signal, home, enabled)
-      const service = new Collection(journal, { codex, jenkins: new JenkinsCollection(journal, undefined, f.signal),
+      const service = new Collection(journal, { codex, dingtalk, jenkins: new JenkinsCollection(journal, undefined, f.signal),
         ...(superagent ? { superagent: new SuperAgentCollection(journal) } : {}) }, f.signal,
       () => ({ state: 'unavailable' }), () => now)
       return { codex, service }
     }
     return { journal, sender, receiver, add, start, line, index, auth, home }
   }
+
+  it('replays mobile research through both adapters, then records a topic change without waiting for turn completion', async () => {
+    const f = nativeFixture(true)
+    try {
+      const ding = new DingTalkCollection(f.journal, { cli: 'fake', profile }, vi.fn(), new AbortController().signal, () => true)
+      const { codex, service } = f.start(true, false, ding)
+      const source = f.add(uid(611), f.sender)
+      let time = now
+      const mobile = '移动端 Mate'
+      const assessment = '统一事项评估'
+      // Script only the model output. Both ingestion paths, candidate recall, storage and views run unchanged.
+      const judge = vi.fn(async (batch: object) => {
+        const { inputs, candidates } = batch as { inputs: { id: string; text: string }[]; candidates: { id: string; title: string }[] }
+        return { fragments: inputs.map(({ id, text }) => {
+          const title = text.includes('统一评估') ? assessment : mobile
+          const prior = candidates.find(m => m.title === title)
+          const base = { input: id, start: 0, end: text.length, references: [] as string[] }
+          if (text === '远端提醒放哪里？' && !inputs.some(m => m.text.includes('主会话')) && !prior)
+            return { ...base, outcome: 'defer' as const, waitingFor: '移动端的目标', reason: '缺少范围' }
+          return { ...base, outcome: prior ? 'existing' as const : 'new' as const, target: prior?.id ?? title,
+            title, progress: text, reason: '明确了工作目标', ...(text.startsWith('我来') ?
+              { commitment: text, action: 'act' as const, next: '验证桌面组件' } : {}) }
+        }) }
+      })
+      const consumer = new MessageAssessmentConsumer(f.journal.store, service, () => false, judge, () => time)
+      await codex.pull(time)
+      await consumer.tick()
+      const drain = async () => { await consumer.tick(); time += 61_000; await consumer.tick() }
+      const turn = uid(612)
+      source.append(...source.turn(turn))
+      let index = 0
+      for (const text of ['远端提醒放哪里？', '手机只看事项和主会话', '调研 ntfy 和小布助手', '桌面组件和 ColorOS 17', '消息要统一评估']) {
+        const id = String(++index)
+        source.append(f.line('response_item', { type: 'message', role: 'user', id, content: [{ text }] }),
+          f.line('event_msg', { type: 'user_message', turn_id: turn, item_id: id }))
+        await codex.pull(time)
+        await drain()
+        if (index === 1) expect((await consumer.view()).counts.defer).toBe(1)
+      }
+      const memory = new MatterMemory(f.journal.store)
+      expect(memory.list()).toHaveLength(2)
+      expect(memory.list().find(m => m.title === mobile)).toMatchObject({ tracking: 'record', action: 'none' })
+      f.journal.put('dingtalk', ding.account, { id: key('direct', 'msg'), group: 'direct', kind: 'message', at: time,
+        text: '我来验证桌面组件', direction: 'out', detail: { message: 'msg', sender: 'me', direct: true } })
+      await drain()
+      const view = await consumer.view()
+      expect(view.items).toHaveLength(6)
+      expect(view.matters).toBe(2)
+      expect(memory.list().find(m => m.title === mobile)).toMatchObject({ action: 'act', next: '验证桌面组件' })
+      expect(memory.list().find(m => m.title === assessment)?.tracking).toBe('record')
+      expect(view.items.every(m => m.results.filter(r => r.effective).length === 1)).toBe(true)
+    } finally { f.index.close() }
+  })
+
+  it('reads final-only Codex conclusions once, batches exact versions and refuses a revoked principal', async () => {
+    const f = nativeFixture()
+    try {
+      const thread = uid(601), source = f.add(thread, f.sender)
+      const { codex, service } = f.start()
+      for (const [turn, body, final] of [[uid(602), 'interim', 'finished'], [uid(603), 'finished', 'finished']] as const) {
+        source.append(...source.turn(turn),
+          f.line('response_item', { type: 'message', role: 'assistant', id: turn, content: [{ text: body }] }),
+          f.line('event_msg', { type: 'task_complete', turn_id: turn, last_agent_message: final }))
+      }
+      await codex.pull(now)
+      const access = (await service.assessmentAccess('codex'))!
+      const { items } = await service.normalizedChanges('codex', access, 0, access.waterline)
+      expect(items.map(m => m.parts)).toEqual(['interim', 'finished', 'finished'].map(text => [{ type: 'text', text }]))
+      expect(items.map(m => m.turnId)).toEqual([uid(602), uid(602), uid(603)])
+      const seqs = items.map(m => m.seq)
+      const verify = vi.spyOn(codex, 'verifiedFiles')
+      expect([...(await service.normalizedAtMany('codex', access, seqs)).values()]).toEqual(items)
+      expect(verify).toHaveBeenCalledTimes(1)
+      expect(verify.mock.calls[0]![0].size).toBe(1)
+      expect(await service.normalizedContext('codex', access, thread, access.waterline + 1)).toEqual([...items].reverse())
+      f.auth('another-principal')
+      await expect(service.normalizedAtMany('codex', access, seqs)).rejects.toThrow('scope')
+    } finally { f.index.close() }
+  })
 
   it('reads verified turn revisions at a fixed waterline, handles late evidence and revokes account access', async () => {
     const f=nativeFixture()
@@ -1647,7 +1727,20 @@ it('wakes on a committed Push, revisits late business admission, and hides revok
 })
 
 describe('formal DingTalk consumers', () => {
-  it('reads connection increment pages including unsubscribed conversations, with a fixed upper boundary and permission generation', () => {
+  it('preserves business cursors across setup and unrelated source changes', () => {
+    const f = fixture(), journal = f.open()
+    let ready = true
+    const ding = new DingTalkCollection(journal, { cli: 'fake', profile }, vi.fn(), f.signal, () => ready)
+    const make = (roots: string[]) => new Collection(journal, { dingtalk: ding, codex: new CodexCollection(journal, roots, f.signal),
+      jenkins: new JenkinsCollection(journal, undefined, f.signal) }, f.signal, () => ({ state: 'unavailable' }), Date.now, true, () => ready)
+    const first = make([]).dingTalkAccess()!
+    ready = false
+    const restarted = make([process.cwd()])
+    expect(restarted.dingTalkAccess()).toBeUndefined()
+    ready = true
+    expect(restarted.dingTalkAccess()?.generation).toBe(first.generation)
+  })
+  it('reads connection increment pages including unsubscribed conversations, with a fixed upper boundary and permission generation', async () => {
     const f = fixture(), journal = f.open()
     let enabled = true
     const ding = new DingTalkCollection(journal, { cli: 'fake', profile }, vi.fn(), f.signal, () => enabled)
@@ -1656,6 +1749,11 @@ describe('formal DingTalk consumers', () => {
     for (const group of ['unsubscribed','working']) journal.put('dingtalk', ding.account, { id: key(group,'1'),
       group, kind: 'message', at: now, text: 'first', detail: { message: '1', sender: 'someone' } })
     journal.put('dingtalk', 'different-account', { id: key('private','1'), group: 'private', kind: 'message', at: now, text: 'private' })
+    const scope = (await collection.assessmentAccess('dingtalk'))!
+    const rows = await collection.normalizedChanges('dingtalk', scope, 0, scope.waterline)
+    const exact = await collection.normalizedAtMany('dingtalk', scope, [...rows.items.map(m => m.seq), scope.waterline])
+    expect([...exact.values()]).toEqual(rows.items)
+    expect(rows.items.map(m => m.conversationId)).toEqual(['unsubscribed', 'working'])
     const access = collection.dingTalkAccess()!
     const first = collection.readDingTalkChangesPage(access, 0, access.waterline, 1)
     expect(first.items.map(item => item.record?.group)).toEqual(['unsubscribed'])

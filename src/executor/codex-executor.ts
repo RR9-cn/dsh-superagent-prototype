@@ -137,7 +137,8 @@ export class CodexExecutor implements Executor {
     if (!sub) return []
     const rows=this.store.db.prepare("SELECT turn,revision FROM codex_delivery WHERE subscription=? AND epoch=? AND state='candidate'").all(sub.id,sub.epoch)
     const pending=new Set(rows.map(row=>key(String(row.turn),String(row.revision))))
-    return turns.filter(turn=>pending.has(key(turn.id,turnVersion(turn))))
+    return turns.filter(turn=>pending.has(key(turn.id,turnVersion(turn))) &&
+      (!this.collection?.assessment || this.collection.assessment.turnDisposition(sub.access,binding.threadId!,turn.id,ticketId)==='candidate'))
   }
   /** When the operator last typed in the ticket's Codex chat, or worked there now; undefined when DSH has not seen them there. */
   operatorActiveAt(ticketId: string): number | undefined { return this.activity.get(ticketId) }
@@ -284,7 +285,8 @@ export class CodexExecutor implements Executor {
           const selected=new Set(reviewed.selected.map(turn=>turn.id))
           for (const turn of reviewed.batch) {
             if (!this.store.db.prepare("SELECT 1 FROM codex_delivery WHERE subscription=? AND epoch=? AND turn=? AND revision=? AND state='candidate'")
-              .get(owner!.id,owner!.epoch,turn.id,turnVersion(turn))) return
+              .get(owner!.id,owner!.epoch,turn.id,turnVersion(turn)) ||
+              this.collection.assessment && this.collection.assessment.turnDisposition(owner!.access,saved.threadId!,turn.id,ticketId)!=='candidate') return
           }
           if (decision.outcome==='pass' && reviewed.selected.some(turn=>!!this.store.db.prepare(`SELECT 1 FROM codex_delivery d
             JOIN codex_subscription s ON s.id=d.subscription AND s.epoch=d.epoch
@@ -306,7 +308,7 @@ export class CodexExecutor implements Executor {
             .run(key(owner!.id,String(owner!.epoch),JSON.stringify(batch)),owner!.id,owner!.epoch,reviewedAt,
               JSON.stringify(batch),JSON.stringify([...selected]),JSON.stringify(decision))
           for (const turn of reviewed.batch) this.store.db.prepare('UPDATE codex_delivery SET state=?,reason=? WHERE subscription=? AND epoch=? AND turn=? AND revision=?')
-            .run(selected.has(turn.id)?'adopted':reviewed.discovery?.includes(turn.id)?'discoverable':'excluded',decision.reason,owner!.id,owner!.epoch,turn.id,turnVersion(turn))
+            .run(selected.has(turn.id)?'adopted':!this.collection?.assessment&&reviewed.discovery?.includes(turn.id)?'discoverable':'excluded',decision.reason,owner!.id,owner!.epoch,turn.id,turnVersion(turn))
         }
         for (const turn of reviewed.selected) observeTurn(this.store,ticket,saved.threadId,turn,true)
       }
@@ -405,7 +407,7 @@ export class CodexExecutor implements Executor {
         const current = operatorCandidates(fresh,turnId,sentAt)
         if (current.length !== candidates.length || current.some((t,i)=>turnVersion(t)!==turnVersion(candidates[i]!))) return
         this.applyAcceptance(ticketId,turnId,assignment?.id,review.decision,turnVersion(end),
-          {version:snapshot?.version,selected:review.selected,cursor:binding.operatorTurn,batch:batch.turns,discovery:review.discovery,owner})
+          {version:snapshot?.version,selected:review.selected,cursor:binding.operatorTurn,batch:batch.turns,discovery:this.collection?.assessment?undefined:review.discovery,owner})
         return
       }
       const deterministic = checkRequestedTest(input)

@@ -84,6 +84,8 @@ export const MACHINE: SetupView['machine'] = { stateDir: '/srv/dsh-superagent', 
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
+  assessment?: ApiResponse<'GET assessment'>
+  assessmentMatters?: ApiResponse<'GET assessment/matters'>
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
@@ -170,6 +172,7 @@ function sourceStatuses(): SourceStatusRow[] {
   })
 }
 const stateView = (): StateView => ({
+  ...(server.assessment ? { unifiedAssessment: true } : {}),
   setup: server.setup, dingTalk: server.dingTalk, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   ...(server.codex ? { codex: { mode: server.codex.mode, relay: server.codex.relay } } : {}),
@@ -317,6 +320,10 @@ function changeListener(state: 'stopped' | 'listening') {
 }
 const collection = () => server.collection
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET assessment/matters': { answer: () => server.assessmentMatters ?? [] },
+  'GET assessment': { query: ['status', 'source', 'before', 'from', 'q', 'target'], answer: () => server.assessment ?? null },
+  'POST assessment/correct': {body:true,answer:()=>({corrected:true})},
+  'POST assessment/retry': {body:true,answer:()=>({retried:true})},
   'POST memory/codex/backfill': { body: true, answer: () => ({ scanned: 0, queued: 0 }) },
   'GET state': { answer: stateView },
   'POST mate/quiet': {body:true,answer:()=>({changed:true})},

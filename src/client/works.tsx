@@ -231,6 +231,8 @@ function Brief({ row, reload, list = false }: { row: MatterRow; reload: () => Pr
           )}
           {row.mine ? (
             <span className="state mine">你在推进</span>
+          ) : row.recordOnly ? (
+            <span className="state done">仅记录</span>
           ) : row.stopped ? (
             <span className="state done">已停止</span>
           ) : row.paused ? (
@@ -428,7 +430,7 @@ export function WorksStatus({
           >
             你在推进 {data.mine ?? 0}
           </button>
-          {(['1', 'completed', 'stopped'] as const).map((v) => (
+          {(['1', 'record', 'completed', 'stopped'] as const).map((v) => (
             <button
               key={v}
               className={tracking === v ? 'chosen' : ''}
@@ -437,12 +439,12 @@ export function WorksStatus({
                 navigate({ page: 'execution', query: { tracking: v } }, true)
               }}
             >
-              {v === '1' ? '持续跟进' : v === 'completed' ? '已完成' : '已停止'}{' '}
+              {v === '1' ? '持续跟进' : v === 'record' ? '仅记录' : v === 'completed' ? '已完成' : '已停止'}{' '}
               {v === '1'
                 ? data.counts.waiting + data.counts.watch
                 : v === 'completed'
                   ? data.completed
-                  : data.counts.done - (data.completed ?? 0)}
+                  : v === 'record' ? data.record ?? 0 : data.counts.done - (data.completed ?? 0) - (data.record ?? 0)}
             </button>
           ))}
           {tracking === 'rest' && (
@@ -727,6 +729,8 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
         <h1>{detail.title}</h1>
         {record.mine ? (
           <span className="state mine">你在推进</span>
+        ) : record.recordOnly ? (
+          <span className="state done">仅记录</span>
         ) : detail.group === 'done' && !record.closed ? (
           <span className="state done">已停止</span>
         ) : (
@@ -744,7 +748,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
             <div className="field">
               <b>下一步</b>
               <p>
-                {record.paused
+                {record.recordOnly ? '我会保留这条记录，暂不推进。' : record.paused
                   ? '已暂停跟进'
                   : detail.group === 'waiting' && main?.action === 'answer' && record.progress === record.next
                     ? '我会留意新进展。原问题保留在工单里，暂时不用补答。'
@@ -822,9 +826,9 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
                 >
                   补充信息
                 </button>
-                <button className="plain" disabled={change.busy} onClick={() => void change.run(record.paused ? 'resume' : 'pause')}>
+                {!record.recordOnly && <button className="plain" disabled={change.busy} onClick={() => void change.run(record.paused ? 'resume' : 'pause')}>
                   {record.paused ? '恢复跟进' : '暂停跟进'}
-                </button>
+                </button>}
                 <button
                   className="plain"
                   onClick={() => {
@@ -908,7 +912,7 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
       )}
       {tab === 2 && (
         <Section title="关联工单" count={record.tickets.length}>
-          {!record.tickets.length && <Hint>我在跟进这件事，还没有派工。</Hint>}
+          {!record.tickets.length && <Hint>{record.recordOnly ? '仅记录，未派工。' : '我在跟进这件事，还没有派工。'}</Hint>}
           {record.tickets.map((child) => (
             <div className="dt-row" key={child.id}>
               <div className="dt-row-main">

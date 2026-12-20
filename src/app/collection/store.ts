@@ -232,6 +232,26 @@ export class CollectionStore {
       GROUP BY scope,thread ORDER BY at DESC LIMIT 100`).all(...args,principal,from,to)
       .map(row => ({workspace:String(row.scope),threadId:String(row.thread),at:Number(row.at)}))
   }
+  /** Exact versions for assessment. Reuse the same account and workspace predicate as the change feed. */
+  assessmentRows(source: 'codex' | 'dingtalk', account: string, principal: string, roots: string[], seqs: number[]) {
+    const { filter, args } = this.access({ [source]: account }, roots, source)
+    const rows = this.store.db.prepare(`SELECT seq,scope,added,value FROM collection_record
+      WHERE seq IN (SELECT value FROM json_each(?)) AND ${filter}
+      ${source === 'codex' ? "AND value ->> '$.detail.principal'=?" : ''} ORDER BY seq`)
+      .all(JSON.stringify(seqs), ...args, ...(source === 'codex' ? [principal] : []))
+    return rows.map(row => ({ seq: Number(row.seq), scope: String(row.scope), added: Number(row.added),
+      record: JSON.parse(String(row.value)) as CollectedRecord }))
+  }
+  /** task_complete can repeat a response_item. Match only inside the same verified rollout and turn. */
+  hasAssistantBody(account: string, record: CollectedRecord, seq: number) {
+    const { turn, rolloutIdentity, principal } = record.detail ?? {}
+    if (!record.group || !turn || !rolloutIdentity || !principal) return false
+    return !!this.store.db.prepare(`SELECT 1 FROM collection_record WHERE source='codex' AND account=?
+      AND value ->> '$.group'=? AND seq<? AND value ->> '$.kind'='assistant-message'
+      AND value ->> '$.detail.turn'=? AND value ->> '$.detail.rolloutIdentity'=?
+      AND value ->> '$.detail.principal'=? AND trim(value ->> '$.text')=? LIMIT 1`)
+      .get(account, record.group, seq, String(turn), String(rolloutIdentity), String(principal), record.text?.trim() ?? '')
+  }
   codexChanges(account: string, principal: string, roots: string[], after: number, through: number, limit: number, thread?: string) {
     const { filter, args } = this.access({ codex: account }, roots, 'codex')
     const rows = this.store.db.prepare(`SELECT seq,scope,added,recovered,value FROM collection_record

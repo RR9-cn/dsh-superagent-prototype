@@ -3,7 +3,7 @@ import type { ApiResponse } from '../app/api.ts'
 import type { NormalizedItem } from '../app/collection/normalize.ts'
 import type { CollectionSource } from '../app/collection/store.ts'
 import { ApiError, usePoll } from './api.ts'
-import { useAction, usePanel } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { LoadState } from './widgets.tsx'
 
 const environment = (value: string) =>
@@ -236,6 +236,7 @@ function CoverageStrip({ source }: { source: Row }) {
 }
 
 export function CollectionPage() {
+  const unified = usePanelData().state?.unifiedAssessment
   const { call, t, navigate } = usePanel()
   const [selected, select] = useState<CollectionSource>()
   const [filter, setFilter] = useState<CollectionSource>()
@@ -389,7 +390,7 @@ export function CollectionPage() {
         </details>
         </details>
       </section>}
-      {!data.discovery && <p className="dt-hint">{t('collection.discoveryUnavailable')}</p>}
+      {!data.discovery && <p className="dt-hint">{unified ? '事项发现和归属见「评估」。下方仅统计已有事项的跟进。' : t('collection.discoveryUnavailable')}</p>}
       {!data.consumption && <p className="dt-hint">{t('collection.follow.disabled')}</p>}
       {data.consumption && <section className="dt-collection-consumer-card">
         <h2>{t(data.consumption.live ? 'collection.follow.live' : 'collection.follow.title')}</h2>
@@ -446,9 +447,9 @@ export function CollectionPage() {
         {consumer === 'codex' && data.codexConsumption ? <>
           <div className="dt-collection-head">
             <h2>{names(consumer)} · {t(data.codexConsumption.mode === 'live' ? 'collection.codex.follow' : 'collection.diagnostics')}</h2>
-            <span className="dt-hint">{t('collection.codex.discovery')} · {t(data.codexConsumption.discovery === 'live'
+            <span className="dt-hint">{unified ? '统一事项评估 · 以下为执行回流' : <>{t('collection.codex.discovery')} · {t(data.codexConsumption.discovery === 'live'
               ? 'collection.codex.discoveryLive' : data.codexConsumption.discovery === 'shadow'
-              ? 'collection.codex.discoveryShadow' : 'collection.codex.discoveryOff')}</span>
+              ? 'collection.codex.discoveryShadow' : 'collection.codex.discoveryOff')}</>}</span>
           </div>
           <dl className="dt-collection-metrics">
             <div><dt>{t('collection.codex.threads')}</dt><dd>{data.codexConsumption.threads}</dd></div>
@@ -479,7 +480,7 @@ export function CollectionPage() {
                 <p>{row.target} · {row.thread}</p><p>{t('collection.codex.quiet')} · {time(row.due)}</p>{row.reason && <p>{row.reason}</p>}
               </details></li>)}</ul></details>}
         </> : <><strong>{names(consumer)}</strong>
-          <p>{t(consumer === 'codex' ? 'collection.codex.legacy'
+          <p>{unified && consumer === 'codex' ? '事项发现和归属见「评估」。执行回流未启用。' : t(consumer === 'codex' ? 'collection.codex.legacy'
             : consumer === 'jenkins' && data.sources.find(source => source.source === consumer)?.state === 'disabled'
               ? 'collection.consumerDisabled' : consumer === 'superagent' ? 'collection.consumerReconcile' : 'collection.consumerCollected')}</p>
         </>}

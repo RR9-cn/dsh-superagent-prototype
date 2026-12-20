@@ -20,6 +20,11 @@ import { routeIntake } from '../intake-route.ts'
 import { attribution, workChats, type RecentChat } from '../attribution.ts'
 import { candidateCard, candidateTrigger } from '../links.ts'
 import { following, operatorCandidates, related, observeTurn, needsApproval, reconcileOperator, returnEvidence, turnVersion } from '../matter-return.ts'
+import type { Collection } from '../collection/index.ts'
+import { CollectionStore, type CollectedRecord } from '../collection/store.ts'
+import { connectionId, normalize, type NormalizedMessage } from '../collection/normalize.ts'
+import { MessageAssessmentConsumer } from '../message-assessment.ts'
+import { MessageAssessmentResult, type MessageAssessment } from '../message-assessment-contract.ts'
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
 import { followWork, forwardTo, FollowDecision, type FollowInput } from '../work-followup.ts'
@@ -55,6 +60,7 @@ export interface ReplayHost {
   sandboxRoot: string
   sources: SourceRegistry & SourceScope
   settings: Settings
+  assessment?(input: object): Promise<MessageAssessment>
   intake(input: object): Promise<IntakeReview>
   follow(input: FollowInput): Promise<FollowDecision>
   projects(): Promise<{ path: string; label: string }[]>
@@ -66,20 +72,21 @@ const iso = (time: number) => new Date(time).toISOString()
 
 export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<ReplayOutcome> {
   const directory = mkdtempSync(join(host.sandboxRoot, 'sandbox-'))
-  const store = new Store(join(directory, 'state.sqlite'),undefined,kase.signals.some(s=>s.kind==='codex' && s.role==='dsh'))
+  const unified=!!host.assessment && (!kase.recordedDecisions || kase.recordedDecisions.some(r=>r.kind==='assessment'))
+  const store = new Store(join(directory, 'state.sqlite'),undefined,unified||kase.signals.some(s=>s.kind==='codex' && s.role==='dsh'))
   const timeline:NonNullable<ReplayOutcome['timeline']>=[]
   const events: ReplayEvent[] = []
   let calls = 0
   const captured: NonNullable<EvalCase['recordedDecisions']> = []
   let receiptIndex=0
-  const judge=async(kind:'intake'|'follow',input:object)=>{
+  const judge=async(kind:'assessment'|'intake'|'follow',input:object)=>{
     const fingerprint=key(JSON.stringify(input))
     const replay=kase.recordedDecisions?.[receiptIndex++]
     if (kase.recordedDecisions && (!replay || replay.kind!==kind || replay.fingerprint!==fingerprint))
       throw new Error('Recorded decision does not match the replay input')
     if (!replay) calls++
-    const raw=replay?.decision ?? (kind==='intake'?await host.intake(input):await host.follow(input as FollowInput))
-    const decision=kind==='intake'?IntakeReviewSchema.parse(raw):FollowDecision.parse(raw)
+    const raw=replay?.decision ?? (kind==='assessment'?await host.assessment!(input):kind==='intake'?await host.intake(input):await host.follow(input as FollowInput))
+    const decision=kind==='assessment'?MessageAssessmentResult.parse(raw):kind==='intake'?IntakeReviewSchema.parse(raw):FollowDecision.parse(raw)
     captured.push({kind,fingerprint,decision})
     return decision
   }
@@ -149,6 +156,11 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const outbox = { send: (message: { text: string }) => { log({ type: 'notice', text: message.text.slice(0, 400) }) }, status: () => undefined, withdraw() {} }
     engine = new Engine({ repo: store, policy: () => settingsPolicy(store.settings(), host.sources), scope: host.sources, executor, outbox,
       assessor: { request: (candidate: Candidate) => effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) },
+      intakeMatter: trigger => {
+        if(!unified) return undefined
+        const assigned=store.get(attribution(trigger.id))
+        return assigned?.kind==='matter'?assigned.workId:assigned?.ticketId?store.tickets.get(assigned.ticketId)?.matterId:undefined
+      },
       assessOnIntake: trigger => trigger.source !== 'dingtalk' || !!trigger.addressed,
       requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
       prepareTicket: (ticket, outcome) => ({ ...ticket, ...(store.matterMode ? {matterId:store.prepareMatter(ticket)} : {}), executionTarget: 'codex', ...(outcome.codexTarget ? { codexTarget: outcome.codexTarget } : {}) }),
@@ -183,7 +195,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           sender: dingTalkMeta(message.meta)?.senderId, at: message.at, text: message.text.slice(0, 1000) })), preceding_messages_unavailable: false }
       const card = await candidateCard(links, candidate, context)
       const routed = await routeIntake({ engine, store, toolHost, signal: host.signal, now: () => clock,
-        live: () => engine.candidate(triggerId)?.evalId === evalId,
+        live: () => engine.candidate(triggerId)?.evalId === evalId, fixedAttribution:unified,
         review: async input => judge('intake',input) as Promise<IntakeReview>, projects: () => host.projects(), localWorkspace: host.localWorkspace,
         chats: async () => recentChats() }, candidate, card)
       if (routed) log({ type: 'intake', ...routed })
@@ -211,8 +223,40 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const intake: DingTalkIntake = { scope: {}, getTrigger: id => store.triggers.get(id),
       getReference: id => store.triggers.disposition(id)?.filtered ? undefined : store.triggers.get(id),
       receive: trigger => engine.receive(trigger), confirmMention: id => engine.confirmMention(id) }
+    const journal=unified?new CollectionStore(store):undefined
+    const native=new Map<number,NormalizedMessage>()
+    let sequence=0
+    const sourceAccess=(source:'codex'|'dingtalk')=>({source,connection:connectionId(source,'replay'),generation:'replay',
+      principal:source==='codex'?'replay':'',waterline:sequence})
+    const archive=(source:'codex'|'dingtalk',record:CollectedRecord,workspace?:string)=>{
+      journal!.put(source,'replay',record,workspace??'',false,clock)
+      sequence=journal!.waterline()
+      const item=normalize({...record,source,seq:sequence,added:clock},'replay')
+      if(item?.kind==='message') native.set(sequence,{...item,workspace})
+    }
+    const assessment=unified?new MessageAssessmentConsumer(store,{
+      assessmentAccess:async(source:'dingtalk'|'codex')=>sourceAccess(source),
+      dingTalkAccess:()=>sourceAccess('dingtalk'),canReadDingTalkConversation:()=>true,
+      normalizedChanges:async(source:'dingtalk'|'codex',_access:unknown,after:number,through:number)=>({next:through,
+        items:[...native.values()].filter(m=>m.ref.source===source&&m.seq>after&&m.seq<=through)}),
+      normalizedAtMany:async(source:'dingtalk'|'codex',_access:unknown,seqs:number[])=>new Map([...native].filter(([seq,m])=>seqs.includes(seq)&&m.ref.source===source)),
+      normalizedAt:async(_source:unknown,_access:unknown,seq:number)=>native.get(seq),
+      normalizedContext:async(source:'dingtalk'|'codex',_access:unknown,conversation:string,before:number)=>[...native.values()].filter(m=>m.ref.source===source&&m.conversationId===conversation&&m.seq<before).slice(-30),
+      readDingTalkLatest:(_access:unknown,group:string,id:string)=>journal!.latest('dingtalk','replay',key(group,id)),
+    } as unknown as Collection,()=>false,input=>judge('assessment',input) as Promise<MessageAssessment>,()=>clock,message=>receiveDingTalk(intake,message)):undefined
+    await assessment?.tick()
+    const recordedFinals=new Set<string>()
     const announced = new Map<string, string>()
     const settle = async () => {
+      if(assessment) {
+        for(const turn of codex.filter(t=>t.endedAt&&Date.parse(t.endedAt)<=clock&&t.final)) {
+          const id=key(turn.threadId,turn.turnId,'final')
+          if(recordedFinals.has(id)) continue
+          recordedFinals.add(id)
+          archive('codex',{id,kind:'assistant-message',group:turn.threadId,at:Date.parse(turn.endedAt!),text:turn.final,detail:{turn:turn.turnId}},turn.workspace)
+        }
+        await assessment.tick()
+      }
       for (let round = 0; round < 20; round++) {
         engine.evaluateDue()
         while (later.length) later.shift()!()
@@ -285,14 +329,35 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const direct = new Set(dingtalk.filter(item => item.addressed === 'direct').map(item => item.conversationId))
     for (const item of kase.signals) {
       await advance(Date.parse(item.at))
-      if (item.kind !== 'dingtalk' || isOwnNotice(item.text)) continue
+      if (item.kind==='codex') {
+        if(assessment&&item.text) archive('codex',{id:key(item.threadId,item.turnId,'user',item.text),kind:'user-message',group:item.threadId,
+          at:Date.parse(item.at),text:item.text,detail:{turn:item.turnId,sentBy:item.by==='operator'?'operator':'superagent'}},item.workspace)
+        continue
+      }
+      if (isOwnNotice(item.text)) continue
       const text = item.text.trim().slice(0, 4000) || `[${item.messageType || '消息'}]`
-      const result = receiveDingTalk(intake, { conversationId: item.conversationId, messageId: item.messageId, senderId: item.senderId, human: true,
-        at: item.at, text, ...(item.addressed ? { addressed: item.addressed } : direct.has(item.conversationId) ? { addressed: 'direct' } : {}), ...(item.quotedMessageId ? { replyToMessageId: item.quotedMessageId } : {}) })
-      if (typeof result !== 'string') log({ type: 'error', message: `message ${item.messageId} not accepted: ${result.manual}` })
+      const message={ conversationId:item.conversationId,messageId:item.messageId,senderId:item.senderId,human:true as const,
+        at:item.at,text,addressed:item.addressed??(direct.has(item.conversationId)?'direct' as const:undefined),replyToMessageId:item.quotedMessageId }
+      if(assessment){
+        archive('dingtalk',{id:key(item.conversationId,item.messageId),kind:'message',group:item.conversationId,at:Date.parse(item.at),text,
+          direction:item.operator?'out':'in', detail:{message:item.messageId,sender:item.senderId,direct:message.addressed==='direct',
+            mention:message.addressed==='mention',quote:item.quotedMessageId}})
+        assessment.admit(message)
+      } else {
+        const result=receiveDingTalk(intake,message)
+        if(typeof result!=='string') log({type:'error',message:`message ${item.messageId} not accepted: ${result.manual}`})
+      }
       await settle()
     }
     await advance(clock + TAIL_MS)
+    if(assessment) {
+      const results=await assessment.view()
+      for(const item of results.items.filter(m=>m.source==='dingtalk')) for(const result of item.results.filter(r=>r.effective)) {
+        const f=result.fragment, messageId=item.message.nativeId
+        if(messageId&&!events.some(e=>e.type==='intake'&&e.messageId===messageId)) log({type:'intake',messageId,route:f.outcome==='new'?'matter':f.outcome==='existing'?'existing':f.outcome==='defer'?'manual':'ignore',
+          judged:f.outcome,matterId:f.target,reason:f.reason})
+      }
+    }
 
     const attributed = (workId: string) => store.keys(attribution).flatMap(name => {
       const record = store.get(name)

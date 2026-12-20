@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>消息中心 · SuperAgent 交互原型</title>
+<link rel="stylesheet" href="../../current/host-tokens.css">
+<link rel="stylesheet" href="style.css">
+<body>
+<header><div class="wrap bar"><strong id="brand"></strong><span class="dim">/</span>消息中心<span class="spacer"></span><small>交互原型 · 模拟数据</small><button id="reset">重置示例</button></div></header>
+<main class="wrap">
+  <div class="bar heading"><h1>消息中心</h1><span id="status"></span></div>
+  <nav id="nav" aria-label="消息中心"></nav>
+  <section id="controls">
+    <div class="bar filters">
+      <input id="search" type="search" aria-label="搜索" placeholder="搜索消息、人物或事项">
+      <select id="source" aria-label="来源"><option>全部来源</option><option>Codex</option><option>钉钉</option></select>
+      <select id="period" aria-label="时间范围"><option>最近 24 小时</option><option>最近 1 小时</option><option>最近 7 天</option></select>
+      <span class="spacer"></span><small id="count"></small>
+    </div>
+    <div class="bar" id="chips"></div>
+  </section>
+  <div id="view"></div>
+</main>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<div id="toast" role="status"></div>
+<script src="../../mate/assets.js"></script>
+<script src="app.js"></script>
+</body></html>

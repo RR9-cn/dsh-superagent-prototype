@@ -689,36 +689,41 @@ it('archives only settled internal SuperAgent review sessions while preserving u
   expect(archived).not.toContain(user)
 })
 
-it('reads Codex activity on demand and keeps manually imported matters in SQLite', async () => {
-  const vault = join(directory, 'memory-vault')
-  for (const name of ['.obsidian', 'short-term', 'long-term/entries']) mkdirSync(join(vault, name), { recursive: true })
-  writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
-  const now = Date.parse('2026-12-02T04:00:00Z')
-  vi.spyOn(Date, 'now').mockReturnValue(now)
-  const activity = { threadId: '61c4102d-7e8a-4bbb-9935-126ec5aee398', turnId: 'turn-1', workspace: directory,
-    title: '核对视频尺寸', state: 'running' as const, at: new Date(now).toISOString(), progress: '已定位尺寸校验' }
-  vi.spyOn(Collection.prototype, 'codexActivities').mockResolvedValue([activity])
-  await restart({ memoryVaultPath: vault, codexProjectPaths: [directory] })
-  await runtime.ready
-  expect(runtime.effects.pending('codex-memory-pull')).toBe(false)
-  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).evidence).toEqual([])
-  expect((await api('POST', 'memory/codex/backfill', { day: '2026-12-02' })).body).toMatchObject({ queued: 1 })
-  const { evidence } = await runTool(runtime.masterId, 'orchestrator_matters', {})
-  const source = (evidence as { id: string; reference: string; source: string }[])
-    .find(item => item.source === 'Codex' && item.reference === activity.turnId)
-  expect(source).toBeDefined()
-  await runTool(runtime.masterId, 'orchestrator_matter_update', {
-    evidence_id: source!.id, title: activity.title, background: '核实报错', progress: activity.progress,
-    next: '等待样本', action: 'wait', reason: '等待样本',
-    entry_changes: [{ op: 'add', type: 'fact', text: activity.progress }, { op: 'ask', text: '请提供失败样本', waiting_for: '测试同事' }],
+it('replays an explicitly selected Codex day through the unified assessment without creating a dispatch',async()=>{
+  const vault=join(directory,'memory-vault')
+  for(const name of ['.obsidian','short-term','long-term/entries']) mkdirSync(join(vault,name),{recursive:true})
+  writeFileSync(join(vault,'.superagent-memory-v1'),'SuperAgent Memory v1\n')
+  const now=Date.parse('2026-12-02T04:00:00Z')
+  vi.spyOn(Date,'now').mockReturnValue(now)
+  const activity={threadId:'61c4102d-7e8a-4bbb-9935-126ec5aee398',turnId:'turn-1',workspace:directory,
+    title:'核对视频尺寸',state:'running' as const,at:new Date(now).toISOString(),progress:'已定位尺寸校验'}
+  vi.spyOn(Collection.prototype,'codexActivities').mockResolvedValue([activity])
+  const access={source:'codex' as const,connection:'fixture',generation:'fixture',principal:'fixture',waterline:1}
+  const message={kind:'message' as const,ref:{source:'codex' as const,connection:'fixture',id:'message-1'},conversationId:activity.threadId,
+    workspace:directory,self:true,role:'user' as const,sender:{type:'person' as const},seq:1,occurredAt:now,observedAt:now,partial:false,
+    parts:[{type:'text' as const,text:activity.progress}],deleted:null}
+  vi.spyOn(Collection.prototype,'assessmentAccess').mockImplementation(async source=>source==='codex'?access:undefined)
+  vi.spyOn(Collection.prototype,'normalizedChanges').mockResolvedValue({next:1,items:[message]})
+  vi.spyOn(Collection.prototype,'normalizedAtMany').mockResolvedValue(new Map([[1,message]]))
+  vi.spyOn(Collection.prototype,'normalizedContext').mockResolvedValue([])
+  vi.spyOn(ReviewAgent.prototype,'evaluateMessages').mockImplementation(async (_model,input)=>{
+    const {inputs}=input as {inputs:{id:string;text:string}[]}
+    return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,outcome:'new',target:'video',
+      title:activity.title,progress:activity.progress,action:'wait',next:'等待样本',commitment:row.text,reason:'回填记录',references:[]}))}
   })
-  expect(await runTool(runtime.masterId, 'orchestrator_memory_codex', {})).toEqual({ activities: [activity] })
-  expect(tools.get(runtime.masterId)?.has('orchestrator_memory_task')).toBe(false)
-  expect(tools.get(runtime.masterId)?.has('orchestrator_memory_checkpoint')).toBe(false)
-  expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).items).toMatchObject([
-    { title: activity.title, sources: [{ source: 'Codex', reference: activity.turnId }] },
-  ])
-  expect(readdirSync(join(vault, 'short-term'))).toEqual([])
+  await restart({memoryVaultPath:vault,codexProjectPaths:[directory]})
+  await runtime.ready
+  const assessment=runtime['collection'].assessment!
+  assessment.stop()
+  await assessment.tick()
+  expect((await api('POST','memory/codex/backfill',{day:'2026-12-02',threadId:'other-thread'})).body).toMatchObject({queued:0})
+  expect((await api('POST','memory/codex/backfill',{day:'2026-12-02',threadId:activity.threadId})).body).toMatchObject({queued:1})
+  expect((await api('POST','memory/codex/backfill',{day:'2026-12-02'})).body).toMatchObject({queued:0})
+  await assessment.tick()
+  expect(new MatterMemory(runtime.store).list()).toMatchObject([{title:activity.title,tracking:'record',action:'none'}])
+  expect(runtime.store.tickets.open()).toEqual([])
+  expect(await runTool(runtime.masterId,'orchestrator_memory_codex',{})).toEqual({activities:[activity]})
+  expect(readdirSync(join(vault,'short-term'))).toEqual([])
 })
 
 it('accepts a formal DingTalk ticket directly into Codex and continues its original conversation', async () => {
@@ -924,11 +929,11 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   await runtime.idle()
   expect(deliveries.mock.calls.some(([delivery]) => /\[Current matters\]|\[Task Run · DingTalk memory\]/u.test(delivery.text))).toBe(false)
   expect(runtime.effects.pending('matter-memory-review', 'current')).toBe(false)
-  expect(runtime.store.read.dingTalkPulledProgress(ticketId, 8)).toMatchObject([{ id: proof, text: evidence }])
+  expect(runtime.store.read.dingTalkPulledProgress(ticketId, 8)).toEqual([])
   expect(await applyMemory(proof, 'close')).toEqual({ result: 'ineligible' })
   expect((await runTool(runtime.masterId, 'orchestrator_matters', {})).evidence).toEqual([])
-  expect(await applyMemory(proof, 'continue')).toEqual({ result: 'continued' })
-  expect(await applyMemory(proof, 'continue')).toEqual({ result: 'already_received' })
+  expect(await applyMemory(proof, 'continue')).toEqual({ result: 'ineligible' })
+  expect(runtime.receiveDingTalk(dingTalkMessage('codex-pulled', { addressed: undefined, text: evidence,replyToMessageId:initial.messageId,at:new Date().toISOString() }))).toBe('stored')
   expect(runtime.receiveDingTalk(dingTalkMessage('codex-pulled', { addressed: undefined, text: evidence }))).toBe('duplicate')
   await runtime.idle()
   expect(new MatterMemory(runtime.store).list().filter(note => note.ticketId === ticketId)).toHaveLength(1)
@@ -937,7 +942,8 @@ it('accepts a formal DingTalk ticket directly into Codex and continues its origi
   const completionId = poll('codex-confirm', confirmation)
   await runtime.idle()
   expect(await applyMemory(otherId, 'close')).toEqual({ result: 'ineligible' })
-  expect(await applyMemory(completionId, 'close')).toEqual({ result: 'closed' })
+  expect(await applyMemory(completionId, 'close')).toEqual({ result: 'ineligible' })
+  expect(runtime.receiveDingTalk(dingTalkMessage('codex-confirm',{addressed:undefined,text:confirmation,replyToMessageId:initial.messageId,at:new Date().toISOString()}))).toBe('stored')
   await runtime.idle()
   expect(runtime.store.tickets.get(ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'completed' },
     requesterCompletion: { triggerId: completionId, text: confirmation, evidenceGaps: expect.stringContaining('尚缺生产复测任务号') } })
@@ -1098,34 +1104,48 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
 })
 
 describe('DingTalk with direct Codex execution', () => {
-  it('routes a formal authenticated message through the real DSH Intake and rejects an in-flight decision after a source conflict', async () => {
+  it('assesses an authenticated message once and rejects an in-flight result after a source conflict', async () => {
+    const time=vi.spyOn(Date,'now').mockReturnValue(Date.now())
     await startDirect({ discoveryMode:'live',followMode:'live',dingTalkIsolatedRouting:true })
+    const consumer=runtime['collection'].assessment!
+    consumer.stop()
+    await consumer.tick()
     const journal=new CollectionStore(runtime.store)
-    const at=new Date().toISOString()
+    const at=new Date(Date.now()).toISOString()
     const message=dingTalkMessage('formal-intake',{at,addressed:'direct',text:'请核对导出配置'})
     const record={id:key(message.conversationId,message.messageId),group:message.conversationId,kind:'message',at:Date.parse(at),
       text:message.text,detail:{message:message.messageId,sender:message.senderId,direct:true}}
     const account=key('test:direct','*')
+    const review=vi.spyOn(ReviewAgent.prototype,'evaluateMessages').mockImplementation(async (_model,input)=>{
+      const {inputs}=input as {inputs:{id:string;text:string}[]}
+      return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,outcome:'ignore',reason:'测试用通知',references:[]}))}
+    })
     journal.put('dingtalk',account,record)
-    const review=vi.spyOn(ReviewAgent.prototype,'reviewIntake').mockResolvedValueOnce({kind:'ignore',reason:'测试用通知'})
     expect(runtime['receiveCollectedDingTalk'](message)).toBe('stored')
-    const id=key('dingtalk',message.conversationId,message.messageId)
-    await vi.waitFor(()=>expect(runtime.store.triggers.disposition(id)?.decisionId).toBeDefined())
-    expect(runtime.store.decisions.get(runtime.store.triggers.disposition(id)!.decisionId!)?.kind).toBe('ignore')
+    await consumer.tick()
+    time.mockReturnValue(Date.now()+16000)
+    await consumer.tick()
+    expect((await consumer.view()).outcomes).toMatchObject({ignore:1})
     expect(review).toHaveBeenCalledTimes(1)
     expect(runtime['receiveCollectedDingTalk'](message)).toBe('stored')
+    await consumer.tick()
+    expect(review).toHaveBeenCalledTimes(1)
     const other={...message,messageId:'formal-conflict',text:'请检查测试环境'}
     const otherRecord={...record,id:key(other.conversationId,other.messageId),text:other.text,detail:{...record.detail,message:other.messageId}}
     journal.put('dingtalk',account,otherRecord)
-    let finish!: (result: import('../src/app/intake-review.ts').IntakeReview)=>void
-    review.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    let finish!: ()=>void
+    review.mockImplementationOnce(async (_model,input)=>{
+      const {inputs}=input as {inputs:{id:string;text:string}[]}
+      await new Promise<void>(resolve=>{finish=resolve})
+      return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,outcome:'new',target:'new',title:'不应写入事项',progress:'旧判断',reason:'旧判断',references:[]}))}
+    })
     expect(runtime['receiveCollectedDingTalk'](other)).toBe('stored')
+    time.mockReturnValue(Date.now()+16000)
+    const pending=consumer.tick()
     await vi.waitFor(()=>expect(review).toHaveBeenCalledTimes(2))
     journal.put('dingtalk',account,{...otherRecord,partial:true,detail:{...otherRecord.detail,identityConflict:true}})
-    finish({kind:'matter',title:'不应写入的事项',reason:'旧判断'})
-    await runtime.idle()
-    const disposition=runtime.store.triggers.disposition(key('dingtalk',other.conversationId,other.messageId))
-    expect(runtime.store.decisions.get(disposition!.decisionId!)?.kind).toBe('unavailable')
+    finish()
+    await pending
     expect(runtime.store.tickets.open()).toEqual([])
     expect(new MatterMemory(runtime.store).list()).toEqual([])
   })
@@ -1457,7 +1477,18 @@ describe('DingTalk with direct Codex execution', () => {
         checks:[{requestId:input.requests[0]!.id,requirement:'运行测试',evidenceId:'0:cmd',quote:'3 passed'}],
       }))
       const collection=(runtime as unknown as {collection:Collection}).collection
+      const assessment=collection.assessment!
+      assessment.stop()
+      await assessment.tick()
+      vi.spyOn(ReviewAgent.prototype,'evaluateMessages').mockImplementation(async(_model,input)=>{
+        const {inputs}=input as {inputs:{id:string;text:string}[]}
+        return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,outcome:'existing',target:runtime.store.tickets.get(ticketId)!.matterId!,
+          progress:row.text,reason:'关联测试工单',references:[]}))}
+      })
       await collection.run('pull','codex')
+      await assessment.tick()
+      runtime.store.db.prepare("UPDATE assessment_input SET due=0 WHERE status='pending'").run()
+      await assessment.tick()
       runtime.effects.enqueue('codex-consumption','scan',{})
       await runtime.effects.idle('codex-consumption')
       const watcher=runtime.executor as unknown as {watchOperator(now:number):Promise<void>}
@@ -1869,6 +1900,14 @@ it.each(['','已登录后台','App Store Connect 已登录','已登录 App Store
   await runtime.idle()
   const ticket=runtime.store.tickets.open()[0]!
   expect(ticket.attention?.question).toContain(login?'登录':'型号')
+  const assessment=runtime['collection'].assessment!
+  assessment.stop()
+  await assessment.tick()
+  vi.spyOn(ReviewAgent.prototype,'evaluateMessages').mockImplementation(async (_model,input)=>{
+    const {inputs}=input as {inputs:{id:string;text:string}[]}
+    return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,outcome:'existing',target:ticket.matterId!,
+      progress:row.text,reason:'对应已绑定的问题',references:[]}))}
+  })
   const at = Date.parse(ticket.assignments.at(-1)!.report!.at)+1000
   const parent=dingTalkMessage('op1',{text:fixture.signals[3].text,at:new Date(at).toISOString(),addressed:undefined,senderId:'me'})
   runtime.receiveDingTalk(parent)
@@ -1888,6 +1927,9 @@ it.each(['','已登录后台','App Store Connect 已登录','已登录 App Store
   time.mockReturnValue(at+1218)
   journal.put('dingtalk',account,{...record,detail:{...record.detail,direct:false}})
   runtime['receiveCollectedDingTalk']({...message,addressed:undefined})
+  await assessment.tick()
+  time.mockReturnValue(at+18000)
+  await assessment.tick()
   await runtime.idle()
   expect(review).toHaveBeenCalledTimes(3)
   const triggerId=key('dingtalk',message.conversationId,message.messageId)

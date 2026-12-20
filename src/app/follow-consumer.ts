@@ -103,7 +103,7 @@ export class FollowConsumer {
         const note = notes.find(n => n.id === work.id)
         const children = tickets.filter(t => t.matterId === work.id)
         // The combined context cannot safely be read under a revoked child mandate.
-        if (!note || note.paused || children.some(t => !this.authorized(t))) return []
+        if (!note || note.paused || note.tracking==='record' || children.some(t => !this.authorized(t))) return []
         const members = works.filter(w => this.owner(w) === work.id)
         const live = members.some(w => this.usesLive(w))
         if (live && store.db.prepare("SELECT 1 FROM follow_binding WHERE work_id=? AND connection!=? AND phase!='reconciled'").get(work.id,access.connection)) return []
@@ -269,6 +269,8 @@ export class FollowConsumer {
     if (ticket && [ticket.origin.triggerId, ...ticket.origin.triggerIds, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])].includes(triggerId))
       return result('excluded', 'already-delivered')
     const placement = store.get(attribution(triggerId))
+    if (this.collection.assessment && trigger && this.collection.assessment.guard(trigger)===false) return result('deferred','assessment-version-changed')
+    if (this.collection.assessment && !placement) return result('deferred','unresolved-attribution')
     if (scope.targets) {
       const children = store.tickets.list().filter(t => t.matterId === scope.work.id)
       if (children.some(t => t.origin.triggerId === triggerId || t.origin.triggerIds.includes(triggerId) ||
@@ -302,7 +304,7 @@ export class FollowConsumer {
       if (!trigger || !disposition?.recordedOnly && !disposition?.decisionId) return result('deferred', 'business-route-pending')
       if (disposition?.decisionId && store.decisions.get(disposition.decisionId)?.kind === 'unavailable')
         return result('deferred', 'business-route-unavailable')
-      if (scope.work.kind === 'matter' && new MatterMemory(store).list().find(matter => matter.id === scope.work.id)?.sources.some(source =>
+      if (!this.collection.assessment && scope.work.kind === 'matter' && new MatterMemory(store).list().find(matter => matter.id === scope.work.id)?.sources.some(source =>
           source.source === 'DingTalk' && source.group === scope.group && source.reference === message))
         return result('excluded', 'already-used-source')
       const linked = !scope.targets && !placement && trigger && attribute(store, trigger, [], this.now())

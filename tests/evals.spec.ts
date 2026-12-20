@@ -347,3 +347,24 @@ it('uses the recorded Codex review disposition for related progress',async()=>{
   expect(outcome.timeline?.at(-1)?.progress).toBe('已定位缺项')
   expect(outcome.timeline?.some(item=>item.progress==='无关成功')).toBe(false)
 })
+
+it('replays DingTalk and Codex through the recorded unified assessment contract',async()=>{
+  const kase=zhongzhuan()
+  const assessment=vi.fn(async(input:object)=>{
+    const {inputs,candidates}=input as {inputs:{id:string;text:string}[];candidates:{id:string}[]}
+    return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,
+      outcome:candidates.length?'existing' as const:'new' as const,target:candidates[0]?.id??'pipeline',
+      title:'中转站接入流水线',progress:row.text.slice(0,500),reason:'同一目标进展',references:[]}))}
+  })
+  const result=await replayCase(host({assessment}),kase)
+  expect(result.error).toBeUndefined()
+  expect(result.recordedDecisions?.some(r=>r.kind==='assessment')).toBe(true)
+  expect(result.works).toHaveLength(1)
+  expect(result.works[0]).toMatchObject({title:'中转站接入流水线'})
+  const unavailable=vi.fn(async()=>{throw new Error('recorded replay must not call model')})
+  const recorded=await replayCase(host({assessment:unavailable,intake:unavailable,follow:unavailable}),{...kase,recordedDecisions:result.recordedDecisions})
+  expect(recorded.error).toBeUndefined()
+  expect(recorded.works).toEqual(result.works)
+  expect(recorded.calls).toBe(0)
+  expect(unavailable).not.toHaveBeenCalled()
+})

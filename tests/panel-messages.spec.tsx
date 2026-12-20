@@ -52,3 +52,36 @@ it('renders the list before sender lookup and refreshes names without waiting fo
   await act(async()=>{await new Promise(resolve=>setTimeout(resolve,1200))})
   expect(text()).toContain('姓名已补齐')
 })
+
+it('uses one message center, drills down by target across sources and opens correction without posting', async () => {
+  const at = Date.now()
+  server.assessment = {
+    metrics: { calls: 1, submissions: 1, corrected: 0, conflicts: 0, oldestDeferred: undefined, callsPerHundred: 100, meanDelayMs: 15000 },
+    counts: { done: 1 }, outcomes: { new: 1 }, oldestPending: undefined, lastSuccess: at, next: undefined,
+    matters: 1, items: [{
+      id: 'input', seq: 1, source: 'codex', scope: 'local', conversation: 'thread', added: at,
+      status: 'done', attempts: 0, due: at, text: '手机只看主会话',
+      message: { kind: 'message', ref: { source: 'codex', connection: 'local', id: 'source' }, seq: 1, self: true,
+        occurredAt: at, observedAt: at, partial: false, conversationId: 'thread', sender: { type: 'person' },
+        parts: [{ type: 'text', text: '手机只看主会话' }], deleted: null },
+      results: [{ id: 'r', batch: 'a', at, policy: 'test', effective: true, supersedes: undefined,
+        fragment: { input: 'input', start: 0, end: 7, outcome: 'new', target: 'mobile', reason: '明确展示范围', references: [] } }],
+    }],
+  }
+  server.assessmentMatters = [{ id: 'mobile', title: '移动端助手', action: 'none', tracking: 'record', closed: false, progress: '仅展示主会话' }]
+  await mount()
+  await click(tab('消息中心'))
+  expect(all('.dt-message-pages .dt-subtab').map(el => el.textContent)).toEqual(['消息', '事项', '来源', '评估', '执行'])
+  expect(all('#dt-tab-collection')).toHaveLength(0)
+  expect(text()).toContain('明确展示范围')
+  expect(server.requests.filter(r => r.path.startsWith('messages?'))).toHaveLength(0)
+  await click('订正归属')
+  expect(all('[role=dialog]')).toHaveLength(1)
+  await click('取消')
+  expect(server.requests.some(r => r.path === 'assessment/correct')).toBe(false)
+  await click('查看事项')
+  expect(server.requests.some(r => r.path === 'assessment?target=mobile')).toBe(true)
+  expect(text()).toContain('仅记录')
+  await click(all('.dt-assessment-inspector .dt-assessment-row')[0]!)
+  expect(text()).toContain('评估详情')
+})

@@ -66,7 +66,7 @@ export interface HttpHost {
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
   readonly deployment: Deployment
   readonly setupProblem?: SetupProblem | undefined
-  backfillCodexMatters?(day: string): Promise<{ scanned: number; queued: number }>
+  backfillCodexMatters?(day: string, threadId?: string): Promise<{ scanned: number; queued: number }>
   /** Replay evaluation: the evaluation set, building a case, runs and their results. */
   evals?: EvalApi
   collection?: Collection
@@ -134,7 +134,7 @@ function setupView(runtime: HttpHost) {
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
-  return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
+  return { ...(runtime.collection?.assessment?{unifiedAssessment:true as const}:{}), setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: 1 },
     dingTalk: { listener: runtime.listenerStatus?.() ?? { state: 'unavailable' as const } },
     ...(runtime.machine.codexExecutor ? { codexExecution: true as const } : {}),
@@ -181,7 +181,7 @@ const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
 const MessagesQuery = z.object({ result: z.enum(MESSAGE_RESULTS).catch('all'), offset, limit: limit(50, 500) })
-const WorksQuery = z.object({ tracking:z.enum(['1','all','rest','stopped','completed','mine']).optional(),feed:z.literal("1").optional(), q:z.string().max(200).optional(), today:z.literal("1").optional(), group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
+const WorksQuery = z.object({ tracking:z.enum(['1','all','rest','stopped','completed','mine','record']).optional(),feed:z.literal("1").optional(), q:z.string().max(200).optional(), today:z.literal("1").optional(), group: z.enum(WORK_GROUPS).catch('active'), offset, limit: limit(30, 1000) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
@@ -225,9 +225,9 @@ function routes(runtime: HttpHost): Routes {
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'POST memory/codex/backfill': async ({ body }) => {
-      const { day } = z.object({ day: z.iso.date() }).strict().parse(await body())
+      const { day, threadId } = z.object({ day: z.iso.date(), threadId: z.string().trim().min(1).max(160).optional() }).strict().parse(await body())
       if (!runtime.backfillCodexMatters) throw new RouteError(400, 'Matter memory is unavailable')
-      return runtime.backfillCodexMatters(day)
+      return runtime.backfillCodexMatters(day, threadId)
     },
     'GET state': () => stateView(runtime),
     'GET mate/snapshot': () => mateSnapshot(store,Date.now(),inaccessible()),
@@ -333,6 +333,19 @@ function routes(runtime: HttpHost): Routes {
     'GET collection/changes': ({ query }) => collection().changes(z.object({ ...messageScope, after: cursor }).strict().parse(query)),
     'POST collection/check': input => collectionAction(input, 'check'),
     'POST collection/readback': input => collectionAction(input, 'pull'),
+    'GET assessment/matters': () => collection().assessment?.matters() ?? [],
+    'GET assessment': ({query}) => {
+      const scope=z.object({source:z.enum(['dingtalk','codex']).optional(),status:z.string().optional(),before:z.coerce.number().int().positive().optional(),from:z.coerce.number().int().nonnegative().optional(),q:z.string().max(200).optional(),target:z.string().optional()}).strict().parse(query)
+      return collection().assessment?.view(scope.source,scope.status,scope.before,scope.from,scope.q,scope.target) ?? null
+    },
+    'POST assessment/correct': async ({body}) => {
+      const value=z.object({inputId:z.string(),resultId:z.string(),target:z.string().optional(),undo:z.boolean().optional(),reason:z.string().trim().min(1).max(350)}).strict().parse(await body())
+      return {corrected:await collection().assessment?.correct(value.inputId,value.resultId,value.target,value.reason,value.undo)??false}
+    },
+    'POST assessment/retry': async ({body}) => {
+      const {id}=z.object({id:z.string().min(1)}).strict().parse(await body())
+      return {retried:await collection().assessment?.retry(id) ?? false}
+    },
     'GET messages': async ({ query }) => {
       const { result, offset, limit } = MessagesQuery.parse(query)
       const list = messageList(views(runtime), result, offset, limit)

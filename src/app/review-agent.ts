@@ -15,6 +15,7 @@ import { MatterReviewResult, type MatterReview } from './matter-memory.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { DISCOVERY_TOOL, DiscoveryReviewSchema, discoveryInstructions, type DiscoveryReview, INTAKE_TOOL, IntakeReviewSchema, intakeInstructions, type IntakeReview } from './intake-review.ts'
+import { ASSESSMENT_TOOL, AssessmentSubmission, assessmentRequest, messageAssessmentInstructions, type MessageAssessment } from './message-assessment-contract.ts'
 import { CollectionFollowDecision, FollowDecision, type FollowInput } from './work-followup.ts'
 
 
@@ -62,6 +63,7 @@ export class ReviewAgent {
   private readonly disposers: (() => void)[] = []
   private readonly archiveCandidates = new Set<SessionId>()
   private archiveScanned = false
+  private assessmentTimeoutUntil = 0
   constructor(private readonly ctx: Context, private readonly stateDir: string, private readonly lifetime: AbortSignal) {
     this.prefix = `review-${key(stateDir).slice(0, 12)}-`
     this.delivery = new AgentDelivery(ctx)
@@ -136,6 +138,7 @@ export class ReviewAgent {
   }
 
   private toolFor(agent: Agent): string {
+    if (agent.id.startsWith(`${this.prefix}assessment-`)) return ASSESSMENT_TOOL
     if (agent.id.startsWith(`${this.prefix}acceptance-`)) return ACCEPTANCE_TOOL
     if (agent.id.startsWith(`${this.prefix}discovery-`)) return DISCOVERY_TOOL
     if (agent.id.startsWith(`${this.prefix}intake-`)) return INTAKE_TOOL
@@ -157,10 +160,11 @@ export class ReviewAgent {
     const tool = this.toolFor(agent)
     const matter = tool === MATTER_TOOL
     const acceptance = tool === ACCEPTANCE_TOOL
+    const assessment = tool === ASSESSMENT_TOOL
     const discovery = tool === DISCOVERY_TOOL
     const intake = tool === INTAKE_TOOL
     const follow = tool === FOLLOW_TOOL
-    const schema = discovery ? DiscoveryReviewSchema : intake ? z.object({ decision: IntakeReviewSchema }).strict() : follow ? z.object({ decision: FollowDecision })
+    const schema = assessment ? AssessmentSubmission : discovery ? DiscoveryReviewSchema : intake ? z.object({ decision: IntakeReviewSchema }).strict() : follow ? z.object({ decision: FollowDecision })
       : acceptance ? AcceptanceDecision : MatterReviewResult
     try {
       binding.dispose.push(agent.ctx.tools.restrict({ allow: [] }))
@@ -182,7 +186,7 @@ export class ReviewAgent {
           return { accepted: true }
         } }))
       binding.dispose.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-review', order: 9999, interpolate: false,
-        complete: true, text: () => discovery ? discoveryInstructions : intake ? intakeInstructions : follow ? followInstructions : acceptance ? acceptanceInstructions : matterInstructions }))
+        complete: true, text: () => assessment ? messageAssessmentInstructions : discovery ? discoveryInstructions : intake ? intakeInstructions : follow ? followInstructions : acceptance ? acceptanceInstructions : matterInstructions }))
       binding.dispose.push(agent.ctx.on('agent/pre-step', async ({ turn, messages }, next) => {
         if (this.lifetime.aborted || !this.submissions.has(agent.id)) return { kind: 'reject' }
         const decision = await next()
@@ -215,6 +219,11 @@ export class ReviewAgent {
     }
   }
 
+  evaluateMessages(model: RoleModel | null, input: object): Promise<MessageAssessment> {
+    const request = assessmentRequest(input)
+    return this.decide('assessment', model, request.payload, '统一事项评估', request.read)
+  }
+
   reviewMatters(model: RoleModel | null, input: object): Promise<MatterReview> {
     return this.decide('matters', model, input, '事项记忆 · 批量复核', value => MatterReviewResult.parse(value))
   }
@@ -241,10 +250,15 @@ export class ReviewAgent {
     } catch { return false }
   }
 
-  private async decide<T>(kind: 'matters' | 'acceptance' | 'intake' | 'follow' | 'discovery', model: RoleModel | null, input: object, title: string,
+  private async decide<T>(kind: 'assessment' | 'matters' | 'acceptance' | 'intake' | 'follow' | 'discovery', model: RoleModel | null, input: object, title: string,
     parse: (value: unknown) => T): Promise<T> {
-    const deadline = Date.now() + (kind === 'matters' ? 120_000 : kind === 'follow' ? 60_000 : 35_000)
+    const deadline = Date.now() + (kind === 'matters' || kind === 'assessment' ? 120_000 : kind === 'follow' ? 60_000 : 35_000)
     const canFallback = (!model || model.provider === 'inferoute') && this.allowAccountFallback()
+    const fallbackModel = { provider: 'deepseek-account', model: 'deepseek-flash' }
+    // A slow stream can exhaust the entire review deadline without an SDK retry event.
+    // Reserve time for the authorized account fallback, only for explicit inferoute sessions.
+    const timedFallback = kind === 'assessment' && model?.provider === 'inferoute' && canFallback
+    const primaryDeadline = timedFallback ? deadline - 70_000 : deadline
     const run = async (selected: RoleModel | null, primary: boolean): Promise<T> => {
       const id = `${this.prefix}${kind}-${randomUUID()}`
       // DSH persists retry events beyond the set of event types in the SDK declarations.
@@ -261,12 +275,14 @@ export class ReviewAgent {
         while (Date.now() < deadline) {
           const status = await this.advanceSession(id, selected, input, title, value => { result ??= parse(value) })
           if (result !== undefined) return result
-          if (primary && canFallback && retry()?.provider === 'inferoute' && this.allowAccountFallback() && Date.now() < deadline) {
+          if (primary && canFallback && (retry()?.provider === 'inferoute' || Date.now() >= primaryDeadline && status !== 'finished')
+              && this.allowAccountFallback() && Date.now() < deadline) {
+            if (timedFallback) this.assessmentTimeoutUntil = Date.now() + 10 * 60_000
             // Revoke the old result tool before creating the second session. Never extend the review deadline.
             this.cancel(id)
             switched = true
             this.lifetime.throwIfAborted()
-            return run({ provider: 'deepseek-account', model: 'deepseek-flash' }, false)
+            return run(fallbackModel, false)
           }
           if (status === 'finished') { finished = true; break }
           await wait(500, undefined, { signal: this.lifetime })
@@ -274,7 +290,7 @@ export class ReviewAgent {
         }
         const timeout = retry()
         if (timeout) {
-          const stage = { discovery: '新事项发现', intake: '接单研判', follow: '事项跟进', acceptance: '工单验收', matters: '事项复核' }[kind]
+          const stage = { assessment: '统一事项评估', discovery: '新事项发现', intake: '接单研判', follow: '事项跟进', acceptance: '工单验收', matters: '事项复核' }[kind]
           throw new Error(stage + '期间模型请求超时，' + (finished ? '会话结束时未提交结果' : '研判期限内未收到结果'))
         }
         throw new Error(kind === 'discovery' ? 'DSH did not return a discovery decision' : kind === 'intake' ? 'DSH did not return a routing decision'
@@ -282,6 +298,7 @@ export class ReviewAgent {
           : kind === 'acceptance' ? 'DSH did not return a ticket acceptance decision' : 'The independent matter session did not return a verified result')
       } finally { if (!switched) this.cancel(id) }
     }
+    if (timedFallback && this.assessmentTimeoutUntil > Date.now()) return run(fallbackModel, false)
     return run(model, true)
   }
 

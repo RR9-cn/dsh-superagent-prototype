@@ -262,6 +262,7 @@ export interface FollowHost {
   now?(): number
   liveEvidence?(work: Work): FollowBatch | undefined
   usesLiveEvidence?(work: Work): boolean
+  assessedEvidence?(work: Work, evidenceId: string): boolean
   canAct?(work: Work): boolean
   observeEvidence?(work: Work, works: readonly Work[], time: number, candidates: readonly WorkEvidence[], actual?: readonly WorkEvidence[]): void
 }
@@ -431,7 +432,7 @@ export function followWork(host: FollowHost): void {
   const ticketOf = (work: Work) => work.ticketId ? store.tickets.get(work.ticketId) : undefined
   const eligible = (work: Work) => {
     const ticket = ticketOf(work)
-    if (store.matterMode && memory.list(true).some(m=>m.id===(ticket?.matterId??work.id) && (m.paused || m.closed))) return false
+    if (store.matterMode && memory.list(true).some(m=>m.id===(ticket?.matterId??work.id) && (m.paused || m.closed || m.tracking==='record'))) return false
     if (work.kind === 'matter') return true
     return !!ticket && !ticket.ended && host.authorized(ticket) && ticketStage(ticket).stage !== 'working' && !host.operatorActive?.(ticket)
   }
@@ -473,7 +474,8 @@ export function followWork(host: FollowHost): void {
     const batch = live ? host.liveEvidence?.(work) : undefined
     if (live && !batch) throw new PollAgain('Collection evidence is catching up', SCAN_MS)
     const candidates = batch?.evidence ?? workEvidence(store, work, works, time)
-    const selected = batch ? candidates : candidates.filter(item => item.at <= through).slice(-FOLLOW_EVIDENCE_LIMIT)
+    const selected = (batch ? candidates : candidates.filter(item => item.at <= through).slice(-FOLLOW_EVIDENCE_LIMIT))
+      .filter(item=>host.assessedEvidence?.(work,item.id)??true)
     try { host.observeEvidence?.(work, works, time, live ? workEvidence(store,work,works,time) : candidates, selected) } catch { /* Diagnostic only. */ }
     if (!selected.length) return
     if (batch && time - batch.latest < FOLLOW_QUIET_MS) throw new PollAgain('Waiting for conversation quiet', FOLLOW_QUIET_MS)

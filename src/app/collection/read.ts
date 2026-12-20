@@ -50,18 +50,25 @@ export class CollectionRead {
   }
 
   // Update even when a request presents an obsolete cursor. Failed reads must still record a permission transition.
-  observeAccounts(accounts: CollectionAccounts, roots: string[]) {
+  observeAccounts(accounts: CollectionAccounts, roots: string[], source?: 'codex' | 'dingtalk') {
+    // Business consumers keep independent checkpoints. Public snapshots still span all sources.
+    const partition = source ? permissionKey + ':' + source : permissionKey
+    if (source) {
+      accounts = { [source]: accounts[source] }
+      if (source === 'dingtalk') roots = []
+    }
     const state = this.sign(JSON.stringify([
       COLLECTION_SOURCES.map(source => accounts[source] ?? null), roots,
       accounts.codex === undefined ? [] : this.journal.deniedWorkspaces(accounts.codex, roots),
     ]))
-    const previous = this.journal.cursor<{ state: string; generation: string }>(permissionKey)
+    const previous = this.journal.cursor<{ state: string; generation: string }>(partition)
     if (previous?.state === state) return previous.generation
     const generation = randomBytes(16).toString('hex')
-    this.journal.save(permissionKey, { state, generation })
+    this.journal.save(partition, { state, generation })
     return generation
   }
-  invalidatePermissions() {
+  invalidatePermissions(source?: string) {
+    if (source === 'codex' || source === 'dingtalk') this.journal.save(permissionKey + ':' + source, null)
     this.journal.save(permissionKey, null)
   }
   private scope(generation: string, query: MessageScope) {

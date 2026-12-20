@@ -12,7 +12,7 @@
  */
 import { key, type Candidate, type Engine } from '../core/index.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
-import { attribute, attribution, attributionCard, recordAttribution, type RecentChat, type Work } from './attribution.ts'
+import { attribute, attribution, attributionCard, openWorks, recordAttribution, type RecentChat, type Work } from './attribution.ts'
 import { imageMarker, safeBody } from './dingtalk-image.ts'
 import { shortAddition } from './dingtalk-memory-signal.ts'
 import { operatorChat } from './dingtalk-notify.ts'
@@ -39,6 +39,7 @@ export interface IntakeRouteHost {
   /** False once the evaluation ended, DSH paused or is closing; the route is then dropped. */
   live(): boolean
   strictAttribution?: boolean
+  fixedAttribution?: boolean
   now(): number
 }
 export interface IntakeRouted { messageId: string; route: string; judged: string; ticketId?: string; matterId?: string; reason?: string
@@ -66,7 +67,10 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   const meta = dingTalkMeta(trigger.meta)
   if (!meta || !host.live()) return undefined
   const chats = await host.chats().catch(() => [])
-  const found = attribute(host.store, trigger, chats, host.now())
+  const assigned=host.fixedAttribution ? host.store.get(attribution(trigger.id)) : undefined
+  const assignedWork=assigned && openWorks(host.store,host.now(),true).find(w=>w.id===assigned.workId)
+  const found = host.fixedAttribution ? {work:assignedWork,via:assignedWork?assigned?.via:undefined,candidates:assignedWork?[assignedWork]:[]} :
+    attribute(host.store, trigger, chats, host.now())
   const placed = host.strictAttribution && found.via==='conversation' && found.work
     ? { candidates: [found.work,...found.candidates] } : found
   host.engine.candidateDelivered(evalId)
@@ -107,6 +111,13 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   }
   // Chatter that attribution placed still belongs to that work.
   if (judged.kind === 'ignore' && placed.work) judged = { kind: 'existing', ...(judged.reason ? { reason: judged.reason } : {}) }
+  if (host.fixedAttribution && !assignedWork) judged = {kind:'manual',reason:'统一评估尚未给出可用事项归属'}
+  else if (host.fixedAttribution && judged.kind==='existing') judged={...judged,work_id:assignedWork?.id}
+  else if (host.fixedAttribution && judged.kind==='matter') judged={kind:'existing',work_id:assignedWork?.id,reason:judged.reason}
+  else if (host.fixedAttribution && judged.kind==='accept') judged={...judged,matter_id:assignedWork?.matterId??assignedWork?.id}
+  else if (host.fixedAttribution && judged.kind==='stop' &&
+    host.store.tickets.get(judged.ticket_id)?.matterId!==(assignedWork?.matterId??assignedWork?.id))
+    judged={kind:'manual',reason:'停止命令与已评估事项不一致'}
   let item: Item
   let delivered = false
   switch (judged.kind) {
@@ -159,7 +170,7 @@ export async function routeIntake(host: IntakeRouteHost, candidate: Candidate, c
   const matterId = typeof decision?.audit?.matter === 'string' ? decision.audit.matter : undefined
   // Separate work it started, or a different matter, takes the message; otherwise it stays with the work attribution found.
   const elsewhere = (item.kind === 'accept' && !!decision?.ticketId) || (matterId && matterId !== placed.work?.id)
-  if (elsewhere) host.store.delete(attribution(trigger.id))
+  if (elsewhere && !host.fixedAttribution) host.store.delete(attribution(trigger.id))
   else if (placed.work?.kind === 'matter' && !matterId) {
     const memory = new MatterMemory(host.store)
     const matter = memory.list().find(item => item.id === placed.work!.id)

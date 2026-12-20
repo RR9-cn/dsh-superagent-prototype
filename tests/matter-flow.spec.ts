@@ -218,6 +218,22 @@ it('shares one live source cursor through zero, overlapping and ended deliveries
   } finally {system.follow.stop()}
 })
 
+it('keeps record-only matters out of completed, stopped and active until explicitly closed', () => {
+  const memory = new MatterMemory(store)
+  const host = { store } as Parameters<typeof workList>[0]
+  memory.observe('record', { source: 'Codex', group: 'chat', reference: 'decision', at: at(2), content: '手机只看主会话' })
+  const note = memory.save({ evidence_id: 'record', title: '移动端', progress: '只看主会话', background: '',
+    tracking: 'record', action: 'none', next: '', reason: '用户决定' })
+  const list = (filter: string) => workList(host, 'active', 0, 30, '', false, new Set(), filter)
+  expect(list('record')).toMatchObject({ record: 1, items: [{ id: note, recordOnly: true }] })
+  expect(workDetail(host, note)?.aggregate?.recordOnly).toBe(true)
+  for (const filter of ['completed', 'stopped', '1']) expect(list(filter).items.some(m => m.id === note)).toBe(false)
+  expect(memory.cleanupBatch(10).some(m => m.id === note)).toBe(false)
+  expect(memory.change(note, 1, 'complete', '已确认', 'fact')).toBe(true)
+  expect(list('record')).toMatchObject({ record: 0, total: 0 })
+  expect(list('completed').items.map(m => m.id)).toEqual([note])
+})
+
 it('searches evidence across groups, excludes denied matters and distinguishes closing from stopping',()=>{
   const memory=new MatterMemory(store)
   const host={store} as Parameters<typeof workList>[0]

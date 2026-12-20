@@ -35,6 +35,11 @@ export interface NormalizedMessage extends Base {
   parts: Part[]
   replyTo?: CollectionRef
   turnId?: string
+  /** Readable content without verified speaker attribution. Never establishes a mandate. */
+  attributionUncertain?: boolean
+  workspace?: string
+  nativeId?: string
+  addressed?: 'direct' | 'mention'
   deleted: null
   builds?: { job: string; build: number; url?: string; instance?: string; sourceEnvironment?: string }[]
 }
@@ -93,7 +98,8 @@ export function normalize(record: CollectedRecord & { source: CollectionSource; 
     const quote = detail.quoteConflict ? undefined : collectionString(detail.quote)
     return { ...base(), kind: 'message', conversationId: group, sender: { id, type: 'unknown' },
       self: receipt || record.direction === 'out' && !detail.identityConflict ? true : id && record.direction === 'in' ? false : null,
-      sentBy: receipt ? 'superagent' : undefined, parts,
+      sentBy: receipt ? 'superagent' : undefined, parts, nativeId: collectionString(detail.message),
+      addressed: detail.mention === true ? 'mention' : detail.direct === true ? 'direct' : undefined,
       replyTo: quote ? { ...ref, id: key(group, quote) } : undefined, deleted: null }
   }
   if (source === 'codex' && group) {

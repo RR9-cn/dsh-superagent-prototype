@@ -6,11 +6,14 @@ import type { DingTalkListenerStatus } from '../../sources/dingtalk-listener.ts'
 import type { CodexCollection, CodexScan } from './codex.ts'
 import type { DingTalkCollection } from './dingtalk.ts'
 import { CollectionPermissionError, JenkinsCredentialsMissing, type JenkinsCollection } from './jenkins.ts'
-import { day, minute, type CollectionFilter, type CollectionSource, type CollectionStatus, type CollectionStore, COLLECTION_SOURCES } from './store.ts'
+import { day, minute, type CollectedRecord, type CollectionFilter, type CollectionSource, type CollectionStatus, type CollectionStore, COLLECTION_SOURCES } from './store.ts'
 import type { SuperAgentCollection } from './superagent.ts'
 import { CollectionRead, type ChangeQuery, type MessageQuery } from './read.ts'
 import type { DelegationQuery } from './codex-delegation-read.ts'
-import { connectionId, type NormalizedMessage } from './normalize.ts'
+import { connectionId, normalize, type NormalizedMessage } from './normalize.ts'
+
+type AssessmentAccess = { connection: string; generation: string; principal: string }
+type AssessmentRow = { seq: number; added: number; scope?: string; record?: CollectedRecord }
 
 const intervals = { dingtalk: 5 * minute, codex: 15_000, superagent: 5 * minute, jenkins: 30_000 }
 type Mode = 'check' | 'pull'
@@ -28,7 +31,7 @@ export class Collection {
   private running = new Map<CollectionSource, { mode: Mode; job: Promise<void> }>()
   constructor(private journal: CollectionStore, private adapters: {
     dingtalk?: DingTalkCollection; codex: CodexCollection; superagent?: SuperAgentCollection; jenkins: JenkinsCollection
-  }, private signal: AbortSignal, private listener: () => DingTalkListenerStatus, private now = Date.now, private enabled = true) {}
+  }, private signal: AbortSignal, private listener: () => DingTalkListenerStatus, private now = Date.now, private enabled = true, private ready = () => true) {}
   private activity(source: CollectionSource, account: string) {
     if (source === 'codex' && this.codexFallback) return this.codexFallback
     return this.journal.cursor<Activity>(JSON.stringify(['activity', source, account])) ?? {}
@@ -43,17 +46,19 @@ export class Collection {
   }
   private reading() { return this.reader ??= new CollectionRead(this.journal, this.now) }
   async codexAccess() {
+    if (!this.ready()) return
     const accounts = this.accounts(true)
     if (accounts.codex === undefined) {
       this.journal.save('codex-business-access',null)
       return
     }
     const identity = await this.adapters.codex.delegationPartition()
+    if (!this.ready()) return
     if (!identity?.verified || this.accounts(true).codex !== accounts.codex) {
       this.journal.save('codex-business-access',null)
       return
     }
-    const permission=this.reading().observeAccounts(accounts,this.adapters.codex.roots())
+    const permission=this.reading().observeAccounts(accounts,this.adapters.codex.roots(),'codex')
     const state=key(identity.principal,permission)
     const generation=this.journal.store.atomic(()=>{
       const prior=this.journal.cursor<{state:string;generation:string}>('codex-business-access')
@@ -86,14 +91,17 @@ export class Collection {
     await this.checkCodexAccess(access, through)
     if (!Number.isSafeInteger(after) || !Number.isSafeInteger(through) || after < 0 || after > through) throw new Error('Invalid Codex waterline')
     const page = this.journal.codexChanges(this.accounts(true).codex!, access.principal, this.adapters.codex.roots(), after, through, Math.max(1,Math.min(100,limit)))
-    const permitted = new Map<string,string | undefined>()
-    for (const item of page.items) {
-      if (!item.record.group) continue
-      const id = key(item.scope,item.record.group)
-      if (!permitted.has(id)) permitted.set(id,(await this.adapters.codex.verifiedThread(item.scope,item.record.group,access.principal))?.file)
+    return { ...page, items: await this.verifiedRows(page.items, access, through) }
+  }
+  private async verifiedRows<T extends { scope: string; record: CollectedRecord }>(rows: T[], access: AssessmentAccess, through: number) {
+    const requested = new Map<string, { workspace: string; thread: string }>()
+    for (const { scope, record } of rows) {
+      if (record.group) requested.set(key(scope, record.group), { workspace: scope, thread: record.group })
     }
-    await this.checkCodexAccess(access,through)
-    return {...page,items:page.items.filter(item=>item.record.group && permitted.get(key(item.scope,item.record.group))!==undefined && permitted.get(key(item.scope,item.record.group))===item.record.detail?.rolloutIdentity)}
+    const files = await this.adapters.codex.verifiedFiles(requested, access.principal)
+    await this.checkCodexAccess(access, through)
+    return rows.filter(({ scope, record }) => record.group && record.detail?.rolloutIdentity &&
+      files.get(key(scope, record.group)) === record.detail.rolloutIdentity)
   }
   async codexThreadChanged(access:{connection:string;principal:string;generation:string},workspace:string,threadId:string,after:number,through:number) {
     await this.checkCodexAccess(access,through)
@@ -202,8 +210,9 @@ export class Collection {
     return { evidence }
   }
   dingTalkAccess() {
+    if (!this.ready()) return
     const accounts = this.accounts(true)
-    const generation = this.reading().observeAccounts(accounts, this.adapters.codex.roots())
+    const generation = this.reading().observeAccounts(accounts, [], 'dingtalk')
     return accounts.dingtalk === undefined ? undefined : { connection: connectionId('dingtalk', accounts.dingtalk), generation,
       waterline: this.journal.waterline() }
   }
@@ -250,6 +259,62 @@ export class Collection {
       current.generation !== access.generation) throw new Error('Collection scope unavailable')
     return this.journal.dingTalkBacklog(this.accounts(true), group, after)
   }
+  async assessmentAccess(source: 'dingtalk' | 'codex') {
+    const access = source === 'codex' ? await this.codexAccess() : this.dingTalkAccess()
+    if (!access) return undefined
+    return { source, ...access, principal: 'principal' in access ? String(access.principal) : '' }
+  }
+  private assessmentMessages(source: 'dingtalk' | 'codex', account: string, rows: AssessmentRow[]): NormalizedMessage[] {
+    const messages: NormalizedMessage[] = []
+    for (const { record, seq, added, scope } of rows) {
+      if (!record) continue
+      // Preserve turn events in the public feed. Only their otherwise missing final text is conversation evidence.
+      const final = source === 'codex' && record.kind === 'turn-completed' && record.text?.trim()
+      if (final && this.journal.hasAssistantBody(account, record, seq)) continue
+      const item = normalize({ ...record, kind: final ? 'assistant-message' : record.kind, source, seq, added }, account)
+      if (item?.kind !== 'message') continue
+      if (source === 'codex') {
+        item.workspace = scope
+        const detail = record.detail
+        // Several inputs can share a turn. Never infer their author from the turn alone.
+        if (item.role === 'user' && detail?.origin === 'operator' && detail.identityConflict && !detail.conflict &&
+          !detail.quoteConflict && !record.work && !item.sentBy) item.attributionUncertain = true
+      }
+      messages.push(item)
+    }
+    return messages
+  }
+  async normalizedChanges(source: 'dingtalk' | 'codex', access: AssessmentAccess, after: number, through: number) {
+    const account = this.accounts(true)[source]
+    if (!account) throw new Error('Collection scope unavailable')
+    const page = source === 'codex' ? await this.readCodexChangesPage(access, after, through) :
+      this.readDingTalkChangesPage(access, after, through)
+    return { next: 'next' in page ? page.next : page.through, items: this.assessmentMessages(source, account, page.items) }
+  }
+  async normalizedContext(source: 'dingtalk' | 'codex', access: AssessmentAccess, conversation: string, before: number) {
+    const account = this.accounts(true)[source]
+    if (!account) return []
+    const rows = this.journal.store.db.prepare(`SELECT max(seq) AS seq FROM collection_record WHERE source=? AND account=?
+      AND value ->> '$.group'=? AND seq<? AND value ->> '$.kind' IN ('message','user-message','assistant-message','turn-completed')
+      GROUP BY id ORDER BY seq DESC LIMIT 60`).all(source, account, conversation, before)
+    const messages = await this.normalizedAtMany(source, access, rows.map(row => Number(row.seq)))
+    return [...messages.values()].reverse().slice(0, 30)
+  }
+  async normalizedAtMany(source: 'dingtalk' | 'codex', access: AssessmentAccess, seqs: number[]) {
+    const current = await this.assessmentAccess(source)
+    const account = this.accounts(true)[source]
+    if (!account || !current || current.connection !== access.connection || current.generation !== access.generation ||
+      current.principal !== access.principal || seqs.some(seq => !Number.isSafeInteger(seq) || seq <= 0 || seq > current.waterline))
+      throw new Error('Collection scope unavailable')
+    const rows = this.journal.assessmentRows(source, account, access.principal, this.adapters.codex.roots(), seqs)
+    const verified = source === 'codex' ? await this.verifiedRows(rows, access, current.waterline) :
+      rows.filter(row => row.record.group && this.canReadDingTalkConversation(row.record.group))
+    return new Map(this.assessmentMessages(source, account, verified).map(m => [m.seq, m]))
+  }
+  async normalizedAt(source: 'dingtalk' | 'codex', access: AssessmentAccess, seq: number) {
+    return (await this.normalizedAtMany(source, access, [seq])).get(seq)
+  }
+  assessment?: import('../message-assessment.ts').MessageAssessmentConsumer
   retryCodexConsumption?: () => Promise<void>
   codexDiagnostics?: () => ReturnType<import('../codex-consumer.ts').CodexConsumer['view']>
   discoveryDiagnostics?: () => ReturnType<import('../discovery-consumer.ts').DiscoveryConsumer['view']>
@@ -407,7 +472,7 @@ export class Collection {
     }
     if (this.signal.aborted || !this.adapters[source]?.enabled()) return
     this.journal.store.atomic(() => {
-      if (blocked !== !!previous.blocked) this.reading().invalidatePermissions()
+      if (blocked !== !!previous.blocked) this.reading().invalidatePermissions(source)
       const failures = mode === 'check' ? previous.failures ?? 0 : result.state === 'ready' ? 0 : (previous.failures ?? 0) + 1
       const next = mode === 'check' ? previous.next : at + Math.min(15 * minute, intervals[source] * Math.max(1, 2 ** Math.min(failures - 1, 5)))
       this.journal.save(JSON.stringify(['activity', source, account]), { ...previous, codex, [mode]: result, blocked, failures, next })

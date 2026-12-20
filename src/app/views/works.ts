@@ -51,21 +51,26 @@ export function workList(host: ViewHost, group: WorkGroup, offset: number, limit
   const { store } = view
   const memory = new MatterMemory(store)
   const ended = store.tickets.list().filter(ticket => ticket.ended).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, ENDED_SHOWN)
-  const notes = memory.list(true).filter(m=>!denied.has(m.id))
+  const notes = memory.list(true).filter(m=>!denied.has(m.id) && !(m.dismissed && !m.closed && !m.sources.length))
   const binding=store.db.prepare("SELECT json_extract(value, '$.threadId') AS thread FROM codex_ticket_binding WHERE ticket = ?")
   const open=store.tickets.open()
   const primary=new Map(primaryTickets(store,open).map(t=>[t.matterId,t]))
   const tickets = primaryTickets(store,[...open,...ended].filter(t=>!t.matterId)).map(ticket => ({ group: ticketGroup(store, ticket), at: ticket.updatedAt,
     row: { kind: 'ticket' as const, id: ticket.id, ticket: ticketRow(view, ticket),
       ...(step => step ? { step } : {})(stepView(currentStep(store, ticket.id))) } }))
+  const latestClosed = new Map<string, Ticket>()
+  for (const ticket of ended) if (ticket.matterId && !latestClosed.has(ticket.matterId)) latestClosed.set(ticket.matterId, ticket)
   const byId=new Map(notes.map(m=>[m.id,m]))
   const matters = notes.filter(matter => store.matterMode || !matter.ticketId).map(matter => {
     const main=primary.get(matter.id)
+    const finished = main ? undefined : latestClosed.get(matter.id)
     const at=main && main.updatedAt>matter.at ? main.updatedAt : matter.at
     const people = [...new Set(matter.sources.flatMap(source => source.sender ? [source.sender] : []))]
     return { group: main ? ticketGroup(store,main) : matterGroup(store, matter), at,
       row: { kind: 'matter' as const, id: matter.id, title: matter.title, at, action: matter.action,
-        ...(store.matterMode ? {progress:matter.progress,mine:operatorWorking(store,main),stopped:!matter.closed && !main && matterGroup(store,matter)==="done", source:matter.sources[0]?.source??main?.mandate.actor.source,
+        ...(store.matterMode ? {progress:matter.progress,
+          ...(finished ? { lastExecution: { outcome: finished.ended?.outcome, summary: finished.assignments.at(-1)?.report?.summary } } : {}),
+          recordOnly:!main && !matter.closed && matter.tracking==='record',mine:operatorWorking(store,main),stopped:!matter.closed && !main && matter.tracking!=='record' && matterGroup(store,matter)==="done", source:matter.sources[0]?.source??main?.mandate.actor.source,
           primary:main ? {id:main.id,updatedAt:main.updatedAt,action:following(store,main)?undefined:ticketAction(main),summary:main.assignments.at(-1)?.report?.summary,
             threadId:binding.get(main.id)?.thread as string|undefined}:undefined,paused:!!matter.paused,ticketCount:open.filter(t=>t.matterId===matter.id).length}:{}),
         next: preview(nextForMatter(store,matter,main) || matter.progress, 160), messages: matter.sources.length, people: people.length,
@@ -112,16 +117,17 @@ export function workList(host: ViewHost, group: WorkGroup, offset: number, limit
     if(store.matterMode)switch(tracking){
       case 'mine':return row.kind==='matter'&&row.mine
       case 'all':return true
+      case 'record':return row.kind==='matter' && row.recordOnly
       case '1':return g==='waiting'||g==='watch'
       case 'rest':return g!=='you'&&g!=='done'
       case 'completed':return g==='done'&&completed.has(row.id)
-      case 'stopped':return g==='done'&&!completed.has(row.id)
+      case 'stopped':return g==='done'&&!completed.has(row.id)&&byId.get(row.id)?.tracking!=='record'
     }
     return group==='active'?g!=='done':g===group
   })
   // Within a group, what needs the operator comes first, then newest first.
   const result = page(shown.sort((a, b) => Number(b.group === 'you') - Number(a.group === 'you')), offset, limit)
-  return { ...(store.matterMode ? {version:matterProtocol,today,activity,mine:matters.filter(item=>item.row.mine).length,completed:all.filter(item=>item.group==="done"&&completed.has(item.row.id)).length} : {}), ...result, items: result.items.map(item => ({ ...item.row, group: item.group })), counts }
+  return { ...(store.matterMode ? {version:matterProtocol,today,activity,record:matters.filter(item=>item.row.recordOnly).length,mine:matters.filter(item=>item.row.mine).length,completed:all.filter(item=>item.group==="done"&&completed.has(item.row.id)).length} : {}), ...result, items: result.items.map(item => ({ ...item.row, group: item.group })), counts }
 }
 export type WorkListView = ReturnType<typeof workList>
 
@@ -264,7 +270,7 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:[...linked.values()],
     primary:main?.id,mine:operatorWorking(store,main),
     revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
-    progress:aggregate.progress, next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
+    progress:aggregate.progress, ...(!main && !aggregate.closed && aggregate.tracking==='record' ? { recordOnly: true } : {}), next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
     entries:(aggregate.entries??[]).map(e=>({id:e.id,type:e.type,...{latest:e.versions[0]}})),
     changes:store.db.prepare('SELECT revision,value FROM matter_change WHERE matter=? ORDER BY revision DESC LIMIT 60').all(owner!).reverse().map(row=>{
       const m=JSON.parse(String(row.value)) as Matter

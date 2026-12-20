@@ -360,6 +360,8 @@ The app still has a few channel-specific integrations:
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Reads the main Session's model, which every DSH judgment uses, and seeds it onto a new review session |
+| `src/app/message-assessment-contract.ts` | Shared normalized message assessment contract and isolated prompt |
+| `src/app/message-assessment.ts` | Durable normalized intake, context, results and correction |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
@@ -480,6 +482,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/repository.spec.ts` | Reads committed files and directories from a local Git checkout |
 | `tests/commands.spec.ts` | CLI transport and command error handling |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
+| `tests/message-assessment.spec.ts` | Activation boundary, reconciliation, source-neutral judgments and authorization |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |

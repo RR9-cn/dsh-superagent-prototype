@@ -1,5 +1,5 @@
+import { MessageAssessmentConsumer } from './message-assessment.ts'
 import { CodexConsumer } from './codex-consumer.ts'
-import { DiscoveryConsumer } from './discovery-consumer.ts'
 import type { DingTalkMessage } from '../sources/dingtalk.ts'
 /** Application composition root and lifecycle manager for dsh-superagent. */
 import { Collection } from './collection/index.ts'
@@ -35,7 +35,6 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor, codexTicket } from '../executor/codex-executor.ts'
-import { type CodexActivity } from '../executor/codex-activity.ts'
 import { dingTalkRoutingContext, DINGTALK_CONTEXT_LIMIT } from '../sources/dingtalk-context.ts'
 import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
@@ -72,6 +71,7 @@ import { announcedSteps, currentStep, holdRequest, holdStep, workSteps } from '.
 import { evalDirectory } from './evals/cases.ts'
 import { routeIntake } from './intake-route.ts'
 import type { RecentChat } from './attribution.ts'
+import { attribution } from './work-keys.ts'
 import { evalApi, type EvalApi } from './evals/api.ts'
 import { replayCase } from './evals/replay.ts'
 import { EvalRunner, codeVersion } from './evals/runs.ts'
@@ -140,7 +140,7 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost
-  private readonly backfillCodexMatters?: (day: string) => Promise<{ scanned: number; queued: number }>
+  private readonly backfillCodexMatters?: (day: string, threadId?: string) => Promise<{ scanned: number; queued: number }>
   private readonly dingTalk?: DingTalkIntake
   private notifyDingTalk?: ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, followup: string): void }
   private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
@@ -149,7 +149,6 @@ export class Runtime extends Service implements SourceHost {
   private dingTalkListener?: DingTalkListener
   private readonly collection: Collection
   private followConsumer?: FollowConsumer
-  private discovery?: DiscoveryConsumer
   private readonly codexConnection: CodexConnection
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
@@ -188,34 +187,11 @@ export class Runtime extends Service implements SourceHost {
       const matters = new MatterMemory(store)
       effects.cancel('matter-memory-project', 'current')
       effects.cancel('codex-memory-pull', 'codex-memory-pull')
-      const observeCodexMatters = (activities: readonly CodexActivity[], historical = false) => store.atomic(() => {
-        if (!matters) return 0
-        const originForThread = store.db.prepare(`SELECT tr.value, t.value ->> '$.title' AS ticket_title FROM codex_ticket_binding b
-          JOIN ticket t ON t.id = b.ticket JOIN trigger tr ON tr.id = json_extract(t.value, '$.origin.triggerId')
-          WHERE json_extract(b.value, '$.threadId') = ? LIMIT 2`)
-        const ids = activities.flatMap(activity => {
-          const origins = originForThread.all(activity.threadId)
-          const origin = origins.length === 1 ? dingTalkMeta(JSON.parse(String(origins[0]?.value)).meta) : undefined
-          const related = origin && { conversation: origin.conversationId, message: origin.messageId }
-          const title = origins.length === 1 && typeof origins[0]?.ticket_title === 'string' ? origins[0].ticket_title : activity.title
-          const content = [title, activity.goal, activity.progress, activity.pending].filter(Boolean).join(' · ')
-          const id = key('matter-codex', activity.threadId, activity.turnId ?? '', activity.state, content, related?.message ?? '')
-          return matters.observe(id, {
-            source: 'Codex', at: activity.at, group: activity.threadId, reference: activity.turnId ?? activity.threadId,
-            content: `${activity.state} · ${content}`, related, historical,
-          }) ? [id] : []
-        })
-        return ids.length
-      })
-      if (matters) this.backfillCodexMatters = async day => {
+      this.backfillCodexMatters = async (day, threadId) => {
         if (this.paused() || this.closing()) throw new Error('DSH is paused')
-        const from = Date.parse(`${day}T00:00:00+08:00`)
+        const from=Date.parse(`${day}T00:00:00+08:00`)
         if (!Number.isFinite(from)) throw new Error('Invalid Beijing date')
-        const to = from + 86_400_000
-        const activities = await this.collection?.codexActivities(from,to) ?? []
-        this.lifetime.throwIfAborted()
-        if (this.paused() || this.closing()) throw new Error('DSH is paused')
-        return { scanned: activities.length, queued: observeCodexMatters(activities, true) }
+        return this.collection?.assessment?.backfillCodex(from,from+86_400_000,threadId)??{scanned:0,queued:0}
       }
       const codexMemoryRoots = machine.codexProjectPaths
       this.reviewAgent = new ReviewAgent(ctx, machine.stateDir, this.lifetime)
@@ -256,7 +232,6 @@ export class Runtime extends Service implements SourceHost {
         },
         candidateCard: async candidate => {
           const trigger = candidateTrigger(candidate)
-          this.discovery?.guard(trigger,candidate.evalId,true)
           const meta = this.dingTalk && pilotTrigger(trigger, this.dingTalk.scope)
           const context = meta && await this.dingTalkConversationContext(trigger, meta, this.lifetime)
           return candidateCard(links, candidate, context)
@@ -314,10 +289,10 @@ export class Runtime extends Service implements SourceHost {
           }, () => {
             try { dingTalkCollection?.drop() } catch (error) { report(error) }
           }, (message, observe, deliver, event) => {
-            if (machine.discoveryMode !== 'live') { observe(); if (!message && machine.discoveryMode==='shadow') this.discovery?.rejected(event); deliver(); return }
+            if (!this.collection?.assessment) { observe(); deliver(); return }
             // Authenticated controls remain reachable even when collection storage fails.
             if (message && (holdRequest(message.text) || stopRequest(message.text))) { deliver(); observe(); return }
-            try { store.atomic(() => { observe(); if (!message) this.discovery?.rejected(event); deliver() }) } catch (error) { report(error) }
+            try { store.atomic(() => { observe(); deliver() }) } catch (error) { report(error) }
           })
       }
       this.executor = codex ?? {
@@ -336,6 +311,11 @@ export class Runtime extends Service implements SourceHost {
       }
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor: this.executor,
         outbox,
+        intakeMatter: trigger => {
+          if (!this.collection?.assessment) return undefined
+          const placed=store.get(attribution(trigger.id))
+          return placed?.kind==='matter'?placed.workId:placed?.ticketId?store.tickets.get(placed.ticketId)?.matterId:undefined
+        },
         assessOnIntake: trigger => trigger.source !== DINGTALK || !!trigger.addressed
           || (store.settings().eval.mode !== 'off' && !!waitingDingTalkResult(store, trigger)),
         requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
@@ -403,6 +383,13 @@ export class Runtime extends Service implements SourceHost {
           usesLiveEvidence: work => this.followConsumer ? this.followConsumer.usesLive(work) || this.followConsumer.needsRecovery(work) :
             machine.followMode === 'live' && (!machine.followLiveWorkIds?.length || machine.followLiveWorkIds.includes(work.id)),
           liveEvidence: work => this.followConsumer?.liveBatch(work),
+          assessedEvidence: (work,id) => {
+            if (!this.collection?.assessment) return true
+            const trigger=store.triggers.get(id)
+            if(trigger && this.collection.assessment.guard(trigger)===false) return false
+            const placed=store.get(attribution(id))
+            return !!placed && (placed.workId===work.id || placed.workId===work.matterId || placed.ticketId===work.id)
+          },
           canAct: work => this.followConsumer?.canAct(work) ?? (
             (!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='follow_action'").get() ||
              !store.db.prepare("SELECT 1 FROM follow_action WHERE work_id=? AND state IN ('unknown','sending')").get(work.id)) &&
@@ -421,6 +408,7 @@ export class Runtime extends Service implements SourceHost {
           version: () => ({ code: codeVersion(join(dirname(fileURLToPath(import.meta.url)), '..')), prompt: prompts.current().revision,
             model: (model => model ? `${model.provider}/${model.model}` : 'default')(reviewModel()) }),
           replay: (kase, signal) => replayCase({ sandboxRoot: directory, sources, settings: store.settings(), signal,
+            assessment: input => this.reviewAgent.evaluateMessages(reviewModel(),input),
             intake: input => this.reviewAgent.reviewIntake(reviewModel(), input),
             follow: input => this.reviewAgent.reviewFollow(reviewModel(), input),
             projects: () => codex.projects(), localWorkspace: pluginCheckout() }, kase) })
@@ -540,7 +528,7 @@ export class Runtime extends Service implements SourceHost {
           codexProjects: async (triggerId: string) => { this.dingTalkOrigin(triggerId); return codex.projects() },
           codexThread: (workspace: string, threadId: string) => codex.verifyThread(workspace, threadId),
         } : {}),
-        authorizedRoute: trigger => this.discovery?.guard(trigger,this.engine.candidate(trigger.id)?.evalId)?.() ?? true,
+        authorizedRoute: trigger => this.collection?.assessment?.guard(trigger) ?? true,
         dingTalkContext: async (triggerId, signal) => {
           const { trigger, meta } = this.dingTalkOrigin(triggerId)
           return { original: { conversationId: meta.conversationId, messageId: meta.messageId, text: trigger.text, at: trigger.at },
@@ -571,8 +559,14 @@ export class Runtime extends Service implements SourceHost {
         ...(machine.collectionEnabled !== false ? { superagent: new SuperAgentCollection(journal) } : {}),
         jenkins: new JenkinsCollection(journal, machine.collectionEnabled === false ? undefined : (machine.jenkins ?? machine.jenkinsCollection), this.lifetime,
           undefined, undefined, machine.codexProjectPaths?.length ? machine.codexProjectPaths : [joinPath(homedir(), 'coding'), joinPath(homedir(), '.codex', 'worktrees')]),
-      }, this.lifetime, () => this.listenerStatus(), Date.now, machine.collectionEnabled !== false)
+      }, this.lifetime, () => this.listenerStatus(), Date.now, machine.collectionEnabled !== false, () => setup.configured() && !this.closing())
       this.collection.codexTicketAuthorized=authorized
+      if (store.matterMode && machine.collectionEnabled !== false) {
+        const assessment = new MessageAssessmentConsumer(store,this.collection,()=>this.paused()||this.closing(),
+          input=>this.reviewAgent.evaluateMessages(mainSessionModel(ctx,masterId),input),Date.now,message=>this.receiveDingTalk(message),authorized)
+        this.collection.assessment=assessment
+        this.disposers.push(this.collection.subscribeDingTalk(()=>assessment.hint()),this.collection.subscribeCodex(()=>assessment.hint()))
+      }
       const hasLiveCodex=journal.cursor<boolean>('codex-live-owner-v1')===true
       if (codex && hasLiveCodex && (machine.codexConsumptionMode==='legacy' || machine.codexConsumptionMode==='shadow'))
         throw new Error('Codex live ownership requires a fresh isolated store for legacy or shadow comparison')
@@ -583,10 +577,11 @@ export class Runtime extends Service implements SourceHost {
       if (codex && machine.codexConsumptionMode !== 'legacy') {
         const consumer = new CodexConsumer(journal, this.collection, effects, () => this.paused() || this.closing(), authorized,
           machine.codexConsumptionMode === 'shadow' ? undefined : thread => codex.watchOperator(Date.now(),thread),
-          machine.codexDiscoveryEnabled ? {apply:machine.codexDiscoveryApply===true,
+          !this.collection.assessment && machine.codexDiscoveryEnabled ? {apply:machine.codexDiscoveryApply===true,
             judge:input=>this.reviewAgent.reviewMatters(mainSessionModel(ctx,masterId),input)} : undefined,
-          input=>this.reviewAgent.reviewMatters(mainSessionModel(ctx,masterId),input))
+          this.collection.assessment ? undefined : input=>this.reviewAgent.reviewMatters(mainSessionModel(ctx,masterId),input))
         if (machine.codexConsumptionMode !== 'shadow') {codex.useCollection(this.collection);journal.save('codex-live-owner-v1',true)}
+        if(this.collection.assessment) this.collection.assessment.onCodexAssessment=thread=>consumer.hint(thread)
         this.collection.codexDiagnostics = () => consumer.view()
         this.collection.retryCodexConsumption=()=>consumer.retryFailed()
         this.disposers.push(this.collection.subscribeCodex(thread => consumer.hint(thread)))
@@ -594,21 +589,8 @@ export class Runtime extends Service implements SourceHost {
       const hadLiveFollow = journal.cursor<boolean>('follow-live-v1:ever') === true
       if ((machine.followConsumerEnabled || machine.followMode === 'live' || machine.followMode === 'shadow' || hadLiveFollow) && dingTalkCollection) {
         this.followConsumer = new FollowConsumer(journal, this.collection, () => this.paused() || this.closing(), authorized,
-          machine.followConsumerPush !== false, Date.now, machine.followMode === 'live', machine.followLiveWorkIds,
-          work => machine.discoveryMatterEnabled===true && work.conversations.some(group=>this.discovery?.owns(group)))
+          machine.followConsumerPush !== false, Date.now, machine.followMode === 'live', machine.followLiveWorkIds)
         this.collection.followDiagnostics = offset => this.followConsumer!.view(offset)
-      }
-      const hadDiscovery = !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_route'").get()
-      if (dingTalkCollection && (machine.discoveryMode && machine.discoveryMode !== 'legacy' || hadDiscovery)) {
-        this.discovery = new DiscoveryConsumer(journal, this.collection, machine.discoveryMode ?? 'legacy', {
-          paused: () => this.paused() || this.closing(),
-          receive: message => this.receiveDingTalk(message),
-          authorized,
-          judge: input => this.reviewAgent.reviewDiscovery(mainSessionModel(ctx, masterId), input),
-        }, machine.followConsumerPush !== false, Date.now,
-          { matterEnabled: machine.discoveryMatterEnabled === true && machine.followMode==='live', groups: machine.discoveryLiveConversations,
-            projects: async () => (await codex?.projects() ?? []).map(project=>project.label) })
-        this.collection.discoveryDiagnostics = () => this.discovery!.view()
       }
       this.ready = this.initialize()
     } catch (error) {
@@ -638,6 +620,7 @@ export class Runtime extends Service implements SourceHost {
     return this.passes.receive(trigger)
   }
   private formalDingTalkWork(group:string,ticketId:string) {
+    if (this.collection?.assessment) return true
     if (this.machine.discoveryMode==='live' && (!this.machine.discoveryLiveConversations?.length || this.machine.discoveryLiveConversations.includes(group))) return true
     if (this.machine.followMode!=='live') return false
     const ids = this.machine.followLiveWorkIds
@@ -646,37 +629,23 @@ export class Runtime extends Service implements SourceHost {
       this.store.tickets.list().some(t=>t.matterId===owner && ids.includes(t.id)))
   }
   private receiveCollectedDingTalk(message: DingTalkMessage): DingTalkIntakeResult {
-    const discovery = this.discovery
-    const formal = this.machine.discoveryMode==='live' &&
-      (!this.machine.discoveryLiveConversations?.length || this.machine.discoveryLiveConversations.includes(message.conversationId))
-    if (!formal) {
-      const result=this.receiveDingTalk(message)
-      if (discovery && discovery.mode!=='legacy') {
-        try { discovery.admit(message,true) } catch { /* A diagnostic consumer cannot fail legacy Intake. */ }
-      }
-      return result
-    }
-    const control=holdRequest(message.text)||stopRequest(message.text)
-    if (control) {
-      const receipt=family<boolean>('discovery-control-v1:')(key(this.machine.codexExecutor?.dingTalkProfile??'',message.conversationId,message.messageId))
-      const result=this.store.atomic(()=>{
-        if (this.store.get(receipt)) return 'duplicate' as const
-        const result=this.receiveDingTalk(message)
-        this.store.set(receipt,true)
+    if (this.collection.assessment) {
+      if (holdRequest(message.text) || stopRequest(message.text)) {
+        const receipt=family<boolean>('assessment-control-v1:')(key(this.machine.codexExecutor?.dingTalkProfile??'',message.conversationId,message.messageId))
+        const result=this.store.atomic(()=>{
+          if(this.store.get(receipt)) return 'duplicate' as const
+          const delivered=this.receiveDingTalk(message)
+          this.store.set(receipt,true)
+          return delivered
+        })
+        this.collection.assessment.admit(message,true)
         return result
-      })
-      try { discovery?.admit(message,true) } catch { /* Collection failure cannot roll back control. */ }
-      return result
+      }
+      if (isOwnNotice(message.text)) return 'duplicate'
+      this.collection.assessment.admit(message)
+      return 'stored'
     }
-    if (isOwnNotice(message.text)) return 'duplicate'
-    if (!discovery) return {manual:'collection_unavailable'}
-    try {
-      if (message.replyToMessageId) return this.store.atomic(()=>{
-        if (!discovery.admit(message,true)) return {manual:'collection_unavailable'} as const
-        return this.receiveDingTalk(message)
-      })
-      if (discovery.admit(message,false)) return 'stored'
-    } catch { /* The listener stays available for urgent control while discovery is unavailable. */ }
+    if(holdRequest(message.text)||stopRequest(message.text)) return this.receiveDingTalk(message)
     return {manual:'collection_unavailable'}
   }
   receiveDingTalk(message: unknown): DingTalkIntakeResult {
@@ -741,8 +710,7 @@ export class Runtime extends Service implements SourceHost {
     const { id } = candidateTrigger(candidate)
     const { evalId } = candidate
     const active = () => this.engine.candidate(id)?.evalId === evalId && !this.closing() && !this.paused()
-    const proof = this.discovery?.guard(candidateTrigger(candidate),evalId,true)
-    const live = () => active() && (proof?.() ?? true)
+    const live = () => active() && (this.collection.assessment?.guard(candidateTrigger(candidate)) ?? true)
     if (!live()) {
       if (active()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: '钉钉消息版本或读取授权待核对' })
       return
@@ -750,7 +718,7 @@ export class Runtime extends Service implements SourceHost {
     const model = mainSessionModel(this.ctx, this.masterId)
     try {
       await routeIntake({ engine: this.engine, store: this.store, toolHost: this.toolHost, signal: this.lifetime, live, now: () => Date.now(),
-        strictAttribution: this.discovery?.owns(dingTalkMeta(candidateTrigger(candidate).meta)?.conversationId ?? ''),
+        fixedAttribution: !!this.collection.assessment && !!this.store.get(attribution(id)),
         review: input => this.reviewAgent.reviewIntake(model, input), projects: () => this.toolHost.codexProjects!(id), localWorkspace: pluginCheckout(),
         chats: () => this.recentChats() }, candidate, card)
       if (active() && !live()) this.engine.decide(id, { kind: 'unavailable', evalId, reason: '研判期间钉钉消息版本或读取授权发生变化' })
@@ -811,8 +779,8 @@ export class Runtime extends Service implements SourceHost {
     try { this.disposers.push(publishMateEndpoint(this.machine.stateDir, this.ctx.webServer.port)) }
     catch (error) { this.ctx.logger.warn('Could not publish the Mate desktop endpoint: %s', String(error)) }
     this.collection.start()
+    this.collection.assessment?.start()
     this.followConsumer?.start()
-    this.discovery?.start()
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
@@ -862,7 +830,7 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.discovery?.stop()
+    this.collection.assessment?.stop()
     this.followConsumer?.stop()
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {

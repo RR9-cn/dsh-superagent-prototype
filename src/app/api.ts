@@ -53,6 +53,10 @@ export interface Api {
   'GET collection/changes': { query: Omit<ChangeQuery, 'limit'> & { limit?: number }; response: ReturnType<Collection['changes']> }
   'POST collection/check': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
   'POST collection/readback': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
+  'GET assessment/matters': {response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['matters']>>}
+  'GET assessment': { query?: {source?: 'dingtalk'|'codex'; status?: string; before?: number; from?:number;q?:string;target?:string}; response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['view']>> | null }
+  'POST assessment/correct': {body: {inputId:string;resultId:string;target?:string;undo?:boolean;reason:string}; response: {corrected:boolean}}
+  'POST assessment/retry': {body: {id:string}; response: {retried:boolean}}
   'GET messages': { query?: Paged & { result?: MessageResult }; response: import('./views/messages.ts').MessageListView }
   'POST matters/:id/change': {body:{revision:number;action:'pause'|'resume'|'supplement'|'complete';text:string;type:'fact'|'hypothesis'|'decision'|'question'};response:{changed:boolean}}
   'GET works': { query?: Paged & { group?: WorkGroup; q?:string; today?:string; tracking?:string; feed?:string }; response: import('./views/works.ts').WorkListView }
@@ -63,7 +67,7 @@ export interface Api {
   'POST mate/tickets/:id/hold-step': { body: { stepId: string }; response: { held: true } }
   'POST mate/tickets/:id/wait-longer': { body: { updatedAtMs: number }; response: { until: string } }
   'POST mate/matters/dismiss': { body: { items: { id: string; at: string }[] }; response: { dismissed: string[] } }
-  'POST memory/codex/backfill': { body: { day: string }; response: { scanned: number; queued: number } }
+  'POST memory/codex/backfill': { body: { day: string; threadId?: string }; response: { scanned: number; queued: number } }
   'GET state': { response: StateView }
   'GET dingtalk/listener': { response: DingTalkListenerStatus }
   'POST dingtalk/listener/start': { response: DingTalkListenerStatus }

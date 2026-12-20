@@ -40,6 +40,7 @@ export const MatterUpdate = z.object({
   progress: z.string().trim().min(1).max(500),
   next: z.string().trim().max(500),
   action: z.enum(['act', 'wait', 'none']),
+  tracking: z.literal('record').optional(),
   reason: z.string().trim().max(350),
   entry_changes: z.array(entryChange).max(12).optional(),
 }).strict()
@@ -226,7 +227,7 @@ export class MatterMemory {
   }
 
   cleanupBatch(limit: number, protectedWork: (matter: Matter) => boolean = () => false): Matter[] {
-    return this.list(true).filter(matter => !matter.dismissed
+    return this.list(true).filter(matter => !matter.dismissed && matter.tracking !== 'record'
       && this.store.get(cleaned(matter.id)) !== cleanupStamp(matter, protectedWork(matter)))
       .sort((a, b) => Number(!!b.closed) - Number(!!a.closed) || b.at.localeCompare(a.at)).slice(0, limit)
   }
@@ -416,7 +417,7 @@ export class MatterMemory {
       const legacyChanged = !entries.length && latest && Object.entries(fields).some(([name, value]) =>
         value !== latest[name as keyof typeof fields])
       const current = latest && (latest.at > source.at || !(changed || legacyChanged || merged)) ? latest : { ...fields, at: source.at }
-      this.store.set(items(id), { ...current, id, sources, entries })
+      this.store.set(items(id), { ...prior, ...current, id, sources, entries })
       if (merged) { this.fold(merged.id, id); this.remove(merged.id) }
       this.review(evidence_id, id)
       return id

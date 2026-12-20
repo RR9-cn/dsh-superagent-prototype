@@ -149,7 +149,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
     else navigate({page:'execution',query:{q:''}})
   },[navigate])
   // Keep the active tab scrolled into view on narrow screens when routes change via links.
-  const current = tabOf(route.page)
+  const current = state?.unifiedAssessment && route.page==='collection'?'messages':tabOf(route.page)
   useEffect(() => { document.getElementById(`dt-tab-${current}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [current])
   useEffect(()=>{
     const search=(e:KeyboardEvent)=>{
@@ -184,7 +184,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
       <Header masterId={state?.masterId} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
       <div className="dt-navigation"><SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={current} onChange={openTab}
-        items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
+        items={TABS.filter(value=>!state?.unifiedAssessment||value!=='collection').map(value => ({ value, label: state?.unifiedAssessment&&value==='messages'?t('tab.collection'):t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
       <button type="button" className="dt-search-matters" onClick={searchMatters}><Icon name="filter"/> 搜索事项　<kbd>⌘ K</kbd></button></div>
       <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${current}`} className="dt-main">{page}</main>
     </div>
