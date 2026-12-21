@@ -329,7 +329,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST mate/quiet': {body:true,answer:()=>({changed:true})},
   'POST mate/initiative': {body:true,answer:()=>({changed:true})},
   'POST mate/steps/approve': {body:true,answer:()=>({changed:true})},
-  'GET mate/snapshot': { answer: () => ({ version: 1, initiative: 'ask', quiet: false, tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
+  'GET mate/snapshot': { answer: () => ({ version: 2, initiative: 'ask', quiet: false, tickets: [], results: [], matters: [], mattersMore: 0, staleMatters: [], staleCount: 0, proposals: [] }) },
   'POST mate/matters/dismiss': { body: true, answer: () => ({ dismissed: [] }) },
   'POST mate/tickets/:id/accept-review': { body: true, answer: () => ({ completed: true }) },
   'POST mate/tickets/:id/answer': { body: true, answer: () => ({ answered: true }) },
@@ -418,7 +418,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const counts = Object.fromEntries(WORK_GROUPS.map(name => [name, all.filter(item => name === 'active' ? item.group !== 'done'
       : item.group === name).length])) as Record<typeof WORK_GROUPS[number], number>
     const wanted = query.group ?? 'active'
-    return { ...(server.matters.some(m=>m.ticketCount!==undefined)?{version:1}:{}), ...page(all.filter(item => wanted === 'active' ? item.group !== 'done' : item.group === wanted)), counts }
+    return { ...(server.matters.some(m=>m.ticketCount!==undefined)?{version:2}:{}), ...page(all.filter(item => wanted === 'active' ? item.group !== 'done' : item.group === wanted)), counts }
   } },
   'GET works/:id': { answer: ({ params }) => server.works[params.id] ?? (server.ticketDetails[params.id]
     ? { id: params.id, kind: 'ticket' as const, title: server.ticketDetails[params.id]!.title, group: 'working' as const, chats: [], events: [] }

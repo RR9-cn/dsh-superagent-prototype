@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The panel of design-prototypes/mate. Sections keep a fixed order, and one thing appears in only one of them.
 func levelName(_ key: String) -> String {
-    key == "remind" ? "只提醒" : key == "ask" ? "先问我" : "先说后做"
+    key == "scope" ? "按自主范围执行" : key == "direct" ? "直接做" : key == "remind" ? "只提醒" : key == "ask" ? "先问我" : "先说后做"
 }
 
 struct PanelView: View {
@@ -66,14 +66,14 @@ struct PanelView: View {
                     ForEach(["remind","ask","announce"], id: \.self) { key in
                         Button(levelName(key)) { save { try await model.setLevel(key) } }
                     }
-                    Button("直接做 · 团队规则限制") {}.disabled(true)
+                    Button("按自主范围执行") { save { try await model.setLevel("scope") } }
                     Divider()
                     Text("只影响授权工单的主动步骤。切换时拦下已有倒计时。合并和发布只提醒。")
                 } label: {
                     HStack(spacing: 5) {
                         HStack(spacing: 2) {
                             ForEach(0..<4) { i in
-                                RoundedRectangle(cornerRadius: 1).fill(i < (model.feed.initiative == "announce" ? 3 : model.feed.initiative == "ask" ? 2 : 1) ? Palette.n900 : Palette.n200).frame(width: 3, height: 10)
+                                RoundedRectangle(cornerRadius: 1).fill(i < (model.feed.initiative == "scope" ? 4 : model.feed.initiative == "announce" ? 3 : model.feed.initiative == "ask" ? 2 : 1) ? Palette.n900 : Palette.n200).frame(width: 3, height: 10)
                             }
                         }
                         Text(levelName(model.feed.initiative)).font(.system(size: 11))

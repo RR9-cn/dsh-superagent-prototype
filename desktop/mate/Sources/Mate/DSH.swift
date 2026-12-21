@@ -286,7 +286,7 @@ struct TicketFeed: Decodable {
     /// Require a matching matter protocol before exposing any actions.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        guard try container.decode(Int.self, forKey: .version) == 1 else {
+        guard try container.decode(Int.self, forKey: .version) == 2 else {
             throw DecodingError.dataCorruptedError(forKey: .version, in: container, debugDescription: "事项协议版本不匹配，请更新 Mate 和插件。")
         }
         quiet = try container.decodeIfPresent(Bool.self, forKey: .quiet)

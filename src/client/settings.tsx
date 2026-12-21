@@ -15,18 +15,18 @@ import { SourceSettings } from './source.tsx'
 function MatePreferences() {
   const { call, t } = usePanel()
   const { data, reload } = usePoll(() => call('GET mate/snapshot'), [call])
-  const save = useAction((level: 'remind' | 'ask' | 'announce') => call('POST mate/initiative', { body: { level } }), { reload })
+  const save = useAction((level: 'remind' | 'ask' | 'announce' | 'scope') => call('POST mate/initiative', { body: { level } }), { reload })
   const quiet = useAction(() => call('POST mate/quiet', { body: { quiet: !data?.quiet } }), { reload })
-  if (data?.version !== 1) return null
+  if (data?.version !== 2) return null
   return (
     <section className="dt-mate-preferences">
       <div className="dt-preference">
         <div><label htmlFor="mate-level">{t('mateLevel')}</label><p className="dt-hint">{t('mateHint')}</p></div>
         <select id="mate-level" className="dt-select" value={data.initiative} disabled={save.busy}
-          onChange={event => void save.run(event.target.value as 'remind' | 'ask' | 'announce')}>
+          onChange={event => void save.run(event.target.value as 'remind' | 'ask' | 'announce' | 'scope')}>
           {(['remind', 'ask', 'announce'] as const).map(level =>
             <option key={level} value={level}>{t(`mateLevel.${level}`)}</option>)}
-          <option disabled>{t('mateLocked')}</option>
+          <option value="scope">{t('mateLocked')}</option>
         </select>
       </div>
       <div className="dt-preference">

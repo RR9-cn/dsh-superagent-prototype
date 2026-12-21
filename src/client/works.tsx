@@ -387,7 +387,7 @@ export function WorksStatus({
       ? { tone: 'warning', label: t('processingPaused') }
       : { tone: 'ongoing', label: t('executorRunning') }
   const action = paused ? 'resumeProcessing' : 'pauseProcessing'
-  if (data?.version === 1)
+  if (data?.version === 2)
     return (
       <div className="dt-matters">
         <div className="heading">
@@ -941,6 +941,14 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
                   <button className="dt-open" onClick={() => navigate({ page: 'execution', id: child.id })}>
                     {child.title}
                   </button>
+                  {child.scope&&<details>
+                    <summary>执行范围与依据 · {({direct:'直接做',announce:'先说后做',ask:'先问我',remind:'只提醒'})[child.scope.level]}</summary>
+                    <p>{child.scope.workspace} · {child.scope.environment} · 规则 v{child.scope.version}</p>
+                    <p>委托 Codex</p>
+                    <p>验收条件 · {child.scope.doneWhen?.join('、')}</p>
+                    {child.scope.evidence.map((text,i)=><p key={i}>依据 · {text}</p>)}
+                    {child.scope.reason&&<p>还缺什么 · {child.scope.reason}</p>}
+                  </details>}
                   <Reply ticket={child} reload={reload} />
                   {child.retry && (
                     <ConfirmButton
@@ -992,7 +1000,7 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
           <details>
             <summary>查看消息处理与派工记录</summary>
             <p>
-              事项 <code>{record.id}</code>
+              已归属 · 事项 <code>{record.id}</code>
             </p>
             {record.evidence.map((e, i) => (
               <p key={i}>
@@ -1000,10 +1008,14 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
                 <code>{String(e.version)}</code>
               </p>
             ))}
+            {record.decisions.map(d => <p key={String(d.id)}><When at={String(d.at)} /> · {
+              (d.hold?'待条件':d.kind==='verify'?'已验收':({record:'无需排工',wait:'待条件',ask:'需要你确认',open:'开单判断',supply:'补输入',resume:'续办',verify:'核验结果',close:'结案判断'} as Record<string,string>)[String(d.kind)])
+            } · {String(d.question || d.reason)}</p>)}
             {record.actions.map((a) => (
               <p key={String(a.id)}>
-                <When at={String(a.at)} /> · 工单 {String(a.ticket)} · 派工 {String(a.assignment)} · {String(a.state)} · 动作{' '}
+                <When at={String(a.at)} /> · 工单 {String(a.ticket)} · 派工 {String(a.assignment)} · {({pending:"已排队",held:"已暂停",ended:"执行结束",delivered:"已送达",unknown:"待对账",running:"已送达",completed:"执行结束",cancelled:"已取消"} as Record<string,string>)[String(a.state)] ?? String(a.state)} · 动作{' '}
                 {String(a.id)}
+                {a.reason ? ' · '+String(a.reason) : ''}
                 {a.turn ? ' · Codex ' + String(a.turn) : ''}
               </p>
             ))}

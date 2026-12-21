@@ -82,11 +82,11 @@ The Settings groups sit in a navigation column on the left, with General above S
 6. **Quiet by default.** Healthy states take no extra space. Problems must be actionable; a one-off network error is not enough. Rows needing a person offer their action directly. Keep page explanations to one sentence and put further detail in the (?) tooltip. Destructive actions require confirmation.
 7. **Consistent controls.** Use DeepSeek Harness design tokens and control behavior. The same information should look the same throughout the panel. Each settings block has one save bar, visible only while changes exist, a save runs or a save fails.
 
-## 事项协议 v1（工作区）
+## 事项协议 v2（工作区）
 
 新库下，首页和工作页按事项分组。事项详情展示当前进展、下一步、事实、假设、决定、问题、关联工单、会话、认知修订和处理记录。补充只写事项记忆。暂停跟进会拦下未执行的倒计时，保留在途工单和必要提醒。恢复跟进重新评估新证据。停止、回答、重试和验收仍选择单张工单。完成事项需要所有工单均已结束和目标达成依据。
 
-Mate 快照用 version 1 和 linkedTickets 保留底层工单。普通列表使用主工单，原问题在展开后可操作。打开 Codex 仅打开链接。主动步骤必须收到原生浮窗可见回执，未显示不执行，超过时限丢弃。原型演示和旧客户端不能替代此回执。
+Mate 快照用 version 2 和 linkedTickets 保留底层工单。普通列表使用主工单，原问题在展开后可操作。打开 Codex 仅打开链接。主动步骤必须收到原生浮窗可见回执，未显示不执行，超过时限丢弃。原型演示和旧客户端不能替代此回执。
 
 ### 事项来源和图片证据
 
