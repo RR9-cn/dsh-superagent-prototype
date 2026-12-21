@@ -13,6 +13,7 @@ const message = z.object({
   phase: z.string().optional(),
 })
 const thread = z.object({
+  page: z.object({ order: z.enum(['newest_first', 'oldest_first']).optional() }).optional(),
   thread: z.object({ id: z.string(), hostId: z.literal('local'), cwd: z.string(), status: z.object({ type: z.string() }) }),
   turns: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) })),
 })
@@ -104,7 +105,10 @@ function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall)
     creationTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal, undefined, 'create_thread'),
     dispatchTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal),
     async read(id) {
-      return thread.parse(await call('read_codex_thread', { threadId: id, turnLimit: 10 }))
+      const { page, ...history } = thread.parse(await call('read_codex_thread', { threadId: id, turnLimit: 10 }))
+      // The executor and collection both use chronological order, with the latest turn last.
+      if (page?.order === 'newest_first') history.turns.reverse()
+      return history
     },
     async send(threadId, prompt) {
       return receipt.parse(await call('send_to_codex_thread', { threadId, prompt }))

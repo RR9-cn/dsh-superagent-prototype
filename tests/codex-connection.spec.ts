@@ -77,6 +77,16 @@ describe('built-in Codex Desktop client', () => {
     expect(sent).toBe(1)
   })
 
+  it.each(['newest_first','oldest_first',undefined])('normalizes a multi-turn Desktop page (%s) before comparing the latest turn', async order => {
+    const ids = ['old','middle','latest']
+    const bridge = builtinCodexBridge(workspace, new AbortController().signal, 1000, undefined, () => async () => ({
+      thread: {id:'t',hostId:'local',cwd:workspace,status:{type:'idle'}},
+      page: order ? {order} : undefined,
+      turns: (order === 'newest_first' ? [...ids].reverse() : ids).map(id => ({id,status:'completed',items:[]})),
+    }))
+    expect((await bridge.read('t')).turns.map(t=>t.id)).toEqual(ids)
+  })
+
   it('finds the vendored bridge in the package', () => {
     expect(vendorRoot()).toBe(realpathSync(join(import.meta.dirname, '..', 'vendor', 'codex-bridge')))
   })
