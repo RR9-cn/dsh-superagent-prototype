@@ -1,5 +1,7 @@
 # 001 Domain model
 
+> **版本说明**　当前事项模式先读文末「事项协议 v2（工作区）」，授权边界见下一篇。正文保留的旧版 Eval、订阅直达 Worker 等流程用于追溯历史。确认当前行为时，从 Runtime 的实际注册入口核对。
+
 This document names the concepts of dsh-superagent and the rules each one keeps. The code, the tools the agents call, the panel and the other documents use these terms and no others. Following [000 Philosophy](000-philosophy.md), the model holds only concepts the work needs, and a business need becomes an attribute of one of them.
 
 ## Flow
@@ -111,6 +113,6 @@ A reference list of the terms this and the later documents use, with their Chine
 | Assignment | pending 待启动 · running 执行中 · ended 已结束 |
 | Report | progress 进展 · waiting 等待 · ready 就绪 · blocked 受阻 · failed 失败 · dropped 无需处理 |
 
-## 事项协议 v1（工作区）
+## 事项协议 v2（工作区）
 
 事项 ID 稳定，工单通过 matterId 归属，decisionId 唯一。单张验收不关闭事项。

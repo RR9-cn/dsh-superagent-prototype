@@ -160,6 +160,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 | `repositoryPath` | no | Absolute path to a local Git worktree whose committed HEAD can be read during admission. |
 | `dreamingOpenVikingCli` | no | Legacy setting accepted when loading old profiles. Configure `openVikingCli` in the separate `dsh-dreaming` plugin. |
 | `dreamingAutoMaintenance` | no | Legacy setting accepted when loading old profiles. Configure `automatic` in the separate `dsh-dreaming` plugin. |
+| `personalFeishuConfig` | no | Absolute path to the owner-only personal Feishu config (see `docs/personal-feishu.md`). Takes precedence over `DSH_PERSONAL_FEISHU_CONFIG`. Restart after changing it. |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
@@ -338,27 +339,18 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. |
 
-### Follow-up consumption diagnostics
+## Main 切换与 Codex 派工
 
-Set `followConsumerEnabled: true` in the local DSH machine configuration to enable the DingTalk shadow consumer (default false). Set `followConsumerPush: false` to exercise restart and minute polling without commit notifications (default true). Requires enabled DingTalk collection and existing direct Codex configuration. Diagnostics appear under Collection and do not execute judgments or actions.
+事项库使用存储版本 5，面板和 Mate 投影仍为版本 2。首次切换请使用独立空目录，旧库只保留用于对账和回退。停用旧写入者并核对在途操作后才能启动新写入者。同库、同权限、同部署重启会恢复原主会话。可见范围改变时应创建隔离会话，未知投递只核对回执。旧版研判、排工和跟进模式开关不再选择生产路径。Main 失败时检查未处理事件、会话权限、租约与操作回执。禁止另起消费者补判。
 
-### Optional DeepSeek account fallback for isolated reviews
+切换前冻结旧入口，核对每笔在途和未知投递，隔离未决目标，保留只读备份。新进程使用独立空目录，记录启用水位，按来源去重追平。历史只供参考。先验证只读链路和单实例锁。回退时停新增派发，保留对账记录，禁止直接启动旧库接管。
 
-The default is off. To opt in for a desktop state directory, create a private file named `review-account-fallback` directly under that directory with the single line `inferoute-timeout`. Remove it to disable future switches. This permits the same review input to be sent to the signed-in DSH DeepSeek account (`deepseek-account/deepseek-flash`) when the primary inferoute request reports a structured TIMEOUT. This applies to isolated intake, follow-up, acceptance and matter reviews, including replays using those methods. It does not change the main session or the global model, and does not requeue past decisions. The original result tool loses its submission binding before a fresh isolated session starts. Only one fallback is attempted per review, within the original deadline. Rate limits and permission failures do not trigger a switch. If the fallback also fails, the normal unavailable or retry handling applies.
+通过 `codexBridgeNode` 和 `codexBridgeLauncher` 配置受信任的外部 MCP 服务。所有工单使用统一的建会话和续办接口。Codex 执行环境负责工具权限。
 
+| 操作 | 输入 | 回执 |
+| --- | --- | --- |
+| `start_codex_thread` | cwd、title、prompt、requestId | threadId |
+| `send_to_codex_thread` | threadId、prompt | threadId、deliveryId、deliveryStatus |
+| `lookup_codex_thread_creation` | cwd、requestId | requestId、threadId 或空值。需要 readOnlyHint |
 
-### DingTalk formal collection modes
-
-The default is `legacy` for both `discoveryMode` and `followMode`. `shadow` records diagnostics without replacing business decisions. `live` selects the collection-backed consumer. The existing `followConsumerEnabled` and `followConsumerPush` remain compatible.
-
-For a staged rollout select `followMode: live` with optional `followLiveWorkIds` (work IDs), and then `discoveryMode: live` with optional `discoveryLiveConversations` (native DingTalk conversation IDs on the configured connection). An empty list selects the entire configured connection or eligible work set. `discoveryMatterEnabled` is independently false by default. It enables ordinary group review and source-backed independent matter creation in the selected discovery scope when both formal consumers are live. Work in a selected conversation follows all its authorized conversations through the formal follow consumer to avoid concurrent legacy decisions. Discovered matters may record evidence and progress but require an explicit handoff to execute. Explicit controls continue to use authenticated real-time handling.
-
-Switching back to legacy retains the formal ledger for diagnostics and reconciles positively admitted discovery inputs against the current authorized source before passing them to the old intake. Unverified inputs remain visible for reconciliation. Do not enable live in a production profile until its model route, batch checkpoints, rollback and permission transitions have been validated in isolation and with natural messages.
-
-### Codex message consumption
-
-For a fresh state database, Codex ticket and linked-matter follow-up use the collection-backed consumer by default (`codexConsumptionMode: live`). The optional `shadow` mode routes and records candidate turns without changing the legacy operator follow-up; `legacy` retains the original operator watcher for explicit comparison. Legacy and shadow comparison require a pristine separate database after live ownership has been established. The runtime rejects a live-to-old mode change in the same store. A disabled or unavailable collection does not authorize live follow-up.
-
-`codexDiscoveryEnabled: true` enables discovery of continuing work in new composer turns after an independently persisted enablement waterline and timestamp. The default is false. `codexDiscoveryApply: true` additionally permits source-backed independent matter creation or association; the default records candidates only. Discovery does not dispatch work. Matched delegation relationships are candidates, with no automatic inheritance of authority or acceptance.
-
-The live watcher uses collection revisions, a durable subscription epoch and a delivery receipt per target and turn revision. Bridge dispatch and real-time busy checks continue to consult the original execution interface. The read-only evidence adapter validates account, scope, file identity, turn version and authorized ticket before retrieving bounded redacted tool output. The collection page lists mode, target subscriptions, delivery status and recent dispositions. Manually reading back Codex requeues failed deliveries and discoveries in the current authorized generation.
+创建回执丢失后只查询原请求。服务不支持查询时保留待对账。发布前核对提供方的实际权限、项目归属和回执持久化。

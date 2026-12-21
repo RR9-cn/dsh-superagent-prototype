@@ -1,285 +1,34 @@
 # 007 Architecture
 
-This is the developer guide to the implementation. It maps the concepts in [001 Domain model](001-domain.md) through [006 Deployment](006-deployment.md) to classes, interfaces and files. Start with the runtime and Engine, then use the module and test tables as a code index.
+## Main 驱动的工作循环
 
-## Core classes and glue
+本节记录工作区实现。模块表也收录测试和历史辅助代码，生产入口以 `src/app/runtime.ts` 的实际注册为准。
 
-Core classes own domain concepts and external boundaries behind small interfaces. Glue translates tool arguments, HTTP requests, Source payloads and DeepSeek Harness events into calls to those classes, then turns results into cards, views and messages.
+- P0 使用[脱敏对照组](../tests/fixtures/attribution-1404.ts)固定输入、目标范围和到达顺序。既有基线与当前回放分库。无 Main 时只积累事实，不能产生新的业务判断。
+- P1 归一化输入和到期事实汇入 SQLite 的 change_event。主实例通过有序的 main-card 效果合并唤醒，卡片带水位、待处理数、原文预览、话题引用和直接关联。订阅匹配只提供线索。授权变化时更新范围并隔离旧会话。重启后从未处理事实、持久化订阅和操作回执恢复。
+- P2 Main 自选读取、搜索、检查目标或提交。原来的消息研判、事项排工和主动跟进不再各自调用模型。面板和 Mate 读取同一事项与工单记录。用户暂停、接管、撤权与执行结果由宿主核实。
+- P3 Main 决定是否开单、补充、验收、提醒、继续或结案。报告和实际变更都由 Main 对照目标、本人追加要求及执行证据核对。证据不足或过期时保留不确定性。验收通过与事项结案分别提交。合并和发布只提醒。
+- P4 `src/app/evals/replay.ts` 的 `replayCase(host, kase)` 在隔离库调用注册工具。通过 `host.transport(notice, tools, signal)` 接入模型。外部执行和展示回执使用隔离适配器。核对 error、diagnostics 中的尝试次数、失败、未完成输入和末轮缺失，以及最终事项、关联会话和工单。脚本化工具回归只检验协议和状态变化。
 
-```mermaid
-flowchart TB
-  plugins[Source plugins] -->|SourceContext| engine
-  tools[Session tools] --> engine
-  http[Management routes] --> engine
-  engine[Engine] -->|Repositories| store[Store]
-  engine -->|Policy| policy[Policy]
-  engine -->|SourceScope| registry[SourceRegistry]
-  engine -->|Assessor| assessor[MasterAssessor]
-  engine -->|Executor| executor[CodexExecutor]
-  assessor -->|decide| engine
-  engine -->|Outbox| outbox[Outbox]
-  executor -->|assignmentStarted, inputsDelivered, report| engine
-  settings[Settings] -->|policyChanged| engine
-  assessor & executor & sessions[Sessions] & outbox -->|enqueue| effects[Effects]
-  effects --> store
-```
+## 主会话复用与投递
 
-`Runtime` (`src/app/runtime.ts`) constructs the application, supplies dependencies, and owns startup and shutdown. `Engine` constructs its own internal parts. The Executor and Assessor call back into the Engine, so Runtime gives them getters rather than requiring construction in a circular order.
+部署目录、数据库实例、路由预设、会话协议、策略、项目范围及来源身份和权限代次共同限定恢复范围。每次启动重取写租约。同域由 Sessions.ensure 先解析原会话，只有明确缺失才创建。隔离历史时撤销旧工具和未发通知，挂起未送操作。恢复卡只提供目标、承诺、问题、证据及操作状态。个人飞书按新主会话重新绑定只读投影。
 
-### Runtime
+有序效果只负责唤醒。main_delivery 记录逻辑通知、请求、排队、接收、持久化、进入处理、提交和结束，main_member 逐条保留事件版本和已展示长度。恢复时对照 DSH 历史、两个收件队列和未决片段。未见的同次请求复用请求号。排队过长只告警，进入处理后超时或结束仍未决才退避，最多自动追加两次。暂停冻结计时。面板消息详情提供补处理入口。自然结束由 turn/end 的 completed 证明，短传输的 returned 仅表示回调返回。
 
-`Runtime` is the composition root; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock.
+## 工具与恢复
 
-Startup registers management routes and runs Setup. After setup resolves, it installs the main Session hooks, ensures the main Session exists, starts Policy syncs, restores pending Codex work, and starts passes and effects. `ready` marks completion of startup.
+`changes_list`、`evidence_read`、`matters_search`、`messages_search`、`targets_list`、`targets_inspect` 和 `operations_get` 按调用时权限取证。Main 可直接结束本轮。单轮工具预算为 80 次工具调用、相同读取 6 次及约 40 万字符。模型提供方的 token 预算另计。失败或没有进展时保留未决事实并退避。
 
-Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
+`work_commit` 每组提供 commandId、reason、expected 和 changes。策略用 expected.policy，引用的事件与已存在事项分别校验 expected.events[id] 和 expected.matters[id]。提交前复核租约、版本、目标和授权。组内失败回滚，检查拒绝原因后用新 ID 提交修订。相同 ID 和内容可复取原回执，冲突拒绝。投递另查真实回执，结果未知只对账。
 
-| Part | Module | Does |
-| --- | --- | --- |
-| Setup | `src/app/setup.ts` | Resolves the repository and the accounts by probing their CLIs the way worker shells run them, writes and applies the workers' environment and command shims, and keeps the setup problems; Settings checks a changed account through it, and restarts through it, which runs setup again |
-| Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
-| Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
-| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
+`attach` 归属并消费片段，活动事项同时记录 Codex 会话。已结案事项允许 attach 和 note 追加档案，保持关闭且不新增活动会话。note 只引用。ignore 表示无关。defer 写明缺什么及唤醒条件。混合消息允许分段，未处理区间仍然待办。归属、引用、订阅都不能授予执行权限。提醒由 Main 明确提出，受本人通道、可见范围、勿扰和归档限制。
 
-### Engine
+候选卡 events 最多八项。完整短文可直接提交。截断片段须补读，坐标按 UTF-16 计算。evidence_read 的 window 模式沿用 water 和 after 翻页。watch 引用同一权限范围的 conversationRef 和 related 事件。ack 只确认报告、核验或定时事件。work_commit 返回固定 result 和单独的实时 observation。新证据、同项目换题及已有工单的处置均由 Main 判断。
 
-`Engine` (`src/core/engine.ts`) is the only writer of Triggers, Threads, Decisions, Tickets and Assignments. It receives these ports from `src/core/ports.ts`: `Repositories`, a current-Policy getter, `SourceScope`, `Assessor`, `Executor` and `Outbox`. Optional dependencies are `prepareTicket`, `now` and `emit`.
+一个事项可以关联多个 Codex 会话。Main 用 targetRef 选择具体会话，提交和发送前均核实所选会话的归属、工作区和最新轮次。工单执行中收到 supply 或面板补充时单独排队。前一轮回执明确后按顺序复核并交给原会话，停止工单时取消未发材料。结案核对仍在处理的工单、未决投递、问题和承诺。已停止工单保留原结局。
 
-All Engine methods are synchronous. Each command changes its aggregates in one transaction. `evaluateDue` uses a separate transaction for each Eval or Ticket it changes. Ports enqueue external work inside the transaction; adapters perform it after commit. Invalid requests throw `UserError`.
-
-The Engine exposes one entry point and delegates to five internal parts. It owns each command's transaction. Commands spanning parts, such as `attach`, `evaluateDue` and `policyChanged`, call the parts in sequence.
-
-Each part extends `EnginePart` (`src/core/part.ts`), which provides options and shared reads. Dependencies between the parts flow in one direction:
-
-| Part | Responsibility | Depends on |
-| --- | --- | --- |
-| `Intake` | A Source's Trigger: stored once with its disposition, recorded on its Threads and their correlations, fanned out to the subscribed Tickets and, unless it is a person's message that reached one, queued for Eval on its primary Thread | Tickets |
-| `Evals` | The Evals of Threads: batching, the gate's strength, actor and basis with the Trigger that gave them (`primary`), the deadline from the candidate's delivery and its shift by a pause, the requeue of an expired Eval, candidates, replays and hand-backs, the requeue on a Policy change, and the Decision each ends with: accept, stop, ignore or unavailable | Tickets |
-| `Tickets` | The Ticket lifecycle: creation from an accept with its Mandate, Subscriptions and first Assignment, the Threads it follows and their closes (`followsDone`), attached Threads and Threads followed for context, Inputs and notes, resume and the messages a resume refuses, retry, restart, stop and end, the Subscriptions it drops, and the notice of a Policy change to the Tickets it bears on | Replies |
-| `Assignments` | What the Executor and its workers report: an Assignment started, Inputs reached it or failed to, a restart interrupted it, and a worker's Report with its question for a person | Tickets, Replies |
-| `Replies` | Channel writes through the `Outbox`: the acknowledgement, the answer, the result and the attention message, each by the rule that allows it | Nothing |
-
-Commands use imperative names such as `stopTicket`; facts reported by adapters use past-tense names such as `assignmentStarted`. The query `candidate` uses a noun.
-
-Callers receive only their role's `Pick` of the Engine: `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` or `EngineForExecutor`.
-
-| Role | Method | Effect |
-| --- | --- | --- |
-| Sources | `receive(trigger)` | Stores a Trigger once and answers `stored`, `duplicate`, or `filtered` when no Source receives it; fans it out to the Tickets subscribed to its Threads, where a person's message resumes an ended Ticket at once unless processing is paused, and queues it for Eval on its primary Thread, unless it is a person's message that reached a Ticket, which stays that Ticket's |
-| Sources | `bindThread(ticketId, thread, own)` | Makes an open Ticket follow one of the Source's Threads, such as a pull request's, `own` when the Ticket opened it; a closed Thread bound again is open again. The Threads' closes, not a `ready` Report, end the Ticket |
-| Sources | `threadClosed(thread, outcome, at)` | A Thread closed: each open Ticket that follows it records the close, and ends once it is done with the Threads it follows (`followsDone`): no Thread it opened is open, or, when it opened none, every Thread it follows closed. It ends `merged` or `closed` as the latest of those closes did, unless work resumed after the close has not reported `ready`, or its Executor took up, by acknowledging or answering it, a person's follow-up it decides after its latest Report other than `progress`, or the end of its last turn; a `dropped` Report then ends it as the close did |
-| Main Session | `candidate(triggerId)` | The Eval that holds a Trigger, as its assessor sees it |
-| Main Session | `candidateDelivered(evalId)` | The Eval's candidate reached the main Session: its deadline counts from now |
-| Main Session | `decide(triggerId, outcome)` | Records an Eval Decision, or a direct Decision for an explicit request. Accept creates the Ticket, Mandate, Assignment, Subscriptions and acknowledgement atomically. An inferred candidate ignored from its card records `ignoredFromCard` before the supplied reason. While `followupOwners` still owns a human follow-up, only stop is allowed |
-| Main Session | `attach(ticketId, triggerId, note?)` | Routes a Trigger to a Ticket it points at, whose Executor then decides it as a follow-up, and ends the Eval that holds it, whose other Triggers wait for a fresh Eval; an ended Ticket resumes under its Mandate at once unless processing is paused. A follow-up an Executor still decides is refused, as is one routed back to the Ticket that handed it back |
-| Main Session | `requestStatus(ticketId)` | Asks a waiting Executor Session for its status, and answers whether it asked |
-| Main Session | `note(ticketId, text)` | Gives a Ticket's Executor a fact from other work as a text Input, which grants nothing |
-| Main Session, Executor | `reply(request)` | Queues a message for the Channel its purpose names: `acknowledgement`, `answer`, `result` or `attention` |
-| People | `stopTicket(ticketId, reason?)` | A person's stop, which withdraws the Mandate |
-| People | `retryTicket(ticketId)` | Ends the stalled Assignment of a Ticket that waits for a person after a `failed` or `blocked` Report, or whose Input delivery failed (`canRetry`), and starts a new one |
-| People | `reevaluate(triggerId)` | Queues a stored Trigger for a fresh Eval |
-| People | `unsubscribe(thread)` | Drops every Subscription on a Thread, and the Tickets that followed it follow it no more; each keeps deciding the follow-ups it received there |
-| People | `dismiss(decisionId)` | Dismisses the problem an `unavailable` Decision shows, which the Decision records |
-| Executor | `assignmentStarted(ticketId, assignmentId)` | An Assignment runs; its waiting Inputs go out |
-| Executor | `inputsDelivered(ticketId, assignmentId, inputIds)` | Inputs reached the Assignment's Executor Session, where each waits for a step to take it |
-| Executor | `inputsRead(ticketId, inputIds)` | The Executor Session took the messages that carry these Inputs into its history (a `user/message` Session event), from which its model has them; a step that claimed them and was cancelled or failed before does not count. Each counts as read once a Report or the end of a turn follows, also after a restart, and its Ticket's end does not let go of it; an Input delivered before reads were recorded counts as read once a Report or the end of a turn followed its delivery |
-| Executor | `turnEnded(ticketId, assignmentId)` | A turn of the Executor Session ended, also after a Report, once nothing runs for it in the background or as it hands off to a person. What a step took before, it read (`inputsRead`) |
-| Executor | `deliveryFailed(ticketId, assignmentId, error)` | Delivering Inputs failed; the Ticket shows it until a delivery succeeds, a new Assignment starts or the Ticket ends |
-| Executor | `report(ticketId, report)` | Records a Report and its question for a person; `dropped` ends the Ticket, and `ready` completes one that follows no Thread, and ends one done with the Threads it follows as they ended |
-| Executor | `markUnrelated(ticketId, thread, reason)` | Drops only that Ticket's Subscription to an attached Thread it found unrelated, and hands back, with the reason, the follow-ups there that the Ticket decides |
-| Executor | `followForContext(ticketId, thread)` | Subscribes an open Ticket to a related Thread for context: its messages reach the Ticket but lend it no follow-up strength and do not resume it |
-| Executor | `handback(ticketId, triggerId, reason)` | Records that the Ticket hands back a Trigger that reached it, with the reason its candidate carries, and queues it for a fresh Eval once no other Ticket decides it, if this Ticket did; it answers whether it queued it. A Ticket hands back each Trigger once and keeps its Subscription |
-| Executor | `assignmentInterrupted(ticketId, assignmentId)` | An Assignment was running when the host stopped: one interrupted mid-work, or one that received an Input after its latest Report, starts again with a recovery note and the Inputs delivered to it that its Executor Session did not take, as a retry does; one that had reported since keeps its Session. The DshExecutor reports each at start (`resume`), oldest Ticket first, and queues again a launch that waits |
-| Passes | `evaluateDue()` | Unless processing is paused: starts the Evals of the Threads whose queued Triggers wait, one per Thread with the Triggers queued meanwhile as one batch; queues the Triggers of an Eval past its deadline again, twice in a row, and records it `unavailable` the third time; and resumes the ended Tickets a person's message reached during a pause, if their Mandates still hold. An Eval whose candidate has not reached the main Session does not expire. While processing is paused, no Eval expires, and once it resumes each deadline moves later by the pause's length |
-| Settings | `policyChanged(from, to, effects)` | Tells each live Ticket the change bears on how (`policyEffects` in `src/policy.ts`: a rule it was accepted under changed or no longer applies, its requester may no longer start work, or proactive work is no longer accepted), and restarts the Evals in progress under the new version |
-
-The Engine keeps batching, authorization, fan-out, resume and attention lifecycle rules private. Several shared predicates make these rules consistent:
-
-- `waitsForPerson` (`src/core/model.ts`): the latest Assignment reported `blocked` or `failed`, and no human message has arrived since. Automatic Inputs and failed launches remain held while this is true.
-- `followupOwners`: the Tickets still responsible for a human follow-up received on their own Threads. A Ticket can be live or ended without a human stop and waiting to resume. Handing back the message ends that ownership.
-- `settled`: a Decision resolved the request; stop, unavailable, routed and refused-stop Decisions do not count.
-- `ticketStage` (`src/core/stage.ts`): implements the stage table in [003 Execution](003-execution.md).
-
-When a Ticket ends, unread follow-ups return to Eval unless another Ticket still owns them or another disposition settled them. Acknowledged, answered and handed-back messages are excluded. For older records without acknowledgement dispositions, the outbox receipt supplies that fact. A final Report also covers messages waiting when the Assignment began, including the message that resumed it. The message that stopped a Ticket is not automatically re-evaluated.
-
-After a change, the Engine emits an event from `DomainEvents` in `src/core/ports.ts`:
-
-`trigger.received`, `eval.started`, `decision.recorded`, `ticket.created`, `ticket.resumed`, `ticket.ended`, `assignment.started`, `assignment.ended`, `thread.subscribed`, `thread.unsubscribed`, `trigger.requeued`, or `policy.changed`.
-
-Runtime turns `ticket.ended`, `trigger.requeued` and `thread.unsubscribed` into notices. A human `trigger.received` delivered to Tickets becomes a follow-up relay. `pullEndNotices` sends one chat notice, using a stable id, when a Ticket ends merged or closed. Other events currently have no consumer.
-
-### Model
-
-`src/core/model.ts` holds the domain types, and `src/core/stage.ts` the Ticket stages. A Decision records why as `reason`, a list of `Reason`s (`src/core/reasons.ts`): each a `code` with its `values` and, for one Trigger of a batch, its `triggerId`.
-
-The core's codes, such as `timeout`, `policyChanged`, `routed` and `startedTicket`, are `REASONS`, with the English that agents read through `reasonText`; a gate or a Source scope gives its own, such as `not_a_member`; and `said` carries words an assessor or a person wrote. The panel words each code by `reason.<code>`, and a Trigger a Source filtered records the Source's code the same way.
-
-A Ticket keeps each fact once. It is open while it has no `ended`, which records when, by whom, why and with what outcome it ended; what it last said is its latest Assignment Report (`latestReport`); and its Executor Session is named after it (`workerSessionId` in `src/app/ticket-context.ts`).
-
-Its fields are typed: `origin`, the admissible Trigger that gave its Eval's batch its strength and the batch itself (`triggerId`, `triggerIds`); `execution`, what the Executor chose (`name`, `directory` and `assignment`); `delivery`, the last failed Input delivery (`error`, `at`), until a delivery succeeds, a new Assignment starts or the Ticket ends; and `follows`, the Threads a Source made it follow, each `{thread, own, closed?}`: `own` when the Ticket opened it, and `closed` with `at` and `outcome` once it closed. The Ticket domain writes `follows`. Existing follow records remain readable.
-
-An Input that carries a Trigger records whether a person wrote it, which `waitsForPerson` reads. A Thread also lists in `context` the subscribed Tickets that follow it only for context, and counts in `expired` the Evals of its queued Triggers that expired in a row; an Evaluation records its `primary` Trigger and when its candidate was `delivered`.
-
-A Trigger's disposition records the Tickets it reached, by fan-out or attachment, a person's requeue, each Ticket that handed it back, with the reason, and each Ticket whose Executor acknowledged or answered it.
-
-A Mandate's `basis` (`MandateBasis`) records how the gate admitted its Trigger. Revalidation reads the receiving `source`, `scope` and `row`, the listed `sender`, matched `rules`, and `via`:
-
-| `via` | Admission basis |
-| --- | --- |
-| `addressed` | An allowed sender addressed the agent |
-| `followup` | A message arrived on a Thread with Tickets |
-| `admission` | An admission-table cell; `observation` marks an inferred candidate |
-| `bot` | A listed bot produced an inferred candidate |
-
-Trigger and Thread `meta` belong to the Source. The core does not interpret them.
-
-### Policy
-
-`src/policy.ts` defines settings schemas, authorization and assessment rules. `settingsPolicy(settings, scope)` returns a fresh, stateless `Policy` on each use:
-
-- `version`, `paused` and `evalTimeoutMs` describe its current state.
-- `gate(trigger, thread, tickets)` returns admission strength and basis.
-- `revalidate(mandate)` checks whether an existing Mandate still holds.
-- `admitsInferred(rules)` permits proactive acceptance only in auto mode with enabled matching rules.
-
-`assessmentOutcome(assessment, settings, strength)` converts the model's assessment to an Engine outcome. It requires a judgement for every enabled rule, settled direction, a matching rule and evidence of intent. Outside auto mode, an inferred accept becomes a “would accept” record.
-
-`policyEffects(tickets, old, now, scope)` identifies which open Tickets a change affects and how. `Engine.policyChanged` notifies only those Tickets. `policyVersion` hashes rules, accept mode and the Sources' Policy parts, including bot lists.
-
-### Store
-
-`Store` (`src/app/store.ts`) owns one SQLite database. Runtime acquires the directory lock before opening it, preventing a second process from migrating or writing the same state.
-
-Its interfaces are grouped by purpose:
-
-- **Domain repositories:** `atomic`, plus `triggers`, `threads`, `tickets` and `decisions`, each with `get`, `save` and list queries. Indexed working sets are `threads.active()`, `tickets.open()`, `tickets.active()` and `read.subscribedThreads`.
-- **Read queries:** `read` serves views, tools and Source polls through methods such as `threadTriggers`, `triggerStats`, `search` and `droppedReplies`. These methods never write.
-- **Source metadata:** `threads.describe` and `threads.patchMeta` update Source-owned Thread metadata.
-- **Settings:** `settings`, `saveSettings`, `blockRevision` and `settingsHistory`. Settings and prompts use numbered `Versions` (`src/app/versions.ts`).
-- **Outbox receipts:** `replyStatus` and `receipts`, written only by Outbox. Receipt operations are `get`, `waiting`, `behind`, `add`, `settle` and `withdraw`. `behind` checks whether an earlier message for the same Ticket and conversation is waiting with fewer than three failures. A withdrawn message settles with `channelGone` or `channelIgnored`. Read queries expose failed and dropped replies through `failingReplies`, `droppedReplies` and `droppedSince`.
-- **Typed key-value records:** `get`, `set`, `delete` and `keys`, using entries from `KV`.
-
-`afterCommit` runs an action only after the transaction commits, never after rollback. Runtime reads records in their stored shape; the schema 11 migration converts older supported records at startup.
-
-### Effects
-
-`Effects` (`src/app/effects.ts`) is the durable side-effect queue. A command calls `enqueue(kind, key, payload)` inside its transaction; execution begins only after commit.
-
-Each kind/key pair has one row. Enqueuing the same waiting key replaces its payload and makes it due immediately without changing queue order. `handle(kind, run, options)` registers one handler per kind. It processes due rows oldest first, up to the concurrency limit.
-
-Failures retry with exponential backoff. Throwing `Later` defers work without counting a failure, for example when no worker slot is available. `start` begins processing after setup, `drain` stops it during shutdown while preserving pending rows, and `pending`/`idle` expose queue state.
-
-| Kind | Handler | Does | At once | Retry |
-| --- | --- | --- | --- | --- |
-| `assessment` | MasterAssessor | Routes explicit DingTalk candidates through an isolated review by default. Delivers other candidate cards to the main Session. Reports delivery to the Engine to start the deadline | 4, none while paused | 2 s doubling to 60 s |
-| `codex-executor` | CodexExecutor | Creates or continues the Ticket's bound Codex Desktop thread through the built-in Codex Desktop client, or a configured external Bridge, and follows the dispatched turn | 1, none while paused | Polls the open turn and retries transient failures with backoff |
-| `codex-relay-check` | CodexConnection | Asks Codex Desktop through its relay whether it answers and keeps the result for the overview | 1 | Every five minutes |
-| `codex-acceptance` | CodexExecutor | Checks dispatched results against native evidence. After operator activity, classifies up to 12 turns per review and verifies citations within the selected turns before updating the question, ticket and matter | 1, none while paused | Retries transient failures with backoff |
-| `codex-operator-watch` | CodexExecutor | Records when the operator last worked in each open ticket's chat, and queues a second acceptance once they stop for ten minutes on a ticket waiting for review | 1, none while paused | Every two minutes |
-| `dingtalk-notify` | DingTalk notices | Sends one notice through DWS with an idempotency key, then reads its delivered message ID | 1, none while paused | 5 s doubling to 300 s |
-| `dingtalk-notify-scan` | DingTalk notices | Queues a notice for each Codex Ticket that entered a new person stage | 1, none while paused | Every 30 s |
-| `ticket-reminders` | Ticket reminders | Records one reminder for a Codex Ticket that waited for a person four hours without a change, or whose awaited reply is overdue, and queues its Gmail reminder | 1, none while paused | Checks every five minutes from 09:00 to 21:00 Beijing time |
-| `work-followup-scan` | New messages on open work | Finds open work, Codex Tickets and matters, whose DingTalk conversations have new messages, other than ones attributed to other work, that have been quiet for two minutes; skips a Ticket while Codex runs a turn for it or the operator works in its chat | 1, none while paused | Checks every minute
-| `work-followup` | Work follow-up | Asks an isolated review whether the new messages move the work forward (record, advance one step, or done) with its state and Codex chat; updates a matter's state and folds duplicates in the same conversation; a step is announced through `work-step` | 1, none while paused | At most 12 steps and 48 judgments per piece of work per Beijing day by default (Eval settings)
-| `work-step` | Announced steps | Waits out a step's countdown (two minutes by default, Eval settings), then sends it unless held with 「等等」: to a Ticket's chat as a note Input, or to the operator's own Codex chat for a matter. Drops it when the work ended, a person gave new direction, Codex started another turn, the operator continued in the chat, or six hours passed; waits while the operator works in the chat | 1, none while paused | Once per announced step
-| `dingtalk-say` | DingTalk notices | Sends one message about a followed conversation, such as a step it is about to take, to the operator's self-chat | 1, none while paused | 5 s doubling to 5 min
-| `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
-| `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
-| `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
-
-Each kind has a health entry under its name. It reports an error once one of its effects failed three times in a row, except `delivery`, whose failures show on their Ticket instead. Relays keep their order, and so do notices; a failed one holds back the later ones of its kind.
-
-### Sources
-
-Sources extend the host through `SourceKind`, defined in `src/sources/kind.ts`. A kind declares its identity, title, description, configuration `schema` and `fields`, derived `facts`, and `health` entries. Optional behavior includes `scope`, a `channel` (`allowed`, `send`, `link`), `threadContext`, `find`, `policy`, `environment` and `refreshLabels`.
-
-`SourceRegistry` (`registry.ts`) owns registered kinds and stored instances, and implements the Engine's `SourceScope`. Registration claims health entries on `HealthBoard`; duplicate claims and reserved `sync:` names are refused. A SourceContext writes only through its registration's claimed entries, so reports after unregistration do nothing.
-
-Registry configuration methods include `kind`, `instances`, `instance`, `validate`, `validatePolicy`, `policyPart`, `channelAllowed`, `declarations`, `environments`, `find` and `scope`. `find` asks each kind that supports search.
-
-Generic code accesses Source behavior through the registry. `send(message, commands)` calls the kind's Channel and returns `sent`, `gone` or `waiting` if the kind is not installed. `link` resolves its Channel link. `threadContext` pairs a kind's reader with its configuration, or returns nothing when the kind has no reader. Invalid stored configuration disables the instance.
-
-Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself uses a narrower `SourceContext`, built by `sourceContextOf` in `src/app/source-context.ts`.
-
-That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
-
-### CodexExecutor
-`CodexExecutor` (`src/executor/codex-executor.ts`) is the only ticket executor. The Engine calls the Executor interface directly: `start` and `deliver` enqueue one durable `codex-executor` effect per Ticket, and `stop` cancels it. The executor binds each Ticket to one Codex thread in a verified workspace, saves the dispatch intent before calling Codex Desktop, and reconciles a lost receipt against the thread's own turns instead of sending again.
-
-When the dispatched turn ends, a `codex-acceptance` effect reads that turn's native evidence and decides whether the Ticket is completed, failed or waits for a person's review. A Ticket accepted under a retired executor keeps its history but has no execution target; startup removes the retired HiFox executor's state.
-
-### MasterAssessor
-
-`MasterAssessor` (`src/app/assessment.ts`) lets the main Session assess proactive candidates. `request` queues an assessment effect; `release` drops cached state when its Eval ends.
-
-Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestrator_eval_read` and `orchestrator_eval_decide`. They provide bounded Thread context through `SourceRegistry.threadContext`, repository context, and decision submission. A kind without a context reader supplies only the Trigger and batch.
-
-`assessmentOutcome` converts the model's answer for `Engine.decide`. Evals checks inferred acceptance against the current Policy again.
-
-### Settings
-
-`Settings` (`src/app/settings.ts`) reads and writes revisioned settings blocks. `current` and `view` read them; `save(block, value, revision, origin)` validates a save; `pause(paused, origin)` changes the separate `paused` setting.
-
-Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment or fields listed in `SETUP_FIELDS` (`src/deployment.ts`).
-
-A Policy-version change calculates `policyEffects`, records which Tickets were notified, and calls `Engine.policyChanged`. `syncable` and `sync(id)` refresh a Source's Policy part. `refreshLabels(id)` refreshes display names.
-
-### Prompts
-
-`Prompts` (`src/app/prompts.ts`) stores configurations as `Versions`. `current`, `version` and `history` read them; `validate`, `preview` and `save(value, baseRevision, source)` check and save them. `compose` and `skills` build Session text.
-
-`builtInParts` lists override keys, roles, default text and required template placeholders. Each override stores team `text` and a `base`: the `builtInBase` key of its original default. Saves preserve that default under `KV.prompts.builtIn`. `defaultChanged` then reports changed defaults, their old text when available, and removed parts.
-
-Validation inherits an omitted base from the saved override, drops removed parts already present in saved data, and rejects blank text or other unknown keys. This allows the save tool to round-trip a configuration it read. `environmentSection` and `policySection` substitute template values once, using own keys only. Configurations without overrides use defaults.
-
-### Sessions
-
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session, which starts on the DSH default model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
-
-`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
-
-Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
-
-`status` and `promptVersion` serve prompt pages. Saves go through `Prompts.save` and notify the main Session. `modelRetry` exposes model-budget retry state.
-
-### Glue
-
-| Glue | Translates |
-| --- | --- |
-| `src/app/runtime.ts` | The composition root: builds the parts with the interfaces they use, registers the routes and the Source host, and starts and stops dsh-superagent |
-| `src/app/notices.ts` | Domain events and worker reports into notices and relays for the main Session |
-| `src/app/tools/main.ts` | Tool arguments of the main Session into calls of the core classes, and their results into cards |
-| `src/app/http.ts`, `src/app/views/`, `src/app/api.ts` | HTTP requests into calls, and Store reads into the panel's views; `api.ts` types every route for the panel |
-| `src/app/resources.ts`, `src/app/links.ts`, `src/app/cards.ts` | Resource names into reads, source messages into links, records into compact cards for models |
-| `src/deployment.ts`, `src/setup.ts`, `src/infra/` | Setup probes and problems, CLI transport, the agent's process environment |
-
-## Dependency rules
-
-- **Explicit, narrow dependencies.** Each class receives an interface that names what it uses, mostly as `Pick` types of other classes: `ExecutorHost`, `AssessorHost`, `SessionsHost`, `SettingsHost`, `SetupHost`, `PassesHost` and `OutboxHost` for the core classes, and `HttpHost`, `MainToolsHost`, `ExecutorToolsHost`, `ResourceHost`, `LinkHost` and `SourceContextDeps` for the glue, with the Engine as the `Pick` of the role that calls it. The Runtime passes itself only behind such an interface. A Source plugin injects the `orchestrator` service, which its type names as a `SourceHost`: the registry and `context(kind)`; its kind's code sees only its `SourceContext`.
-- **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
-- **One writer per state.** Each kind of state has one writer, and the others read it or ask that writer.
-
-  | State | Writer |
-  | --- | --- |
-  | Triggers, Threads, Decisions, Tickets, Assignments | Engine |
-  | A Source's read positions, and the meta it keeps on its Threads (`label`, `url`, `facts` and its own keys) | That Source, through `SourceContext` |
-  | Settings and their history | Settings |
-  | Prompt versions | Prompts |
-  | Effect rows | Effects |
-  | Outbox receipts | The Outbox: the Engine's messages and Sources' `notify` go through its `send`, and its `reply` effects mark them |
-  | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
-
-  A Source changes a Ticket only through `SourceContext.tickets.bindThread` and `threadClosed`, which call the Engine.
-- **Requests and facts.** A method that asks for something is named by an imperative verb and its object, such as `stopTicket` or `bindThread`, and may be refused; a method that records what an adapter did is named in the past tense, such as `assignmentStarted` or `deliveryFailed`. Each host receives the Engine as the role type it needs.
-- **Typed fields, and Source data under the Source.** The code reads typed fields of Tickets and Mandates. A Source keeps nothing on a Ticket: which of its Threads a Ticket follows is the Ticket's `follows`, and what it keeps about a Trigger or a Thread is in their `meta`.
-- **Fixed refusals.** A refusal a person or an agent can cause is a `UserError(code, values)` from `USER_ERRORS` in `src/core/errors.ts`. The management API answers a `missing` code with 404 and the others with 400, and the panel words each code in its language. Setup problems are `SetupError` codes (`src/setup.ts`) and fixed health texts `HealthCode`s (`src/sources/host.ts`), worded the same way.
-### Source-specific dependencies
-
-The app still has a few channel-specific integrations:
-
-- MasterAssessor can read committed files from an optional local Git checkout during an assessment.
-- Schema 12 removes historical Feishu triggers, tickets, threads, decisions and queued replies from the local orchestrator database.
-- The standard plugin mounts the DingTalk source and the Codex executor when direct Codex execution is configured. The main Session chooses a verified Codex workspace for each new DingTalk Ticket. Retired HiFox tickets remain readable as ordinary history.
+隔离回放用 host.main 绑定独立 DSH，或用 host.transport 测工具协议。派工按项目和环境复用同一授权判定。diagnostics 分列 outcomes、matters、tickets、deliveries、requests、tools、returnedChars、pending 和 missingFinals。请求与缓存数据只来自实际 DSH 事件，传输适配器需要自行统计。核对事项目标、暂缓依据和结案状态，不能仅凭零积压验收。
 
 ## Modules
 
@@ -299,8 +48,8 @@ The app still has a few channel-specific integrations:
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
 | `src/core/part.ts` | `EnginePart`, the base of the Engine's parts, and `EngineOptions` |
-| `src/core/intake.ts` | `Intake`: Triggers from Sources, to their Tickets and, unless a person's message reached one, to Eval |
-| `src/core/evals.ts` | `Evals`: the Evals of Threads and their Decisions |
+| `src/core/intake.ts` | `Intake`: source storage. Matter mode records without fan-out or standalone assessment |
+| `src/core/evals.ts` | `Evals`: standalone domain fixtures only. Runtime and replay do not construct this evaluator |
 | `src/core/tickets.ts` | `Tickets`: the Ticket lifecycle, the Threads a Ticket follows, Subscriptions and Inputs |
 | `src/core/assignments.ts` | `Assignments`: the Executor's facts and its workers' Reports |
 | `src/core/replies.ts` | `Replies`: the Engine's Channel writes |
@@ -329,11 +78,10 @@ The app still has a few channel-specific integrations:
 | `src/app/codex-consumer.ts` | Per-thread Codex subscriptions, delivery records and scheduling |
 | `src/app/discovery-consumer.ts` | Connection-wide discovery checkpoints, trusted admissions, route dispositions and recovery |
 | `src/app/follow-consumer.ts` | Optional read-only follow-up consumption, authorized pagination, dispositions and old-path comparison |
-| `src/app/work-followup.ts` | Follows each open piece of work in one place: its new messages, the judgment with its state and Codex chat, matter updates, and the step it proposes |
+| `src/app/work-followup.ts` | Shared evidence helpers and non-runtime follow-up fixtures. No live planner or sender is registered here |
 | `src/app/work-steps.ts` | Says before it does: the step counting down on a piece of work, its hold by 「等等」 or Mate, and its delivery to the Ticket as a note or to the operator's own Codex chat |
 | `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
 | `src/app/work-keys.ts` | The records tying messages and Codex chats to a piece of work, which a matter merge moves onto the surviving matter |
-| `src/app/intake-route.ts` | Routes an admitted DingTalk request: attribution, the isolated judgment of whether it is new work, and the host's route, including the rule for which messages about a ticket reach its Codex chat, for the live runtime and replays alike |
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
 | `src/app/evals/replay.ts` | Replays one case through the live judging code in a sandbox store with a virtual clock, recording instead of sending |
 | `src/app/evals/judge.ts` | Checks a replay's recorded behaviour against each expectation of its case |
@@ -356,20 +104,28 @@ The app still has a few channel-specific integrations:
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/review-agent.ts` | Runs isolated model sessions for DingTalk routing, matter review and Codex ticket acceptance |
-| `src/app/intake-review.ts` | Defines the isolated DingTalk decision (new ticket, new matter, existing work, stop, manual or ignore) and searches bounded committed documentation in authorized workspaces |
+| `src/app/main-delivery.ts` | Scoped Main notification attempts, entry, processing and turn timing |
+| `src/app/main-inbox.ts` | Main queue, session fencing, typed submission and application receipts |
+| `src/app/acceptance.ts` | Single-flight review of frozen delivery evidence |
+| `src/app/delivery-commands.ts` | Per-matter snapshot, event lease and transaction |
+| `src/core/matter-decisions.ts` | Mandates and authorized dispatch intents |
+| `src/core/scope.ts` | Per-action autonomy decisions |
+| `src/app/discovery-review.ts` | Read-only discovery contract |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Reads the main Session's model, which every DSH judgment uses, and seeds it onto a new review session |
-| `src/app/message-assessment-contract.ts` | Shared normalized message assessment contract and isolated prompt |
 | `src/app/message-assessment.ts` | Durable normalized intake, context, results and correction |
-| `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
+| `src/app/personal-feishu/bot.ts` | Owner DM binding, request correlation, card lifecycle and retry queue |
+| `src/app/personal-feishu/config.ts` | Private file validation and explicit disclosure settings |
+| `src/app/personal-feishu/index.ts` | Outbound SDK socket and Feishu card transport |
+| `src/app/personal-feishu/query.ts` | Read-only intent routing and card rendering |
+| `src/app/personal-feishu/works.ts` | Permission-checked matter summaries for personal Feishu |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/collection/index.ts` | Read-only collector scheduling, checks, readback and source snapshots |
 | `src/app/collection/store.ts` | SQLite message versions, source cursors, logs and verified coverage |
@@ -471,6 +227,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
 | `tests/codex-connection.spec.ts` | Reading and rewriting the relay's entry in Codex's `config.toml`, and the built-in client's calls, workspace limit and timeout |
+| `tests/matter-planner.spec.ts` | Matter planning, grants, dispatch races, takeover and acceptance |
 | `tests/matter-flow.spec.ts` | Stable ownership, dispatch boundaries, operator results, blocker and reminder replay |
 | `tests/matter-memory.spec.ts` | Independent and combined source evidence, current matter notes, and completion cleanup |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
@@ -478,12 +235,13 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | Sources on a `SourceContext`: translation, polls, read positions and health |
+| `tests/authorize-feishu.spec.ts` | Private provisioning, owner challenge and SDK callback dispatch |
+| `tests/personal-feishu.spec.ts` | Read-only queries, scoped alerts, deduplication and lifecycle |
 | `tests/feishu-read.spec.ts` | Bounded reads of Feishu conversations |
 | `tests/repository.spec.ts` | Reads committed files and directories from a local Git checkout |
 | `tests/commands.spec.ts` | CLI transport and command error handling |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/message-assessment.spec.ts` | Activation boundary, reconciliation, source-neutral judgments and authorization |
-| `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
@@ -535,181 +293,8 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
-## Persistence
+## 隔离验收
 
-One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
+### 归属对照验证
 
-| Table | Holds | Written by |
-| --- | --- | --- |
-| `trigger` | Each Trigger, its time `at` in the one form `Date#toISOString` gives, set when the Engine receives it, so times compare as text | Engine |
-| `disposition` | Where each Trigger went: `filtered` with the Source's reason code, its Eval and Decision, the Tickets it reached, by fan-out or attachment, whether it was requeued, the Tickets that handed it back with their reasons, and those whose Executor acknowledged or answered it | Engine |
-| `trigger_thread` | Which Threads each Trigger is on, with its time and whether a person wrote it, so a Thread's Triggers are read without scanning every Trigger, in order of time and then id: a page of a Thread's timeline continues from a `<at>|<id>` cursor, and Triggers that share a time are not skipped | Store, with each Trigger |
-| `thread` | Threads: Subscriptions, the Tickets that follow it for context, queued Triggers, the Eval in progress, the count of its expiries and `meta`; the generated columns `active`, set while Triggers are queued or an Eval runs, and `subscribed`, its Source while a Ticket subscribes to it | Engine; Sources write `meta` |
-| `ticket` | Tickets with their Mandate, origin, execution, Assignments, Channels, Inputs and the Threads they follow; the generated columns `open`, set while it has not ended, and `active`, set while Inputs are undelivered or the latest Assignment is pending or running | Engine |
-| `decision` | Decisions, by Thread | Engine |
-| `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
-| `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
-| `kv` | Every other record, by key | The part that names it |
-
-A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.
-
-`KV` (`src/kv.ts`) defines each key-value record's owner, key and type. All readers and writers use these entries; only migration code names older keys.
-
-| Records | Keys or contents |
-| --- | --- |
-| Schema | Current schema version |
-| Settings versions | `settings-revision`, `settings-version:<n>`, `settings-block-revision:<block>`; snapshots include origin, Policy version and affected Tickets |
-| Prompt versions | `prompt-revision`, `prompt-version:<n>` |
-| Main Session | `master-id` |
-| Session prompt history | `session-prompts:<session id>` |
-| Source state | Read positions and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
-| Display names | `source-labels:<source id>` |
-
-Dismissal is stored on its Decision. Input text is rendered from the Ticket when read, so neither needs a separate key-value record.
-
-Read caches use bounded in-memory `TextCache` instances and are lost on restart. A Session paging through an original Source record or prompt preview must reread offset 0 after a restart. Feishu links resolved after intake are cached the same way; link-based search finds them only after that link has been read during the current process lifetime.
-
-Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
-
-`SCHEMA_VERSION` only increases. A database of a newer version refuses to start; `src/app/migration.ts` upgrades a database of the pre-release schema 10 once, at start, and refuses an older one.
-
-## Model-facing interfaces
-
-### Main Session tools
-
-The main Session has 14 application tools:
-
-| Purpose | Tools |
-| --- | --- |
-| Read and route | `orchestrator_read`, `orchestrator_route` |
-| Manage Tickets | `orchestrator_ticket_retry`, `orchestrator_ticket_request_status`, `orchestrator_ticket_note` |
-| Re-evaluate | `orchestrator_trigger_requeue` |
-| Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
-| Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
-| Configure | `orchestrator_settings_save`, `orchestrator_policy_sync`, `orchestrator_prompts_save` |
-
-`orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority.
-
-Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
-
-The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_image`, `job_output`, `job_list` and `job_kill`. Avoiding code reads is a prompt rule, not a tool restriction.
-
-### Presets and wait limits
-
-New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
-
-The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
-
-Existing main Sessions on `standard` also need explicit timeouts for foreground commands and job waits; otherwise that preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
-
-### Executor tools
-
-Each Executor has six application tools:
-
-| Tool | Purpose |
-| --- | --- |
-| `orchestrator_read` | Read resources available to its own Ticket |
-| `orchestrator_ack` | Acknowledge a request |
-| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules |
-| `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
-| `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
-| `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
-
-A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
-
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
-
-### Result shapes and assessment context
-
-Routing results use `{decision?, reason, ticket?}`. `orchestrator_route` returns `{results}`, preserving item order and adding each item's `trigger_id` and `kind`. Invalid or refused items return `refused` and a reason without stopping the batch.
-
-Settings and prompt saves return the saved configuration. Policy sync returns the Source, allowed-list size, and `added` and `removed` names.
-
-`orchestrator_eval` returns context rather than instructions. Assessment instructions live in `runtime/admission` (`prompts/admission.md`), and rules in `runtime/policy`. Its context includes:
-
-- The Trigger text, up to 4,000 characters, with image ids and other Triggers in the batch.
-- Up to eight `related_tickets`, open ones first, and `tickets_total`.
-- The Eval's `policy_version`.
-- A Thread window: the first five messages and five on either side of the Trigger. Messages use `{id, from, at, text}`, normally limited to 400 characters, or 1,200 for the two on either side. Truncated messages include `chars`; image references use `images`.
-- Other loaded messages as `{id, from, preview}` stubs of 50 characters. `orchestrator_eval_read` expands them by id.
-
-Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 100 words whether submitted through accept, assessment or `orchestrator_ack`.
-
-### Read resources
-
-`RESOURCES` in `src/app/resources.ts` defines the resources and generates the tool's `resource` description.
-
-| Resources | Content |
-| --- | --- |
-| `tickets`, `triggers`, `threads`, `decisions` | Paged lists as `{items, next_offset}`; activity lists put newest first |
-| `decision/<id>` | One Decision |
-| `thread/<key>` | Label, Tickets, recent Decisions and a page of Triggers |
-| `trigger/<id>` | Message text, replied-to Trigger and neighboring messages, excluding CI runs |
-| `ticket/<id>` | Related ids, source-batch Triggers, Threads, and first pages of Assignments and Inputs |
-| Ticket subresources | `/assignments`, `/inputs`, `/assignment`, `/result`, `/report/<assignment id>`, `/transcript`, `/message/<n>`, `/input/<id>` |
-| `settings`, `settings/<block>` | Revisions and summaries, or a complete block ready to save |
-| `prompts`, `prompts/<revision>`, `prompts/current`, `prompts/defaults`, `prompt-preview/<id>` | Prompt configurations and composed text |
-| `models`, `models/<provider>` | Available models |
-| `feishu/<trigger id>/…` | Original Source records, described in the Source skills |
-
-Ticket Threads are marked `context` for context-only follows and `bound` for Source bindings. Assignment pages are newest first and include report previews. Continue lists with `next_offset`. `/input/<id>` accepts an Input's name or id. `settings` includes small blocks in full and summarizes Policy and Source blocks.
-
-An original's messages read in one compact shape, `{id, from, at, text, reply_to?, path?, line?, url?}`, regardless of the source's native format.
-
-An Executor Session reads only its own Ticket, its Threads, the Triggers that reached it or that its request held, the prompt versions it worked under and the originals, and its pages leave out the ids of what it cannot read, Decisions and other Tickets.
-
-Every id a page shows reads through one of these, so a Session walks from one object to the next; hashes nothing reads by, such as an Eval's id or a Policy version, stay off the pages.
-
-A text page has 4,000 UTF-16 code units by default and 8,000 at most, a list 20 items by default and 50 at most.
-
-The names `event/`, `task/` and `observation/` of earlier versions still resolve.
-
-### Messages delivered to Sessions
-
-These messages are steered into the main Session's turn:
-
-| Message | Content |
-| --- | --- |
-| Candidate | Batch Trigger cards, Thread, `related_tickets`, `tickets_total`, `delivered_to`, referenced Tickets from Issue/PR links, `handed_back` reasons and the next action |
-| `follow_up` | One message as its Executor sees it, `replies_to`, receiving Tickets, and the reminder that Executors decide it while the main Session may only stop work |
-| `worker_report` | Ticket card, originating Trigger, state and summary up to 600 characters; `chars` and a read pointer when truncated |
-| `worker_attention` | Ticket card carrying the question |
-
-Other notices are injected without waking the main Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. The main Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
-
-Workers receive assignments and Inputs inline. The first message includes the title, up to 1,500 characters of assignment text and the source Trigger card. Inputs carry a Trigger card with up to 600 characters and `replies_to`, or plain Input text. Read pointers appear only for truncated content.
-
-### Panel-only actions
-
-There is no tool for dismissing an unavailable Decision, rerunning setup, refreshing Source display names, or sending an Executor-owned human follow-up to Eval. The last action is deliberately refused by `orchestrator_trigger_requeue`. Other panel actions have equivalent tools.
-
-Most built-in instructions live in `prompts/*.md`, with one sentence per line joined by `promptFile`. Source skills live in `skills/dsh-superagent-*/SKILL.md`. Tool descriptions and fixed notices such as restart recovery notes remain in code. Assessment instructions live only in `prompts/admission.md`.
-
-`tests/model-surface.spec.ts` checks these surfaces for drift. [004 Prompts](004-prompts.md) explains the team's editable parts.
-
-## Configuration reload
-
-Every plugin configuration key except `stateDir` is volatile. The panel's Deployment settings and DeepSeek Harness's Plugin Manager edit them through DeepSeek Harness's configuration form; the host writes `cordis.patch.yml` and updates the values in place, and dsh-superagent reads each limit when it uses it, so a change applies without a restart.
-
-A settings save that changes a Source field setup reads, such as an account's CLI, and any save while setup waits, restarts dsh-superagent. DeepSeek Harness's settings service does not serve the entry during that restart, so after its own restart dsh-superagent asks it to read the entry again, and an open form becomes editable again.
-
-## Reviewing a change against real data
-
-Point `DSH_HOME` at a temporary directory and create a new profile there. Copy the database from a backup, disable every Source, pause processing and remove the main Session id. Use read-only stand-ins for any external integration exercised by the review.
-
-## Open questions
-
-- Trust: which Trigger fields are trusted, such as the Source's actor and Thread membership, and which are not, such as the body and quotes.
-- Deployment isolation: the agent's profile on its own pinned DeepSeek Harness installation, so upgrading DeepSeek Harness elsewhere does not break it.
-
-## 事项协议 v1（工作区）
-
-运行库从空目录创建，应用标识和协议版本独立校验，禁止导入旧库。
-
-运行入口在 Runtime 取得目录锁后开启 Store 的事项模式。在启动建表与写入前校验 SQLite application_id 0x4d415431 和 user_version 1。部署必须配置独立空目录，禁止复制旧库。普通 Store 构造还服务历史测试和部分旧评测。工单的 matterId 由派工决定绑定，外键引用 matter.id。matter_change 保存每次快照，matter_evidence 记录证据版本，matter_turn 记录人工轮次，matter_action 对应派工，matter_dispatch 对应实际桥接请求。发送前记录 unknown，发现同一请求轮次后更新回执。跟进订阅仍用 follow_binding 和 follow_consumption。消息中心以提交后的唤醒通知降低延迟，Codex 的证据由授权工作区的本地轮次日志复核。
-
-### Codex collection-backed follow-up
-
-The Codex adapter records start, waiting, terminal, input and tool-evidence fingerprints. A terminal final is taken from the terminal event. Account principal and rollout identity constrain the typed turn reads. The consumer creates per-binding subscriptions and schedules thread-specific reconciliation on commit notifications, with a periodic scan to recover missed notifications. Delivery records distinguish candidate, evidence gap, adopted, excluded, discoverable and superseded versions. The existing operator acceptance review validates current evidence and commits selected progress, delivery receipts, and the recorded decision together under the active subscription epoch. A later revision is a new candidate. A competing target prevents automatic passing on shared evidence.
-
-Linked matter follow-up uses the same collection facts, batches explicit target attribution through the matter reviewer, and commits only updates to that subscribed matter. New discovery has an installation-time boundary; delayed collection of a new turn can still enter discovery. Discovery stores decisions separately, retries failed candidates independently, and applies only source-backed ongoing matter updates when explicitly enabled. Delegation candidates require a matched relationship to the subscribed dispatch and remain context. The panel and case builder consume collection reads; case construction can record committed review batches and replay their dispositions, and intake/follow replay can use recorded decisions keyed by their input fingerprint.
+[脱敏对照组](../tests/fixtures/attribution-1404.ts) 提供九份独立 EvalCase。固定模型、策略、输入顺序与项目可见范围，将同一份 signals 分别交给基线与新版本的隔离回放，保留原始结果。模型对照使用实际工具循环。核对两条无对象消息是否等待补证，明确共同制品与同义表达是否复用既有事项，另页、另项目和后续反证是否避免误并。非寻址、已完成、线程换题要分别核对授权、重复执行和目标。评分器仅覆盖部分字段，仍需逐轮核对理由、引用、唤醒条件和操作回执。后续制品样本只有文字说明，不能据此验收图片识别。计分回归只证明评分器能识别指定错误。
