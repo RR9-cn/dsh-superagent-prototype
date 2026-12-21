@@ -58,6 +58,12 @@ export class AgentDelivery {
     await state.loaded
     return state
   }
+  async position(agent:Agent,requestId:string){
+    const id=messageId(requestId)
+    const seen=await this.history(agent)
+    if([...agent.inbox.nextTurn,...agent.inbox.nextStep].some(m=>deliveryId(m)===id))return 'queued' as const
+    return seen.ids.has(id)?'seen' as const:'missing' as const
+  }
   async holds(agent: Agent, requestId: string): Promise<boolean> {
     const id = messageId(requestId)
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)

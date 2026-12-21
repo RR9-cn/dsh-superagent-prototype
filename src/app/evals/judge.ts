@@ -25,7 +25,7 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
     outcome.works.find(work => work.kind === 'ticket' && work.messages.includes(messageId) && !work.ended?.startsWith('ticket:'))
     ?? outcome.works.find(work => work.kind === 'matter' && work.messages.includes(messageId))
   /** A matter that became a ticket counts as that ticket. */
-  const identity = (work: WorkSnapshot | undefined) => work?.ended?.startsWith('ticket:') ? work.ended.slice(7) : work?.id
+  const identity = (work: WorkSnapshot | undefined) => work?.matterId ?? (work?.ended?.startsWith('ticket:') ? work.ended.slice(7) : work?.id)
   const labels = new Map<string, string>()
   const within = (at: string, from: string) => Date.parse(at) >= Date.parse(from) && Date.parse(at) <= Date.parse(from) + WINDOW_MS
   const describeStep = (step: Extract<ReplayEvent, { type: 'step' }>) => {
@@ -67,7 +67,7 @@ export function judgeCase(kase: EvalCase, outcome: ReplayOutcome): Judged[] {
       }
       case 'link_chat': {
         const deadline = expectation.by ? messageAt(expectation.by)?.at : undefined
-        const linked = outcome.events.find(event => event.type === 'followup' && !!event.chat && (!expectation.chat || event.chat.startsWith(expectation.chat))
+        const linked = outcome.events.find(event => event.type === 'linked' && !!event.chat && (!expectation.chat || event.chat.startsWith(expectation.chat))
           && (!deadline || Date.parse(event.at) <= Date.parse(deadline) + 3 * 60_000))
         const chats = outcome.works.flatMap(item => item.chats)
         const ok = chats.some(id => !expectation.chat || id.startsWith(expectation.chat))

@@ -1,19 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-export const matterProtocol = 1
+export const matterProtocol = 2
+// The storage layout changes independently of the panel and Mate projection.
+const storageVersion = 5
 const application = 0x4d415431
 
 export function checkMatterDatabase(db: DatabaseSync, path: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()) return
   if (db.prepare('pragma application_id').get()?.application_id !== application ||
-      db.prepare('pragma user_version').get()?.user_version !== matterProtocol)
+      db.prepare('pragma user_version').get()?.user_version !== storageVersion)
     throw new Error(`请选择新的空目录，事项库标识或版本不匹配 ${path}`)
 }
 
 export function createMatterDatabase(db: DatabaseSync) {
   db.exec(`
     PRAGMA application_id=${application};
-    PRAGMA user_version=${matterProtocol};
+    PRAGMA user_version=${storageVersion};
     CREATE TABLE IF NOT EXISTS matter (
       key TEXT PRIMARY KEY, value TEXT NOT NULL,
       id TEXT GENERATED ALWAYS AS (value->>'$.id') UNIQUE NOT NULL,
@@ -29,22 +31,76 @@ export function createMatterDatabase(db: DatabaseSync) {
     CREATE TRIGGER IF NOT EXISTS matter_revision AFTER UPDATE ON matter WHEN old.value<>new.value BEGIN
       INSERT INTO matter_change SELECT new.id,max(revision)+1,new.value FROM matter_change WHERE matter=new.id;
     END;
+    CREATE TABLE IF NOT EXISTS matter_event (
+      id TEXT PRIMARY KEY, matter TEXT NOT NULL REFERENCES matter(id), value TEXT NOT NULL,
+      due INTEGER NOT NULL, lease TEXT, until_ms INTEGER, handled TEXT
+    );
+    CREATE TRIGGER IF NOT EXISTS wake_paused AFTER UPDATE OF value ON matter
+      WHEN old.value->>'$.paused'=1 AND coalesce(new.value->>'$.paused',0)=0 BEGIN
+        UPDATE matter_event SET due=0 WHERE matter=new.id AND handled IS NULL AND due=9007199254740989;
+      END;
+    CREATE INDEX IF NOT EXISTS due_events ON matter_event(handled,due,matter);
+    CREATE TABLE IF NOT EXISTS matter_decision (
+      id TEXT PRIMARY KEY, matter TEXT NOT NULL REFERENCES matter(id), snapshot TEXT NOT NULL,
+      kind TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL,
+      UNIQUE(matter,snapshot), UNIQUE(matter,id)
+    );
     CREATE TABLE IF NOT EXISTS ticket (
       id TEXT PRIMARY KEY, value TEXT NOT NULL,
       matter TEXT GENERATED ALWAYS AS (value->>'$.matterId') NOT NULL REFERENCES matter(id),
       decision TEXT GENERATED ALWAYS AS (value->>'$.decisionId') NOT NULL UNIQUE,
-      UNIQUE(matter,id), CHECK(id=value->>'$.id')
+      FOREIGN KEY(matter,decision) REFERENCES matter_decision(matter,id), UNIQUE(matter,id), CHECK(id=value->>'$.id')
     );
+    CREATE INDEX IF NOT EXISTS ticket_owner ON ticket(matter);
+    DROP TRIGGER IF EXISTS fixed_owner;
     CREATE TRIGGER IF NOT EXISTS fixed_owner BEFORE UPDATE ON ticket
-      WHEN new.matter<>old.matter OR new.decision<>old.decision BEGIN SELECT RAISE(ABORT,'ticket identity changed'); END;
+      WHEN new.matter<>old.matter OR new.decision<>old.decision
+        OR ((new.value->'$.brief' IS NOT old.value->'$.brief' OR new.value->'$.mandate' IS NOT old.value->'$.mandate')
+          AND NOT EXISTS(SELECT 1 FROM matter_decision d WHERE d.kind='revise' AND d.value->>'$.ticket'=new.id
+            AND d.value->'$.revision.mandate'=new.value->'$.mandate' AND d.value->'$.revision.brief'=new.value->'$.brief')) BEGIN SELECT RAISE(ABORT,'ticket identity changed'); END;
     CREATE TABLE IF NOT EXISTS matter_action (
       id TEXT PRIMARY KEY, matter TEXT NOT NULL, ticket TEXT NOT NULL, assignment TEXT NOT NULL,
       state TEXT NOT NULL, at TEXT NOT NULL, FOREIGN KEY(matter,ticket) REFERENCES ticket(matter,id)
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS assignment_owner ON matter_action(matter,ticket,assignment);
     CREATE TABLE IF NOT EXISTS matter_dispatch (
       id TEXT PRIMARY KEY, matter TEXT NOT NULL, ticket TEXT NOT NULL, assignment TEXT NOT NULL,
-      state TEXT NOT NULL, at TEXT NOT NULL, turn TEXT, FOREIGN KEY(matter,ticket) REFERENCES ticket(matter,id)
+      state TEXT NOT NULL, at TEXT NOT NULL, turn TEXT, decision TEXT NOT NULL,
+      kind TEXT NOT NULL, batch TEXT NOT NULL, target TEXT NOT NULL, reason TEXT, reselected INTEGER DEFAULT 0,
+      FOREIGN KEY(matter,decision) REFERENCES matter_decision(matter,id),
+      UNIQUE(decision,assignment,kind,batch), FOREIGN KEY(matter,ticket) REFERENCES ticket(matter,id),
+      FOREIGN KEY(matter,ticket,assignment) REFERENCES matter_action(matter,ticket,assignment)
     );
+    CREATE TRIGGER IF NOT EXISTS immutable_assignment BEFORE UPDATE ON ticket
+      WHEN EXISTS(SELECT 1 FROM json_each(old.value,'$.assignments') a
+        WHERE a.value->'$.target' IS NOT NULL AND NOT EXISTS(
+          SELECT 1 FROM json_each(new.value,'$.assignments') b
+          WHERE b.value->>'$.id'=a.value->>'$.id' AND b.value->'$.target'=a.value->'$.target'))
+      BEGIN SELECT RAISE(ABORT,'assignment target changed'); END;
+    CREATE UNIQUE INDEX IF NOT EXISTS inflight ON matter_dispatch(ticket) WHERE state IN ('pending','unknown','running');
+    CREATE TRIGGER IF NOT EXISTS release_inputs AFTER UPDATE OF state ON matter_dispatch
+      WHEN old.state IN ('pending','unknown','running') AND new.state NOT IN ('pending','unknown','running')
+      BEGIN
+        UPDATE matter_event SET due=0 WHERE matter=new.matter AND handled IS NULL AND due=9007199254740990;
+      END;
+    DROP TRIGGER IF EXISTS dispatch_permission;
+    CREATE TRIGGER IF NOT EXISTS dispatch_permission BEFORE INSERT ON matter_dispatch
+      WHEN NOT EXISTS(SELECT 1 FROM matter_decision d WHERE d.id=new.decision AND d.matter=new.matter
+        AND d.kind=new.kind AND d.value->>'$.ticket'=new.ticket AND coalesce(d.value->>'$.hold','')=''
+        AND d.kind IN ('open','revise','supply','resume','answer','retry','note'))
+      BEGIN SELECT RAISE(ABORT,'dispatch requires matching approval'); END;
+    DROP TRIGGER IF EXISTS open_permission;
+    CREATE TRIGGER IF NOT EXISTS open_permission BEFORE INSERT ON ticket
+      WHEN NOT EXISTS(SELECT 1 FROM matter_decision d WHERE d.id=new.decision AND d.matter=new.matter AND d.kind='open'
+        AND coalesce(d.value->>'$.hold','')='' AND d.value->>'$.ticket'=new.id
+        AND length(new.value->>'$.brief.goal')>0 AND json_array_length(new.value,'$.brief.doneWhen')>0
+        AND new.value->>'$.mandate.grant.source'=new.value->>'$.origin.triggerId'
+        AND length(new.value->>'$.mandate.grant.workspace')>0
+        AND (new.value->'$.mandate.authorization' IS NULL OR (
+          new.value->>'$.mandate.grant.workspace'=new.value->>'$.mandate.authorization.workspace'
+          AND new.value->>'$.mandate.authorization.actions[0]'='dispatch'
+          AND json_array_length(new.value,'$.mandate.authorization.actions')=1)))
+      BEGIN SELECT RAISE(ABORT,'ticket requires approved open decision'); END;
     CREATE TABLE IF NOT EXISTS matter_evidence (
       matter TEXT NOT NULL REFERENCES matter(id), source TEXT NOT NULL, version TEXT NOT NULL,
       reason TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(matter,source,version)

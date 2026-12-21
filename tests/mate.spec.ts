@@ -66,8 +66,9 @@ it('shows the next step and start time of work in hand', () => {
     undelivered: [], origin: { triggerId: 't', triggerIds: ['t'] }, executionTarget: 'codex',
     mandate: { actor: { source: 'dingtalk', id: 'alice' }, scope: '补导出测试', strength: 'explicit', policyVersion: '1', basis: { via: 'listed' } },
     assignments: [{ id: 'a', state: 'running', createdAt: at, startedAt: at }] }
+  ticket.matterId=new MatterMemory(store).applyFollowup(undefined,{title:ticket.title,progress:'已定位导出缺列',next:'补退款口径的用例',action:'act'},
+    [{source:'DingTalk',group:'chat',reference:'t',evidenceId:'t',at,content:ticket.title}])
   store.tickets.save(ticket)
-  new MatterMemory(store).syncTicket(ticket, undefined, { progress: '已定位导出缺列', next: '补退款口径的用例' })
   expect(mateSnapshot(store).tickets[0]).toMatchObject({ id: 'working', stage: 'working', startedAt: at, next: '补退款口径的用例',
     scope: '补导出测试', strength: 'explicit' })
 })

@@ -103,7 +103,7 @@ export interface Machine {
   jenkins?: JenkinsConfig
   jenkinsCollection?: JenkinsConfig
   /** Direct Codex execution; `external` names an external Codex Bridge MCP server, otherwise the built-in client is used. */
-  codexExecutor?: { external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string
+  codexExecutor?: { dedicatedReselection?: boolean; external?: { node: string; launcher: string }; workspaces: string[]; dingTalkCli: string; dingTalkProfile: string
     /** How long new inputs must stop arriving before they go to Codex together; not configurable, tests shorten it. */
     inputQuietMs?: number }
   promptMaxChars: Volatile<number>
@@ -132,7 +132,7 @@ export function machineOf(config: DeploymentConfig): Machine {
     ...(dingTalkIsolatedRouting === false ? { dingTalkIsolatedRouting } : {}),
     ...(codexProjectPaths?.length ? { codexProjectPaths } : {}),
     ...(memoryVaultPath ? { memoryVaultPath } : {}),
-    ...(codexProjectPaths?.length && dingTalkProfile ? { codexExecutor: { workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile,
+    ...(codexProjectPaths?.length && dingTalkProfile ? { codexExecutor: { ...(process.env.SUPERAGENT_DEDICATED_RESELECTION === '1' && {dedicatedReselection:true}), workspaces: codexProjectPaths, dingTalkCli, dingTalkProfile,
       ...(codexBridgeLauncher && codexBridgeNode ? { external: { node: codexBridgeNode, launcher: codexBridgeLauncher } } : {}) } } : {}),
     promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }

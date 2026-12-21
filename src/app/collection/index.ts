@@ -135,7 +135,7 @@ export class Collection {
     const access=await this.codexAccess()
     if (!access || !await this.adapters.codex.verifiedThread(workspace,threadId,access.principal) ||
       !this.journal.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_review'").get()) return []
-    const scope=key(access.connection,access.principal,access.generation)
+    const scope=key('codex',access.connection,access.principal,access.generation)
     return this.journal.store.db.prepare(`SELECT r.* FROM codex_review r JOIN codex_subscription s ON s.id=r.subscription
       WHERE s.workspace=? AND s.thread=? AND s.access=? AND r.epoch=s.epoch AND r.at>=? AND r.at<=? ORDER BY r.at,r.id`)
       .all(workspace,threadId,scope,from,to).map(row=>({id:String(row.id),threadId,at:Number(row.at),
@@ -237,6 +237,12 @@ export class Collection {
     const page = this.journal.dingTalkPage(this.accounts(true), undefined, after, through, Math.max(1, Math.min(100, limit)))
     return { ...page, items: page.items.filter(item => item.record?.group && this.canReadDingTalkConversation(item.record.group)) }
   }
+  dingTalkMessageSeq(group:string, message:string) {
+    const account = this.accounts(true).dingtalk
+    if (!account || !this.canReadDingTalkConversation(group)) return
+    return this.journal.store.db.prepare("SELECT seq FROM collection_record WHERE source='dingtalk' AND account=? AND id=? ORDER BY seq DESC LIMIT 1")
+      .get(account, key(group,message))?.seq
+  }
   readDingTalkLatest(access: { connection: string; generation: string }, group: string, message: string) {
     const current = this.dingTalkAccess()
     if (!current || current.connection !== access.connection || current.generation !== access.generation ||
@@ -259,6 +265,9 @@ export class Collection {
       current.generation !== access.generation) throw new Error('Collection scope unavailable')
     return this.journal.dingTalkBacklog(this.accounts(true), group, after)
   }
+  requiresPrincipal(source:'dingtalk'|'codex'){
+    return this.enabled&&source==='codex'&&this.adapters.codex.delegationsEnabled()
+  }
   async assessmentAccess(source: 'dingtalk' | 'codex') {
     const access = source === 'codex' ? await this.codexAccess() : this.dingTalkAccess()
     if (!access) return undefined
@@ -276,6 +285,9 @@ export class Collection {
       if (source === 'codex') {
         item.workspace = scope
         const detail = record.detail
+        // Never rewrite self/sentBy. This narrower evidence is for assessment only.
+        if (scope && item.role === 'user' && !item.partial && !item.sentBy && detail?.origin === 'operator' &&
+          this.journal.firstOperatorInput(account, scope, record)) item.firstOperatorInput = true
         // Several inputs can share a turn. Never infer their author from the turn alone.
         if (item.role === 'user' && detail?.origin === 'operator' && detail.identityConflict && !detail.conflict &&
           !detail.quoteConflict && !record.work && !item.sentBy) item.attributionUncertain = true
@@ -319,6 +331,21 @@ export class Collection {
   codexDiagnostics?: () => ReturnType<import('../codex-consumer.ts').CodexConsumer['view']>
   discoveryDiagnostics?: () => ReturnType<import('../discovery-consumer.ts').DiscoveryConsumer['view']>
   followDiagnostics?: (offset: number) => import('../follow-consumer.ts').ConsumerView
+  /** Exact, still-readable dependencies only. Never infer a build from a bare number or a job name. */
+  completedDependencies(request:string, waiting:string, since:number) {
+    const account=this.accounts(true).jenkins
+    if(!account || !this.ready() || !Number.isFinite(since)) return []
+    const links=this.adapters.jenkins.linkedBuilds(request,this.now())
+    const expected=this.adapters.jenkins.linkedBuilds(waiting,this.now())
+    return links.flatMap(({job,build})=>{
+      if(!expected.some(x=>x.job===job && x.build===build)) return []
+      const record=this.journal.latest('jenkins',account,key(job,String(build)))
+      const ended=record?.detail?.ended
+      if(record?.detail?.state!=='SUCCESS'||typeof ended!=='number'||ended<since||ended>this.now()) return []
+      return [{version:key(account,job,String(build),String(ended),String(record.detail.commit??'')),
+        text:JSON.stringify({job,build,state:'SUCCESS',ended})}]
+    })
+  }
   private linkMessage(message: NormalizedMessage, jenkins: boolean) {
     if (!jenkins || message.ref.source !== 'dingtalk') return message
     const text = message.parts.flatMap(part => part.type === 'text' ? [part.text] : part.type === 'card' && part.preview ? [part.preview] : []).join('\n')

@@ -6,7 +6,11 @@ import type { Store } from './store.ts'
 import { attribution, workChats } from './work-keys.ts'
 
 export interface MatterEvidence {
-  source: 'DingTalk' | 'Codex'
+  role?:'ended'|'reference'|'execution'|'waiting'
+  by?:string
+  conversationRef?:string
+  evidence?:string
+  source: 'DingTalk' | 'Codex' | 'Main'
   at: string
   reference: string
   group: string
@@ -37,6 +41,7 @@ export const MatterUpdate = z.object({
   evidence_id: z.string(),
   title: z.string().trim().min(1).max(120),
   background: z.string().trim().max(500),
+  blocker: z.string().optional(),
   progress: z.string().trim().min(1).max(500),
   next: z.string().trim().max(500),
   action: z.enum(['act', 'wait', 'none']),
@@ -97,8 +102,13 @@ export interface MatterEntry {
 
 export interface Matter extends Omit<z.infer<typeof MatterUpdate>, 'id' | 'evidence_id' | 'merge_from_id' | 'entry_changes'> {
   id: string
-  ticketId?: string
-  ticketRevision?: string
+  /** A message decision never toggles the manual pause switch. */
+  allowed?:import('../core/scope.ts').Action[]
+  workspaces?:string[]
+  commitments?:string[]
+  owner?:string
+  wakeOn?:string
+  planState?: 'suspend' | 'withdraw'
   paused?: boolean
   at: string
   sources: MatterEvidence[]
@@ -158,12 +168,6 @@ function compactEntries(entries: readonly MatterEntry[]): MatterEntry[] {
   return [...compacted.values()]
 }
 
-/** Only changes relevant to a note invalidate its nightly calibration. */
-export function matterTicketRevision(ticket: Ticket): string {
-  const report = latestAssignment(ticket)?.report
-  return key(ticketStage(ticket).stage, JSON.stringify(report ?? null), ticket.inputs.findLast(input => input.kind === 'trigger')?.id ?? '')
-}
-
 /** Owns the durable, source-backed memory of the user’s current matters. */
 export class MatterMemory {
   constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys' | 'atomic'> & Partial<Pick<Store,'db'|'matterMode'>>) {}
@@ -174,52 +178,19 @@ export class MatterMemory {
       .sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
   }
 
-  /** One SQLite note per ticket. Structured status and reports are read from the ticket. */
-  syncTicket(ticket: Ticket, source?: MatterEvidence, summary?: { progress?: string; next?: string }): void {
-    const id = ticket.matterId ?? key('ticket-matter', ticket.id)
-    const current = this.store.get(items(id))
-    if (ticket.ended) return
-    const ticketRevision = matterTicketRevision(ticket)
-    const alreadyLinked = source && current?.sources.some(ref => sameReference(ref, source))
-    if (current?.ticketRevision === ticketRevision && (!source || alreadyLinked)
-      && ((!summary?.progress || summary.progress === current.progress) && (summary?.next === undefined || summary.next === current.next))) return
-    const timely = !current || !current.sources.length || !source || source.at >= current.at
-    const evidence = source && { ...source, content: '' }
-    const sources = evidence ? uniqueSources([evidence, ...current?.sources ?? []]).slice(0, ticket.matterId ? 16 : 4) : current?.sources ?? []
-    this.store.set(items(id), {
-      ...current, id, ticketId: current?.ticketId ?? ticket.id, ticketRevision, title: ticket.matterId && current ? current.title : ticket.title.slice(0, 120), background: current?.background ?? '',
-      progress: (timely && summary?.progress) || current?.progress || ticket.title.slice(0, 500),
-      next: (timely ? summary?.next : undefined) ?? current?.next ?? '', action: ticket.matterId ? current?.action ?? 'wait' : 'none', reason: current?.reason ?? '', sources,
-      at: timely ? source?.at ?? current?.at ?? ticket.createdAt : current.at, ...(current?.entries ? { entries: current.entries } : {}),
-    })
-  }
-
-  /** Move a uniquely linked legacy note onto the ticket's stable key without losing its evidence. */
-  bindLegacy(matter: Matter, ticket: Ticket): void {
-    const id = ticket.matterId ?? key('ticket-matter', ticket.id)
-    if (ticket.matterId || matter.id === id) return
-    const current = this.store.get(items(id))
-    const latest = current && current.at > matter.at && current.progress !== current.title ? current : matter
-    this.store.set(items(id), { ...latest, title: ticket.title.slice(0, 120),
-      id, ticketId: ticket.id, ticketRevision: matterTicketRevision(ticket), sources: uniqueSources([...current?.sources ?? [], ...matter.sources]),
-      entries: [...new Map([...matter.entries ?? [], ...current?.entries ?? []].map(entry => [entry.id, entry])).values()] })
-    this.fold(matter.id, id, ticket.id)
-    this.remove(matter.id)
+  hasTickets(id:string):boolean {
+    return !!this.store.db?.prepare("SELECT 1 FROM ticket WHERE value->>'$.matterId'=? LIMIT 1").get(id)
   }
 
   ticketNotes(open: readonly Ticket[]) {
     return open.flatMap(ticket => {
-      const note = this.store.get(items(ticket.matterId ?? key('ticket-matter', ticket.id)))
+      const note = this.store.get(items(ticket.matterId ?? ''))
       if (!note) return []
       const report = latestAssignment(ticket)?.report
       return [{ id: ticket.id, title: ticket.title, stage: ticketStage(ticket).stage,
         progress: report && report.at >= note.at && report.summary.trim() ? report.summary.slice(0, 500) : note.progress,
         next: note.next, sources: note.sources.slice(0, 4).map(sourceReference) }]
     })
-  }
-
-  retireTicketNote(matter: Matter): void {
-    if (matter.ticketId) this.remove(matter.id)
   }
 
   archived(): ArchivedMatter[] {
@@ -247,8 +218,8 @@ export class MatterMemory {
     if (decision.kind === 'merge') {
       const into = target && this.store.get(items(target.id))
       if (!into || !target || into.id !== decision.into_id || into.id === current.id || current.closed || into.closed
-        || current.ticketId || revisionOf(into) !== revisionOf(target)) return false
-      if (into.ticketId && !current.sources.some(source => into.sources.some(ref => sameReference(source, ref)))) return false
+        || this.hasTickets(current.id) || revisionOf(into) !== revisionOf(target)) return false
+      if (this.hasTickets(into.id) && !current.sources.some(source => into.sources.some(ref => sameReference(source, ref)))) return false
       const entries = compactEntries([...new Map([...(into.entries ?? []), ...(current.entries ?? [])]
         .map(entry => [entry.id, entry])).values()])
       const sources = uniqueSources([...into.sources, ...current.sources]).slice(0, 16)
@@ -312,15 +283,13 @@ export class MatterMemory {
   }
 
   /** Points every message and Codex chat filed with matter `from` at matter `into`, so merging two matters loses none of them. */
-  private fold(from: string, into: string, ticketId?: string): void {
+  private fold(from: string, into: string): void {
     for (const name of this.store.keys(handled)) if (this.store.get(name) === from) this.store.set(name, into)
     for (const name of this.store.keys(attribution)) {
       const record = this.store.get(name)
-      if (record?.workId === from) this.store.set(name, ticketId
-        ? { ...record, workId: ticketId, kind: 'ticket', ticketId }
-        : { ...record, workId: into, kind: 'matter' })
+      if (record?.workId === from) this.store.set(name, { ...record, workId: into, kind: 'matter' })
     }
-    const workId = ticketId ?? into
+    const workId = into
     if (this.store.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='follow_action'").get())
       this.store.db.prepare("UPDATE follow_action SET work_id=? WHERE work_id=? AND state IN ('sending','unknown')").run(workId,from)
     const moved = this.store.get(workChats(from))
@@ -389,7 +358,7 @@ export class MatterMemory {
     return { items, evidence: current }
   }
 
-  save(update: z.infer<typeof MatterUpdate>): string {
+  save(update: z.infer<typeof MatterUpdate>, transition?: 'suspend' | 'withdraw' | 'resume' | 'replace' | 'commit'): string {
     return this.store.atomic(() => {
       const source = this.store.get(evidence(update.evidence_id))
       if (!source) throw new Error('Unknown or already reviewed evidence')
@@ -416,7 +385,8 @@ export class MatterMemory {
       const changed = this.applyEntries(entries, entry_changes ?? [], evidence_id, sourceReference(source))
       const legacyChanged = !entries.length && latest && Object.entries(fields).some(([name, value]) =>
         value !== latest[name as keyof typeof fields])
-      const current = latest && (latest.at > source.at || !(changed || legacyChanged || merged)) ? latest : { ...fields, at: source.at }
+      const current = latest && (latest.at > source.at || !(transition || changed || legacyChanged || merged)) ? latest : { ...fields, at: source.at,
+        ...(transition ? { planState: transition === 'suspend' || transition === 'withdraw' ? transition : undefined } : {}) }
       this.store.set(items(id), { ...prior, ...current, id, sources, entries })
       if (merged) { this.fold(merged.id, id); this.remove(merged.id) }
       this.review(evidence_id, id)
@@ -472,7 +442,7 @@ export class MatterMemory {
    * draft ticket that a later explicit request can start from.
    */
   candidates(conversationId: string, limit = 8) {
-    const open = this.list().filter(matter => !matter.ticketId && matter.action !== 'none')
+    const open = this.list().filter(matter => !this.hasTickets(matter.id) && matter.action !== 'none')
     const here = (matter: Matter) => matter.sources.some(source => source.source === 'DingTalk' && source.group === conversationId)
     return open.sort((a, b) => Number(here(b)) - Number(here(a)) || b.at.localeCompare(a.at)).slice(0, limit)
       .map(matter => ({ matter_id: matter.id, title: matter.title, next: matter.next, updated_at: matter.at,
@@ -490,10 +460,10 @@ export class MatterMemory {
     messages: readonly (MatterEvidence & { evidenceId: string })[], mergeIds: readonly string[] = []): string | undefined {
     return this.store.atomic(() => {
       const prior = id ? this.store.get(items(id)) : undefined
-      if (id && (!prior || prior.closed || prior.ticketId && !this.store.matterMode)) return undefined
+      if (id && (!prior || prior.closed)) return undefined
       const merged = (this.store.matterMode ? [] : mergeIds).flatMap(other => {
         const matter = other !== prior?.id ? this.store.get(items(other)) : undefined
-        return matter && !matter.closed && !matter.ticketId ? [matter] : []
+        return matter && !matter.closed && !this.hasTickets(matter.id) ? [matter] : []
       })
       const first = messages[0]
       if (!prior && !first) return undefined
@@ -515,16 +485,6 @@ export class MatterMemory {
     })
   }
 
-  /** Moves an open draft into the ticket's note and returns the original draft for the dispatch brief. */
-  startTicket(id: string, ticket: Ticket): Matter | undefined {
-    return this.store.atomic(() => {
-      const matter = this.store.get(items(id))
-      if (!matter || matter.closed || matter.ticketId) return undefined
-      this.bindLegacy(matter, ticket)
-      return matter
-    })
-  }
-
   change(id:string, revision:number, action:'pause'|'resume'|'supplement'|'complete', text:string, type:MatterEntry['type']) {
     return this.store.atomic(()=>{
       const current=this.store.get(items(id))
@@ -534,7 +494,8 @@ export class MatterMemory {
       const at=new Date().toISOString()
       const source={source:'Mate' as const,group:'panel',reference:key(id,String(revision),action),at}
       if (action==='complete') {
-        if (!text || db.prepare('SELECT 1 FROM ticket WHERE matter=? AND open=1').get(id)) return false
+        if (!text || db.prepare('SELECT 1 FROM ticket WHERE matter=? AND open=1').get(id) ||
+          db.prepare("SELECT 1 FROM matter_dispatch WHERE matter=? AND state IN ('queued','unknown','pending','running')").get(id)) return false
         this.store.set(items(id),{...current,at,closed:source,progress:text,next:'',action:'none',reason:'操作者确认目标达成'})
       } else if (action==='supplement') {
         if (!text) return false
@@ -564,8 +525,7 @@ export class MatterMemory {
   dismiss(id: string, seenAt: string, at = new Date().toISOString()): boolean {
     return this.store.atomic(() => {
       const matter = this.store.get(items(id))
-      if (!matter || matter.closed || (matter.ticketId && (!this.store.matterMode ||
-        this.store.db?.prepare('SELECT 1 FROM ticket WHERE matter=? AND open=1').get(id))) || matter.at !== seenAt) return false
+      if (!matter || matter.closed || (this.store.matterMode ? this.store.db?.prepare('SELECT 1 FROM ticket WHERE matter=? AND open=1').get(id) : this.hasTickets(matter.id)) || matter.at !== seenAt) return false
       this.store.set(items(id), { ...matter, closed: { source: 'Mate', group: 'mate', reference: 'dismissed', at }, dismissed: true })
       return true
     })

@@ -68,7 +68,7 @@ export class CodexConsumer {
   async retryFailed() {
     const access=await this.collection.codexAccess()
     if (!access || this.paused()) return
-    const scope=key(access.connection,access.principal,access.generation),db=this.journal.store.db
+    const scope=key('codex',access.connection,access.principal,access.generation),db=this.journal.store.db
     this.journal.store.atomic(()=>{
       db.prepare(`UPDATE codex_delivery SET state='candidate',attempts=0,due=?,reason=NULL
         WHERE state='failed' AND EXISTS(SELECT 1 FROM codex_subscription s WHERE s.id=codex_delivery.subscription
@@ -80,7 +80,7 @@ export class CodexConsumer {
   private async route(thread?: string) {
     const store = this.journal.store
     const access = await this.collection.codexAccess()
-    const scope = access && key(access.connection,access.principal,access.generation)
+    const scope = access && key('codex',access.connection,access.principal,access.generation)
     this.scopeAvailable=!!scope
     const targets = store.tickets.open().filter(ticket => ticket.executionTarget === 'codex' && this.authorized(ticket)).flatMap(ticket => {
       const row = store.db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(ticket.id)
@@ -89,7 +89,7 @@ export class CodexConsumer {
         thread: String(binding.threadId), boundary: Number(binding.sentAt ?? Date.parse(ticket.createdAt)), binding: String(binding.turnId)}] : []
     })
     if (store.matterMode) for (const matter of new MatterMemory(store).list()) {
-      if (matter.ticketId || matter.dismissed || matter.closed || matter.paused || matter.tracking==='record' || store.tickets.open().some(ticket=>ticket.matterId===matter.id)) continue
+      if (matter.dismissed || matter.closed || matter.paused || matter.tracking==='record' || store.tickets.open().some(ticket=>ticket.matterId===matter.id)) continue
       for (const chat of store.get(workChats(matter.id)) ?? []) targets.push({target: matter.id, workspace:chat.workspace,
         thread:chat.threadId, boundary:Date.parse(chat.at), binding:chat.at})
     }
@@ -125,7 +125,7 @@ export class CodexConsumer {
         const matches=(relations?.items??[]).filter(link=>link.link==='matched' && !!link.source &&
           link.source.threadId===subscription.thread && link.sourceWork?.id===subscription.target && !!link.target.turnId)
         const fresh = await this.collection.codexAccess()
-        if (!fresh || key(fresh.connection,fresh.principal,fresh.generation)!==scope) return
+        if (!fresh || key('codex',fresh.connection,fresh.principal,fresh.generation)!==scope) return
         store.atomic(() => {
           const current = store.db.prepare('SELECT epoch FROM codex_subscription WHERE id=? AND active=1 AND access=?').get(String(subscription.id),scope)
           if (current?.epoch !== subscription.epoch) return
@@ -166,14 +166,14 @@ export class CodexConsumer {
     const store=this.journal.store
     const access=await this.collection.codexAccess()
     if (!access || !this.reviewLinked || this.paused() || !store.matterMode) return
-    const scope=key(access.connection,access.principal,access.generation)
+    const scope=key('codex',access.connection,access.principal,access.generation)
     const memory=new MatterMemory(store)
     const subscriptions=store.db.prepare(`SELECT * FROM codex_subscription s WHERE s.active=1 AND s.access=?
       AND (? IS NULL OR s.thread=?) AND NOT EXISTS(SELECT 1 FROM ticket t WHERE t.id=s.target)`).all(scope,thread??null,thread??null)
     for (const sub of subscriptions) {
       const target=String(sub.target),workspace=String(sub.workspace),threadId=String(sub.thread),id=String(sub.id),epoch=Number(sub.epoch)
       const eligible=()=>{
-        const matter=memory.list().find(item=>item.id===target && !item.ticketId && !item.closed && !item.paused)
+        const matter=memory.list().find(item=>item.id===target && !item.closed && !item.paused)
         if (!matter || store.tickets.open().some(ticket=>ticket.matterId===target) ||
           !store.get(workChats(target))?.some(chat=>chat.threadId===threadId && chat.workspace===workspace &&
             key(target,workspace,threadId,chat.at)===id)) return
@@ -206,7 +206,7 @@ export class CodexConsumer {
         if (seen.size!==evidence.length || review.decisions.length!==evidence.length ||
           evidence.some(source=>!seen.has(source.id)) || review.cleanup?.length) throw new Error('Invalid linked-matter review')
         const fresh=await this.collection.codexAccess()
-        if (!fresh || key(fresh.connection,fresh.principal,fresh.generation)!==scope || this.paused()) return
+        if (!fresh || key('codex',fresh.connection,fresh.principal,fresh.generation)!==scope || this.paused()) return
         const current=await this.collection.readCodexTurns(fresh,workspace,threadId,fresh.waterline)
         if (JSON.stringify(turns.map(turn=>turn.revision))!==JSON.stringify(current.map(turn=>turn.revision))) continue
         store.atomic(()=>{
@@ -239,7 +239,7 @@ export class CodexConsumer {
     const store = this.journal.store
     const access = await this.collection.codexAccess()
     if (!access || !store.matterMode || !this.discovery || this.paused()) return
-    const scope = key(access.connection,access.principal,access.generation)
+    const scope = key('codex',access.connection,access.principal,access.generation)
     const cursor = key('codex-discovery',scope)
     const prior = this.journal.cursor<{through:number;enabledAt:number}>(cursor)
     if (prior === undefined) { this.journal.save(cursor,{through:access.waterline,enabledAt:Date.now()}); return }
@@ -310,14 +310,14 @@ export class CodexConsumer {
       const decision=result.decisions.length===1 ? result.decisions[0] : undefined
       if (!decision || decision.evidence_id!==evidenceId || result.cleanup?.length) throw new Error('Invalid Codex discovery decision')
       const fresh=await this.collection.codexAccess()
-      if (!fresh || key(fresh.connection,fresh.principal,fresh.generation)!==scope || this.paused()) return
+      if (!fresh || key('codex',fresh.connection,fresh.principal,fresh.generation)!==scope || this.paused()) return
       const current=await this.collection.readCodexTurns(fresh,workspace,thread,fresh.waterline).catch(()=>undefined)
       if (JSON.stringify(current?.map(item=>item.revision))!==JSON.stringify(turns?.map(item=>item.revision))) {reschedule(120_000,'turn changed');continue}
       store.atomic(()=>{
         if (key(JSON.stringify(memory.batch(0).items))!==version || !switched && store.db.prepare('SELECT 1 FROM codex_subscription WHERE thread=? AND active=1').get(thread)) {reschedule(120_000,'target changed');return}
         if (decision.kind==='update' && decision.next.trim() && decision.action!=='none' && !decision.merge_from_id &&
             !decision.advance_ticket_id && !decision.same_as_evidence_id &&
-            (!decision.id || candidates.some(item=>item.id===decision.id && !item.ticketId))) {
+            (!decision.id || candidates.some(item=>item.id===decision.id))) {
           if (this.discovery?.apply) {
             memory.observe(evidenceId,evidence)
             const {kind:_kind,advance_ticket_id:_advance,same_as_evidence_id:_same,...update}=decision

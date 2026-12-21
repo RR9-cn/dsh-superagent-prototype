@@ -31,7 +31,7 @@ type Delivery = 'injected' | 'pending'
 
 export interface Api {
   'POST mate/quiet': {body:{quiet:boolean};response:{changed:true}}
-  'POST mate/initiative': {body:{level:'remind'|'ask'|'announce'};response:{changed:true}}
+  'POST mate/initiative': {body:{level:'remind'|'ask'|'announce'|'scope'};response:{changed:true}}
   'POST mate/steps/approve': {body:{workId:string;stepId:string};response:{changed:true}}
   'GET mate/snapshot': { response: ReturnType<typeof import('./mate.ts').mateSnapshot> }
   'POST mate/tickets/:id/accept-review': { body: { updatedAtMs: number; reason?: string }; response: { completed: true } }

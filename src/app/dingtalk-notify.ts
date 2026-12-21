@@ -159,6 +159,7 @@ export function dingTalkNotices(host: {
   lifetime: AbortSignal
   collected?(message: { conversationId: string; messageId: string; work: string; at: number; text?: string }): void
   /** Whether the operator is working in the ticket's Codex chat right now, where they already see what needs them. */
+  canSay?(id:string):boolean
   operatorActive?(ticket: Ticket): boolean
 }): ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, workId: string): void } {
   const { store, effects, dws: config } = host
@@ -223,11 +224,6 @@ export function dingTalkNotices(host: {
     })
     host.collected?.({ conversationId, messageId, work: ticketId, at: Date.now() })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
-  effects.handle('dingtalk-notify-scan', async () => {
-    if (!host.paused()) store.atomic(() => { for (const ticket of primaryTickets(store,store.tickets.open())) notify(ticket, 'attention') })
-    throw new PollAgain('Next check for tickets that need you', SCAN_MS)
-  }, { limit: () => host.paused() ? 0 : 1 })
-  if (!effects.pending('dingtalk-notify-scan', 'scan')) effects.enqueue('dingtalk-notify-scan', 'scan', {})
   // A message about a piece of work rather than a ticket's notice chain, such as a step it is about to take in a matter's chat.
   effects.handle('dingtalk-say', async ({ text, workId }, id) => {
     const previous = store.get(receipt(id))
@@ -235,6 +231,8 @@ export function dingTalkNotices(host: {
     if (!operator) { store.set(receipt(id), { state: 'skipped' }); return }
     if (host.paused() || host.lifetime.aborted) throw new Later('DingTalk notices are paused.')
     let taskId = previous?.state === 'sending' ? previous.taskId : undefined
+    if(!taskId && previous?.state==='sending')throw new Later('Unknown delivery, reconcile only')
+    if(!taskId && host.canSay&&!host.canSay(id))throw new Later('Notice blocked by current scope or quiet mode')
     if (!taskId) {
       store.set(receipt(id), { state: 'sending' })
       const sent = sendResult.safeParse(await dws(['chat', '+messages-send', '--as', 'user', '--user', operator, '--text', text,

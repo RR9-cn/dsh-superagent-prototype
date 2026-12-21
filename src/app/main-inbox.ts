@@ -1,0 +1,2008 @@
+import { scopeCurrent, holdDispatch } from './delivery-commands.ts'
+import { Action } from '../core/scope.ts'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { createHash, randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { MainDelivery, type Wake, type Ref } from './main-delivery.ts'
+import { candidateCard } from './links.ts'
+import { preview, ticketCard } from './cards.ts'
+import { KV, family } from '../kv.ts'
+import { key, type Ticket, type Trigger } from '../core/index.ts'
+import { tool, type Tool } from './tools/tool.ts'
+import { workChats } from './work-keys.ts'
+import type { Matter } from './matter-memory.ts'
+import type { MessageAssessmentConsumer } from './message-assessment.ts'
+import type { DeliveryCommands, Fact, PreparedTarget } from './delivery-commands.ts'
+import type { Store } from './store.ts'
+
+// Only the controller's plain text prompt shape can participate in a live inbox claim.
+const nativePrompt = z
+  .object({
+    role: z.literal('user'),
+    id: z.uuid(),
+    source: z.object({ kind: z.literal('user'), rpcId: z.uuid(), clientTimeZone: z.string().optional() }).strict(),
+    content: z.array(
+      z.union([
+        z.object({ type: z.literal('text'), text: z.string() }).strict(),
+        z.object({ type: z.literal('image') }).passthrough(),
+      ]),
+    ),
+  })
+  .strict()
+
+const hash = (v: unknown) =>
+  createHash('sha256')
+    .update(
+      JSON.stringify(v, (_, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(
+              Object.keys(value)
+                .sort()
+                .map((k) => [k, value[k]]),
+            )
+          : value,
+      ),
+    )
+    .digest('hex')
+const item = family<Matter>('matter:')
+const text = z.string().trim().min(1).max(1000),
+  time = z.string().datetime({ offset: true })
+const matter = { matter: text },
+  event = { event: text },
+  range = { ...event, start: z.number().int().nonnegative().optional(), end: z.number().int().positive().optional() }
+const ticket = { ...matter, ticket: text, assignment: text }
+const evidence = z
+  .array(
+    z.union([
+      z.object({ event: text, fragment: text.optional().describe('可选的已归属片段 ID，不是原文。省略时使用该事件已归入此事项的所有片段。') }).strict(),
+      z.object({ report: text }).strict(),
+      z.object({ commitment: text }).strict(),
+    ]),
+  )
+  .min(1)
+  .max(32)
+const deliveryPlan = {
+  goal: text,
+  doneWhen: z.array(text).min(1),
+  targetRef: text,
+  evidence,
+}
+const command = z
+  .object({
+    commandId: text,
+    reason: text,
+    expected: z
+      .object({
+        policy: text,
+        events: z.record(z.string(), text).optional(),
+        matters: z.record(z.string(), text).optional(),
+      })
+      .strict(),
+    changes: z
+      .array(
+        z.discriminatedUnion('op', [
+          z
+            .object({ op: z.literal('ack').describe('仅确认整条报告、核验或定时事件，不接受交付、不结案'), ...event })
+            .strict(),
+          z.object({ op: z.literal('ignore').describe('片段无关，不能用作确认'), ...range }).strict(),
+          z
+            .object({
+              op: z.literal('defer').describe('主会话可直接澄清，外部需 until 或同组 watch.related'),
+              ...range,
+              missing: text,
+              until: time.optional(),
+            })
+            .strict(),
+          z
+            .object({
+              op: z.literal('attach').describe('归属并处理片段，活动事项同时关联 Codex 会话'),
+              ...range,
+              ...matter,
+            })
+            .strict(),
+          z.object({ op: z.literal('correct'), ...range, ...matter, supersedes: text }).strict(),
+          z.object({ op: z.literal('create'), local: text, title: text, goal: text.optional() }).strict(),
+          z
+            .object({
+              op: z.literal('update'),
+              ...matter,
+              title: text.optional(),
+              progress: text.optional(),
+              next: text.optional(),
+              owner: text.optional(),
+              action: z.enum(['act', 'none', 'wait']).optional(),
+              commitments: z.array(text).optional(),
+              allowed: z.array(Action).optional(),
+              workspaces: z.array(text).optional(),
+              blocker: text.optional(),
+              clear: z.array(z.enum(['owner', 'next', 'commitments', 'blocker'])).optional(),
+            })
+            .strict(),
+          z
+            .object({
+              op: z.literal('note').describe('仅引用，不处理事件或建立会话关联'),
+              ...matter,
+              ...event,
+              type: z.enum(['fact', 'hypothesis', 'decision']),
+              text,
+            })
+            .strict(),
+          z.object({ op: z.enum(['pause', 'resume', 'close']), ...matter }).strict(),
+          z.object({ op: z.literal('open'), ...matter, ...deliveryPlan }).strict(),
+          z.object({ op: z.literal('revise'), ...ticket, ...deliveryPlan }).strict(),
+          z.object({ op: z.enum(['supply', 'continue']), ...ticket, evidence }).strict(),
+          z.object({ op: z.enum(['stop', 'accept', 'reject']), ...ticket }).strict(),
+          z
+            .object({
+              op: z.literal('watch'),
+              conversationRef: text.optional(),
+              role: z.enum(['reference', 'waiting', 'execution']).default('waiting'),
+              reason: text.optional(),
+              matter: text.optional(),
+              until: time.optional(),
+              related: z.array(text),
+            })
+            .strict(),
+          z
+            .object({
+              op: z.enum(['ask', 'remind']),
+              ...matter,
+              text,
+              at: time,
+              channel: z.enum(['dingtalk', 'feishu']).default('dingtalk'),
+            })
+            .strict(),
+          z.object({ op: z.literal('cancel'), operation: text }).strict(),
+        ]),
+      )
+      .min(1)
+      .max(32),
+  })
+  .strict()
+type Command = z.infer<typeof command>
+type Input = NonNullable<Awaited<ReturnType<MessageAssessmentConsumer['read']>>>
+type Row = {
+  seq: number
+  id: string
+  source: string
+  matter: string | null
+  version: string
+  conversation: string
+  status: string
+}
+type Options = {
+  rotate?: (id: string) => Promise<void>
+  fingerprint?: () => Promise<string>
+  deliveryEvidence?: (ticket: Ticket, turn: string) => Promise<unknown>
+  inspect?: (ref: string, matter?: string) => Promise<unknown>
+  denied?: () => Set<string>
+  now?: () => number
+  stop?: (ticket: Ticket) => void
+  ownerNotice?: (matter: string, text: string) => string | undefined
+  feishu?: (matter: string, text: string, id: string, current: () => boolean) => Promise<string>
+  notify?: (id: string, text: string, matter: string) => void
+  quiet?: () => boolean
+}
+/** Durable single-writer change feed and restricted Main commands. */
+export class MainInbox {
+  readonly ledger: MainDelivery
+  private shown = new Map<string, number>()
+  private known = new Set<string>()
+  private verified = true
+  private recovered = false
+  sessionReady(created: boolean) {
+    const db = this.store.db
+    if (created) {
+      db.prepare('INSERT INTO main_generation(session,created,scope) VALUES(?,?,?)').run(
+        this.master,
+        this.now(),
+        this.currentScope(),
+      )
+      if (this.recovered) {
+        db.exec(
+          "UPDATE matter_dispatch SET state='held',reason='Main history missing' WHERE state IN ('pending','queued')",
+        )
+        db.exec(
+          "UPDATE main_watch SET state='cancelled' WHERE state IN ('active','submitted') AND body->>'$.at' IS NOT NULL",
+        )
+      }
+    }
+    this.healthy = this.recovered && !created
+  }
+  async restore(master?: string) {
+    await this.refresh()
+    this.scope = this.currentScope()
+    const db = this.store.db
+    const previous = db.prepare('SELECT scope,session FROM main_identity WHERE id=1').get()
+    const reuse = previous && previous.scope === this.scope && previous.session === master
+    this.recovered = !!reuse
+    if (!this.master && !reuse && !previous) this.master = 'orchestrator-' + randomUUID()
+    if (reuse) this.master = master!
+    else if (previous) {
+      this.master = 'orchestrator-' + randomUUID()
+      this.isolate()
+    }
+    this.remember()
+    return this.master
+  }
+  private remember() {
+    this.store.db.prepare('INSERT OR REPLACE INTO main_identity VALUES(1,?,?)').run(this.currentScope(), this.master)
+  }
+  private isolate() {
+    this.recovered = false
+    this.known.clear()
+    this.shown.clear()
+    this.store.db.exec(`DELETE FROM effect WHERE kind IN ('relay','notice','main-card');
+      UPDATE main_watch SET state='cancelled' WHERE state IN ('active','submitted');
+      UPDATE matter_dispatch SET state='held',reason='Main visibility changed' WHERE state IN ('pending','queued');
+      UPDATE change_event SET status='superseded' WHERE source IN ('timer','review','recovery') AND status='pending'`)
+  }
+  current() {
+    return this.active() && this.verified && !this.rotating && this.scope === this.currentScope()
+  }
+  async reconcile(position: (request: string) => Promise<'queued' | 'seen' | 'missing'>) {
+    const db = this.store.db
+    for (const row of db
+      .prepare('SELECT request FROM main_delivery WHERE session=? AND scope=? AND ended IS NULL')
+      .all(this.master, this.scope!)) {
+      const request = String(row.request)
+      const refs = JSON.parse(
+        String(db.prepare('SELECT refs FROM main_delivery WHERE request=?').get(request)?.refs),
+      ) as Ref[]
+      const remaining = refs.filter((ref) => {
+        const event = db.prepare("SELECT * FROM visible_change WHERE id=? AND status='pending'").get(ref.id) as
+          | Row
+          | undefined
+        return event && ref.version === this.stamp(event)
+      })
+      if (!remaining.length) {
+        this.ledger.endOne(request, 'settled')
+        continue
+      }
+      const where = await position(request)
+      if (!this.active()) return
+      if (where === 'missing') {
+        if (remaining.length !== refs.length) {
+          this.ledger.endOne(request, 'partial')
+          continue
+        }
+        db.prepare("UPDATE main_delivery SET persisted=NULL,started=NULL,retry=0,error='missing' WHERE request=?").run(
+          request,
+        )
+      } else {
+        this.ledger.mark(request, 'accepted')
+        this.ledger.mark(request, 'persisted')
+        if (where === 'seen') this.ledger.endOne(request, 'recovered')
+        for (const r of remaining) {
+          const length = db
+            .prepare('SELECT shown FROM main_member WHERE event=? AND request=?')
+            .get(r.id, request)?.shown
+          if (length) this.shown.set(r.id, Number(length))
+        }
+      }
+    }
+  }
+  async authorizeNotice() {
+    await this.refresh()
+    if (!this.current()) throw Error('Main scope changed')
+  }
+  async authorize() {
+    await this.refresh()
+    this.check()
+  }
+  newTurn() {
+    this.known.clear()
+    this.started = Date.now()
+    this.calls = this.bytes = 0
+    this.reads.clear()
+  }
+  recovery() {
+    this.newTurn()
+    this.shown.clear()
+    const db = this.store.db
+    const matters = db
+      .prepare(
+        "SELECT value FROM matter WHERE NOT coalesce(value->>'$.closed',0) ORDER BY value->>'$.at' DESC LIMIT 10",
+      )
+      .all()
+      .map((r) => JSON.parse(String(r.value)) as Matter)
+      .filter((m) => this.visible(m.id) && !m.closed && !m.dismissed)
+      .map((m) => ({
+        ...this.summary(m.id),
+        next: m.next,
+        commitments: m.commitments,
+        progress: m.progress,
+        evidence: db
+          .prepare(
+            "SELECT e.id,e.version FROM assessment_result a JOIN change_event e ON e.id=a.input WHERE a.effective=1 AND a.value->>'$.target'=? AND e.status!='superseded' ORDER BY e.seq DESC LIMIT 4",
+          )
+          .all(m.id),
+      }))
+    const watches = db
+      .prepare("SELECT id,body FROM main_watch WHERE scope=? AND state='active' ORDER BY body->>'$.until' LIMIT 8")
+      .all(this.scope ?? '')
+      .map((w) => ({ id: w.id, ...JSON.parse(String(w.body)) }))
+      .filter((w) => !w.matter || this.visible(w.matter))
+    const operations = db
+      .prepare(
+        "SELECT id,matter,ticket,assignment,state,turn FROM matter_dispatch WHERE state IN ('queued','pending','running','unknown','held') ORDER BY rowid DESC LIMIT 12",
+      )
+      .all()
+      .filter((op) => this.visible(String(op.matter)))
+    return { kind: 'recovery', matters, watches, operations }
+  }
+  private epoch = randomUUID()
+  private scope?: string
+  private fingerprint = ''
+  private rotating = false
+  private actionPolicy() {
+    const a = this.store.settings().executor.autonomy
+    return a ? hash([this.scope, a]) : this.scope
+  }
+  private currentScope() {
+    return this.fingerprint ? hash([this.version(), this.fingerprint]) : this.version()
+  }
+  private async refresh() {
+    if (!this.options.fingerprint) return
+    let current: string
+    try {
+      current = await this.options.fingerprint()
+    } catch (e) {
+      this.verified = false
+      this.healthy = false
+      throw e
+    }
+    if (!this.active()) return
+    this.verified = true
+    this.fingerprint = current
+  }
+  private async rotate() {
+    if (!this.options.rotate || this.rotating) return
+    this.rotating = true
+    this.healthy = false
+    const previous = this.epoch
+    this.epoch = randomUUID()
+    this.master = 'orchestrator-' + randomUUID()
+    const db = this.store.db
+    try {
+      if (!db.prepare('UPDATE main_owner SET epoch=? WHERE epoch=?').run(this.epoch, previous).changes) return
+      this.isolate()
+      const intended = this.currentScope()
+      await this.options.rotate(this.master)
+      if (!this.active() || intended !== this.currentScope()) return
+      this.remember()
+      this.scope = this.currentScope()
+      this.running = undefined
+    } finally {
+      this.rotating = false
+    }
+  }
+  canNotify(id: string) {
+    const w = this.store.db.prepare('SELECT * FROM main_watch WHERE id=?').get(id)
+    if (!w) return true
+    const mid = JSON.parse(String(w.body)).matter,
+      m = this.store.get(item(mid))
+    return (
+      this.available() &&
+      !this.options.quiet?.() &&
+      w.scope === this.scope &&
+      ['submitted', 'unknown'].includes(String(w.state)) &&
+      !!m &&
+      !m.closed &&
+      !m.paused &&
+      !m.planState &&
+      this.visible(mid) &&
+      w.revision === this.revision(mid)
+    )
+  }
+  private running?: Promise<void>
+  private source!: MessageAssessmentConsumer
+  private delivery!: DeliveryCommands
+  private options: Options = {}
+  // Live DSH inbox notifications are not replayed by Session restoration. The
+  // controller stamps user/rpcId before followup or steer. Never infer either
+  // provenance or intent from transcript text.
+  private turn?: number
+  private inputs = new Map<
+    string,
+    {
+      digest: string
+      message: string
+      request: string
+      scope: string
+      settings?: number
+      at: number
+      claimed?: number
+      live?: boolean
+    }
+  >()
+  inserted(message: unknown) {
+    const parsed = nativePrompt.safeParse(message)
+    if (!parsed.success || !this.current() || !this.scope) return
+    const m = parsed.data,
+      at = this.now()
+    // Only authored text carries instructions. Bind attachments to the message digest.
+    const request = m.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+    if (!request.trim()) return
+    if (
+      !this.store.db
+        .prepare('INSERT OR IGNORE INTO main_native_input VALUES(?,?,?,?)')
+        .run(m.id, m.source.rpcId, this.master, at).changes ||
+      this.paused()
+    )
+      return
+    this.inputs.set(m.id, {
+      digest: hash(m),
+      message: m.id,
+      request,
+      scope: this.scope,
+      settings: this.store.get(KV.settings.revision),
+      at,
+    })
+  }
+  claimed(message: unknown, turn: number) {
+    const parsed = nativePrompt.safeParse(message)
+    if (!parsed.success) return
+    const i = this.inputs.get(parsed.data.id)
+    if (i && this.turn === turn && hash(message) === i.digest && !i.live) i.claimed = turn
+    else this.inputs.delete(parsed.data.id)
+  }
+  discarded(id: string) {
+    this.inputs.delete(id)
+  }
+  private nativeScope() {
+    return key('native', this.master, this.scope ?? '')
+  }
+  observe(session: string, event: SessionEvent) {
+    if (session !== this.master || !this.active()) return
+    if (event.type === 'turn/start') {
+      for (const [id, i] of this.inputs) if (i.claimed !== undefined) this.inputs.delete(id)
+      this.turn = event.data.turn
+      this.newTurn()
+    }
+    if (event.type === 'turn/end') {
+      this.turn = undefined
+      for (const [id, i] of this.inputs) if (i.claimed !== undefined) this.inputs.delete(id)
+    }
+    if (
+      event.type === 'user/message' &&
+      this.inputs.has(event.data.id) &&
+      !(
+        String(event.data.source.kind) === 'time-context' &&
+        'form' in event.data.source &&
+        event.data.source.form === 'snapshot'
+      )
+    ) {
+      const i = this.inputs.get(event.data.id)!
+      if (
+        !i.live &&
+        this.turn !== undefined &&
+        i.claimed === this.turn &&
+        event.surfaceOp === 'append' &&
+        event.time >= i.at &&
+        event.time <= this.now() &&
+        hash(event.data) === i.digest
+      ) {
+        i.live = true
+        if (
+          this.current() &&
+          !this.paused() &&
+          i.scope === this.scope &&
+          i.settings === this.store.get(KV.settings.revision)
+        ) {
+          const db = this.store.db,
+            id = key('main', i.message),
+            scope = this.nativeScope()
+          this.store.atomic(() => {
+            const seq = Number(db.prepare('SELECT rowid n FROM main_native_input WHERE message=?').get(i.message)!.n)
+            const m = {
+              seq,
+              kind: 'message',
+              ref: { source: 'superagent', connection: scope, id },
+              nativeId: i.message,
+              conversationId: this.master,
+              occurredAt: i.at,
+              observedAt: i.at,
+              partial: false,
+              deleted: null,
+              sender: { type: 'person' },
+              self: true,
+              role: 'user',
+              parts: [{ type: 'text', text: i.request }],
+            }
+            db.prepare('INSERT INTO main_message VALUES(?,?,?,?)').run(id, i.digest, i.request, JSON.stringify(m))
+            db.prepare(
+              "INSERT INTO assessment_input(id,source,scope,seq,ref,version,conversation,added,status,due) VALUES(?,'superagent',?,?,?,?,?,?,'live',0)",
+            ).run(id, scope, seq, id, i.digest, this.master, i.at)
+            db.prepare(
+              "INSERT INTO change_event(id,source,version,conversation,status) VALUES(?,'superagent',?,?,'live')",
+            ).run(id, i.digest, key('superagent', scope, this.master))
+          })
+        }
+      } else this.inputs.delete(i.message)
+    }
+    if (event.type === 'user/message') this.ledger.entered(session, event.data.id)
+    if (event.type === 'turn/end') this.ledger.end(session, event.data.reason.kind)
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      const u = event.type === 'assistant/message' ? event.data.usage : undefined
+      const calls = this.diagnostics.requests
+      calls.push({
+        turn: event.data.turn,
+        step: event.data.step,
+        at: event.time,
+        failed: event.type === 'assistant/attempt',
+        input: u?.inputTokens,
+        output: u?.outputTokens,
+        cacheRead: u?.cacheReadTokens,
+        cacheWrite: u?.cacheWriteTokens,
+      })
+      if (calls.length > 500) calls.shift()
+    }
+  }
+  readonly diagnostics = {
+    requests: [] as {
+      turn: number
+      step: number
+      at: number
+      failed: boolean
+      input?: number
+      output?: number
+      cacheRead?: number
+      cacheWrite?: number
+    }[],
+    tools: {} as Record<string, number>,
+    returnedChars: 0,
+    wakeAttempts: 0,
+    failures: [] as string[],
+    noProgress: 0,
+  }
+  private healthy = false
+  private reads = new Map<string, number>()
+  private calls = 0
+  private bytes = 0
+  private started = Date.now()
+  private now() {
+    return this.options.now?.() ?? Date.now()
+  }
+  constructor(
+    private store: Store,
+    private master: string,
+    private wake: (notice: string, delivery: Wake) => Promise<void>,
+    private signal: AbortSignal,
+    private version: () => string,
+    private paused: () => boolean,
+    private targets: () => Promise<object[]>,
+  ) {
+    const db = store.db
+    db.exec(`CREATE TABLE IF NOT EXISTS main_owner(id INTEGER PRIMARY KEY,epoch TEXT);
+ CREATE TABLE IF NOT EXISTS main_native_input(message TEXT PRIMARY KEY,rpc TEXT UNIQUE,session TEXT,at INTEGER);
+ CREATE TABLE IF NOT EXISTS main_message(id TEXT PRIMARY KEY,version TEXT,text TEXT,value TEXT);
+ CREATE TABLE IF NOT EXISTS change_event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,source TEXT,matter TEXT,version TEXT,conversation TEXT,status TEXT DEFAULT 'pending');
+ CREATE TABLE IF NOT EXISTS command_receipt(id TEXT PRIMARY KEY,digest TEXT,proposal TEXT,result TEXT,scope TEXT);
+ CREATE TABLE IF NOT EXISTS main_watch(id TEXT PRIMARY KEY,scope TEXT,body TEXT,state TEXT,revision TEXT,after_seq INTEGER);
+ CREATE TABLE IF NOT EXISTS main_review(id TEXT PRIMARY KEY,ticket TEXT,revision TEXT,state TEXT,body TEXT);
+ CREATE TABLE IF NOT EXISTS watch_match(event TEXT,watch TEXT,PRIMARY KEY(event,watch));`)
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS main_generation(generation INTEGER PRIMARY KEY,session TEXT,created INTEGER,scope TEXT)',
+    )
+    db.exec('CREATE TABLE IF NOT EXISTS main_identity(id INTEGER PRIMARY KEY,scope TEXT,session TEXT)')
+    db.function('scope_visible', (scope) =>
+      Number(!this.options.fingerprint || this.source.permitsScope(String(scope))),
+    )
+    db.exec(`CREATE TEMP VIEW IF NOT EXISTS visible_change AS SELECT e.* FROM change_event e
+      WHERE (e.source NOT IN ('codex','dingtalk','superagent') OR EXISTS(SELECT 1 FROM assessment_input i WHERE i.id=e.id AND scope_visible(i.scope)))
+      AND e.status!='superseded'`)
+    this.ledger = new MainDelivery(db, () => this.now())
+    db.function('topic_ref', { deterministic: true }, (source, scope, conversation) =>
+      key(String(source), String(scope), String(conversation)),
+    )
+    db.prepare('INSERT INTO main_owner(id,epoch) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch').run(
+      this.epoch,
+    )
+  }
+  bind(source: MessageAssessmentConsumer, delivery: DeliveryCommands, options: Options = {}) {
+    this.source = source
+    source.nativeScope = () => this.nativeScope()
+    this.delivery = delivery
+    this.options = options
+    source.publish = () => this.publish()
+  }
+  active() {
+    return !this.signal.aborted && !!this.store.db.prepare('SELECT 1 FROM main_owner WHERE epoch=?').get(this.epoch)
+  }
+  available() {
+    return this.active() && this.verified && this.healthy && !this.paused() && this.scope === this.currentScope()
+  }
+  private check() {
+    if (
+      !this.active() ||
+      !this.verified ||
+      this.rotating ||
+      this.paused() ||
+      !this.source ||
+      this.scope !== this.currentScope()
+    )
+      throw Error('Main lease or visibility changed')
+  }
+  private visible(id: string) {
+    return !this.options.denied?.().has(id)
+  }
+  private revision(id: string) {
+    const db = this.store.db
+    return hash([
+      db.prepare('SELECT max(revision) r FROM matter_change WHERE matter=?').get(id),
+      db.prepare('SELECT value FROM ticket WHERE matter=? ORDER BY id').all(id),
+      db.prepare('SELECT * FROM matter_dispatch WHERE matter=? ORDER BY id').all(id),
+    ])
+  }
+  private dispositions(id: string) {
+    return this.store.db
+      .prepare("SELECT id,value FROM assessment_result WHERE input=? AND effective=1 ORDER BY value->>'$.start'")
+      .all(id)
+      .map((r) => ({ id: r.id, ...JSON.parse(String(r.value)) }))
+  }
+  private stamp(r: Row) {
+    return hash([r.version, r.status, this.dispositions(r.id)])
+  }
+  private pending() {
+    const db = this.store.db
+    const { water, count, first } = db
+      .prepare(
+        "SELECT (SELECT max(seq) FROM visible_change) water,count(*) count,min(seq) first FROM visible_change WHERE status='pending'",
+      )
+      .get()!
+    return { water: Number(water), count: Number(count), first: Number(first) }
+  }
+  async publish(wait = false) {
+    if (!this.active()) return
+    const db = this.store.db
+    this.ledger.pause(this.paused())
+    await this.refresh()
+    if (!this.active() || this.rotating) return
+    this.scope ??= this.currentScope()
+    if (this.scope !== this.currentScope()) {
+      await this.rotate()
+      if (this.scope !== this.currentScope()) return
+    }
+    if (!this.active() || this.scope !== this.currentScope()) return
+    this.store.atomic(() => {
+      db.exec(`INSERT OR IGNORE INTO change_event(id,source,version,conversation)
+ SELECT id,source,version,topic_ref(source,scope,conversation) FROM assessment_input WHERE status='pending' ORDER BY rowid;
+ UPDATE change_event SET status='superseded' WHERE id IN (SELECT id FROM assessment_input WHERE status='superseded');
+ INSERT OR IGNORE INTO change_event(id,source,matter,version)
+ SELECT id,'fact',matter,id FROM matter_event WHERE handled IS NULL AND due<=${this.now()} ORDER BY rowid;
+ `)
+      db.prepare(
+        `INSERT OR IGNORE INTO watch_match SELECT e.id,w.id FROM main_watch w JOIN change_event e
+        ON e.conversation=w.body->>'$.conversationRef' AND e.seq>w.after_seq WHERE w.state='active' AND w.scope=?
+        AND e.status='pending' AND (w.body->>'$.until' IS NULL OR julianday(w.body->>'$.until')>julianday(?))`,
+      ).run(this.scope!, new Date(this.now()).toISOString())
+      for (const w of db.prepare("SELECT * FROM main_watch WHERE state='active'").all()) {
+        const c = JSON.parse(String(w.body))
+        if (Date.parse(c.at ?? c.until) > this.now() || !(c.at || c.until)) continue
+        if (c.at && (!this.available() || this.options.quiet?.())) continue
+        const m = c.matter && this.store.get(item(c.matter))
+        const personal = c.channel === 'feishu'
+        const valid =
+          w.scope === this.scope &&
+          (!c.matter ||
+            (m &&
+              !m.paused &&
+              !m.planState &&
+              !m.closed &&
+              !m.dismissed &&
+              this.visible(m.id) &&
+              this.revision(m.id) === w.revision)) &&
+          (!personal || (c.owner && this.options.ownerNotice?.(c.matter, c.text) === c.owner))
+        if (c.at && valid && !(personal ? this.options.feishu : this.options.notify)) {
+          db.prepare("UPDATE main_watch SET state='unavailable' WHERE id=?").run(w.id!)
+          continue
+        }
+        db.prepare('UPDATE main_watch SET state=? WHERE id=?').run(
+          !valid ? 'cancelled' : personal ? 'unknown' : c.at ? 'submitted' : 'due',
+          w.id!,
+        )
+        if (valid && personal) {
+          const id = String(w.id)
+          this.store.afterCommit(() => {
+            const current = () => this.canNotify(id) && this.options.ownerNotice?.(c.matter, c.text) === c.owner
+            void this.options.feishu!(c.matter, c.text, id, current)
+              .then((native) => {
+                if (this.active())
+                  db.prepare(
+                    "UPDATE main_watch SET state='sent',body=json_set(body,'$.native',?) WHERE id=? AND state='unknown'",
+                  ).run(native, id)
+              })
+              .catch(() => {
+                /* No conclusive receipt. Never resubmit. */
+              })
+          })
+        } else if (valid && c.at) this.options.notify!(String(w.id), c.text, c.matter)
+        if (valid && !c.at)
+          db.prepare("INSERT OR IGNORE INTO change_event(id,source,version) VALUES(?,'timer',?)").run(w.id!, w.id!)
+      }
+    })
+    if (this.paused() || this.scope !== this.currentScope() || (wait && this.diagnostics.failures.length)) return
+    if (this.running) {
+      if (wait) await this.running
+      return
+    }
+    const epoch = this.epoch
+    const run = async () => {
+      let request = ''
+      try {
+        const p = this.pending()
+        if (!p.count) return
+        const events: object[] = [],
+          refs: Ref[] = []
+        let attempt = 1,
+          mode: Wake['mode'] = 'queue'
+        let after = 0
+        let retryRequest: string | undefined
+        const shown = new Map<string, number>()
+        const scope = this.scope!,
+          session = this.master
+        const envelope = () => ({
+          kind: 'candidate',
+          policy: this.actionPolicy(),
+          water: p.water,
+          count: p.count,
+          events,
+          coverage: { shown: events.length, morePending: p.count - events.length },
+        })
+        for (;;) {
+          const rows = db
+            .prepare("SELECT * FROM visible_change WHERE status='pending' AND seq>? ORDER BY seq LIMIT 32")
+            .all(after) as Row[]
+          if (!rows.length) break
+          const due = rows.filter((r) =>
+            this.ledger.due(this.ledger.latest(scope, session, { id: r.id, version: this.stamp(r) })),
+          )
+          after = rows.at(-1)!.seq
+          const page = await this.source.page(due.slice(0, 8).map((r) => r.id))
+          for (const r of due.slice(0, 8)) {
+            if (r.matter && !this.visible(r.matter)) continue
+            const ref = { id: r.id, version: this.stamp(r) }
+            const last = this.ledger.latest(scope, session, ref)
+            const retry = last && !last.persisted && !last.ended ? last.request : undefined
+            if (refs.length && retry !== retryRequest) continue
+            const n = last ? last.attempt + Number(!!last.persisted || !!last.ended) : 1
+            if (refs.length && attempt !== n) continue
+            const v = await this.read(r, false, page)
+            if (!v) continue
+            retryRequest = retry
+            const card = await this.card(v, p.water)
+            events.push(card)
+            if (JSON.stringify(envelope()).length > 5900) {
+              events.pop()
+              if (refs.length) break
+              events.push({ ...ref, source: r.source, seq: r.seq, conversationRef: r.conversation, truncated: true })
+              shown.set(r.id, 0)
+            } else if ('text' in v) shown.set(r.id, Math.min(400, v.text.length))
+            if (('detail' in v && ['attention', 'handback', 'report'].includes(v.detail?.kind)) || r.source === 'timer')
+              mode = 'steer'
+            attempt = n
+            refs.push(ref)
+            if (refs.length === 8) break
+          }
+          if (refs.length || (rows.length < 32 && due.length <= 8)) break
+          if (due.length > 8) after = due[7]!.seq
+        }
+        if (!refs.length) return
+        await this.authorize()
+        const authorize = () => {
+          this.check()
+          if (epoch !== this.epoch || session !== this.master) throw Error('expired lease')
+          for (const ref of refs) {
+            const r = db.prepare("SELECT * FROM change_event WHERE id=? AND status='pending'").get(ref.id) as
+              | Row
+              | undefined
+            if (!r || this.stamp(r) !== ref.version || (r.matter && !this.visible(r.matter)))
+              throw Error('stale delivery')
+          }
+        }
+        authorize()
+        request = this.store.atomic(() => this.ledger.record(scope, session, refs, attempt, shown))
+        const expose = () => {
+          for (const [id, length] of shown) this.shown.set(id, Math.max(length, this.shown.get(id) ?? 0))
+        }
+        if (wait) {
+          this.newTurn()
+          expose()
+        }
+        this.diagnostics.wakeAttempts++
+        const accepted = () => {
+          if (this.active() && epoch === this.epoch) {
+            expose()
+            this.ledger.mark(request, 'accepted')
+          }
+        }
+        await this.wake(JSON.stringify({ ...envelope(), delivery: request }), {
+          requestId: request,
+          mode,
+          authorize,
+          accepted,
+        })
+        if (!this.active() || epoch !== this.epoch) return
+        accepted()
+        this.ledger.mark(request, 'persisted')
+        if (wait) {
+          this.ledger.endOne(request, 'returned')
+          const remaining = refs.filter((ref) => {
+            const row = db.prepare("SELECT * FROM change_event WHERE id=? AND status='pending'").get(ref.id) as
+              | Row
+              | undefined
+            return row && this.stamp(row) === ref.version
+          })
+          if (remaining.length === refs.length) this.diagnostics.noProgress++
+        }
+      } catch {
+        if (!this.active() || epoch !== this.epoch) return
+        if (request) this.ledger.fail(request)
+        this.healthy = false
+        this.diagnostics.failures.push(request ? 'delivery_unknown' : 'candidate_unavailable')
+        if (this.diagnostics.failures.length > 50) this.diagnostics.failures.shift()
+      }
+    }
+    this.running = run().finally(() => {
+      if (epoch === this.epoch) this.running = undefined
+    })
+    if (wait) await this.running
+  }
+  private async read(r: Row, image = false, page?: Map<string, Input>) {
+    if (r.matter && !this.visible(r.matter)) return
+    const base = {
+      ...r,
+      version: this.stamp(r),
+      conversationRef: r.conversation,
+      matches: this.store.db
+        .prepare(
+          `SELECT w.id,w.body FROM watch_match m JOIN main_watch w ON m.watch=w.id
+        WHERE m.event=? AND w.scope=? AND w.state='active'`,
+        )
+        .all(r.id, this.scope!)
+        .map((w) => ({ id: w.id, ...JSON.parse(String(w.body)) }))
+        .filter((w) => (!w.until || Date.parse(w.until) > this.now()) && (!w.matter || this.visible(w.matter))),
+    }
+    if (r.source === 'review')
+      return {
+        ...base,
+        detail: JSON.parse(String(this.store.db.prepare('SELECT body FROM main_review WHERE id=?').get(r.id)?.body)),
+      }
+    if (r.source === 'fact') {
+      const detail = JSON.parse(
+        String(this.store.db.prepare('SELECT value FROM matter_event WHERE id=?').get(r.id)?.value),
+      )
+      if (detail.dependency) return { ...base, detail, evidence: await this.source.evidence(r.id) }
+      const answers = detail.question?.id
+        ? this.store.db
+            .prepare(
+              `SELECT d.id,d.state,d.turn,m.value->>'$.answerInput' input,m.value->>'$.plan.evidence' evidence
+        FROM matter_dispatch d JOIN matter_decision m ON m.id=d.decision WHERE d.ticket=? AND m.value->>'$.answerTo'=?`,
+            )
+            .all(detail.ticket, detail.question.id)
+            .map((a) => {
+              const answer = this.store.tickets.get(detail.ticket)?.inputs.find((i) => i.id === a.input)
+              return {
+                ...a,
+                text: answer?.kind === 'trigger' ? this.store.triggers.get(answer.triggerId)?.text : undefined,
+              }
+            })
+        : undefined
+      return { ...base, detail: { ...detail, answers } }
+    }
+    if (r.source === 'timer')
+      return {
+        ...base,
+        detail: JSON.parse(String(this.store.db.prepare('SELECT body FROM main_watch WHERE id=?').get(r.id)?.body)),
+      }
+    const input = page ? page.get(r.id) : await this.source.read(r.id, image)
+    if (!input) return
+    return {
+      ...base,
+      text: input.text,
+      history: !!input.row.historical,
+      dispositions: this.dispositions(r.id),
+      message: input.m,
+      image: input.reading,
+    }
+  }
+  private summary(id: string) {
+    if (!this.visible(id)) return
+    const m = this.store.get(item(id))
+    if (!m) return
+    const db = this.store.db
+    const revision = this.revision(id)
+    return {
+      matter: id,
+      title: preview(m.title),
+      goal: preview(m.background || m.title),
+      commitments: m.commitments?.slice(0, 4).map(preview),
+      progress: preview(m.progress),
+      next: preview(m.next),
+      owner: m.owner && preview(m.owner),
+      blocker: m.blocker && preview(m.blocker),
+      action: m.action,
+      revision,
+      watches: db
+        .prepare(
+          `SELECT id,body->>'$.conversationRef' conversationRef,body->>'$.until' until,revision FROM main_watch
+          WHERE scope=? AND state='active' AND body->>'$.op'='watch' AND body->>'$.matter'=? ORDER BY rowid DESC LIMIT 4`,
+        )
+        .all(this.scope!, id)
+        .map(({ revision: bound, ...w }) => ({ ...w, timerCurrent: !!w.until && bound === revision })),
+      closed: !!m.closed,
+      paused: !!m.paused,
+      tickets: db
+        .prepare('SELECT id FROM ticket WHERE matter=? ORDER BY rowid DESC LIMIT 4')
+        .all(id)
+        .map((r) => {
+          const t = this.store.tickets.get(String(r.id))!
+          return {
+            ...ticketCard(t),
+            assignment: t.assignments.at(-1)?.id,
+            reportState: t.assignments.at(-1)?.report?.state,
+            goal: t.brief?.goal,
+            doneWhen: t.brief?.doneWhen,
+            report: preview(t.assignments.at(-1)?.report?.summary ?? ''),
+            questionId: t.attention?.id,
+            delivery: db
+              .prepare('SELECT id,state,turn FROM matter_dispatch WHERE ticket=? ORDER BY rowid DESC LIMIT 1')
+              .get(t.id),
+          }
+        }),
+    }
+  }
+  private links(topic: string, water: number) {
+    return this.store.db
+      .prepare(
+        `SELECT DISTINCT a.value->>'$.target' id FROM change_event e JOIN assessment_result a ON a.input=e.id
+      WHERE e.conversation=? AND e.seq<=? AND e.status!='superseded' AND a.effective=1 AND a.value->>'$.target' IS NOT NULL
+      ORDER BY e.seq DESC LIMIT 5`,
+      )
+      .all(topic, water)
+      .map((r) => String(r.id))
+      .filter((id) => this.visible(id))
+  }
+  private async card(v: NonNullable<Awaited<ReturnType<MainInbox['read']>>>, water: number) {
+    const { id, version, source, seq, conversationRef, matches, matter } = v
+    const base = { id, version, source, seq, conversationRef, matches, matter }
+    if (!('message' in v)) return { ...v, link: matter ? this.summary(matter) : undefined }
+    const rows = this.store.db
+      .prepare(
+        `SELECT e.* FROM change_event e JOIN assessment_input i ON e.id=i.id
+      WHERE e.conversation=? AND e.seq<? AND e.seq<=? AND e.status!='superseded'
+      ORDER BY CASE WHEN i.ref=? THEN 0 WHEN i.turn_id=? THEN 1 ELSE 2 END,e.seq DESC LIMIT 2`,
+      )
+      .all(conversationRef, seq, water, v.message.replyTo?.id ?? null, v.message.turnId ?? null) as Row[]
+    const context = []
+    const page = await this.source.page(rows.map((r) => r.id))
+    for (const r of rows) {
+      const x = await this.read(r, false, page)
+      if (x && 'message' in x)
+        context.push({
+          id: r.id,
+          version: x.version,
+          turn: x.message.turnId,
+          role: x.message.role,
+          self: x.message.self,
+          preview: preview(x.text),
+          status: r.status,
+          waitingFor: x.dispositions.map((f) => f.waitingFor).filter(Boolean),
+        })
+    }
+    return {
+      ...base,
+      ...candidateCard(v.message, v.text),
+      history: v.history,
+      context,
+      dispositions: v.dispositions,
+      links: this.links(conversationRef, water).map((id) => this.summary(id)),
+    }
+  }
+  tools(id: string): Tool[] {
+    if (id !== this.master) return []
+    const db = this.store.db,
+      epoch = this.epoch
+    const water = () => Number(db.prepare('SELECT max(seq) n FROM visible_change').get()?.n)
+    const topic = { conversationRef: text.optional() }
+    const snapshot = {
+      water: z.number().int().nonnegative().optional(),
+      after: z.number().int().nonnegative().optional(),
+    }
+    const page = { offset: z.number().int().nonnegative().default(0) }
+    return [
+      tool({
+        name: 'changes_list',
+        description: '变化与历史。version 用于 expected.events。',
+        schema: z
+          .object({
+            ...page,
+            status: z.enum(['live', 'pending', 'done', 'defer', 'all']).default('pending'),
+            ...topic,
+            ...snapshot,
+          })
+          .strict(),
+        execute: async ({ offset, status, conversationRef: conversation, water: through = water(), after = 0 }) => {
+          const rows = db
+            .prepare(
+              "SELECT * FROM visible_change WHERE seq>? AND seq<=? AND (?='all' OR status=?) AND (? IS NULL OR conversation=?) ORDER BY seq LIMIT 21 OFFSET ?",
+            )
+            .all(after, through, status, status, conversation ?? null, conversation ?? null, offset) as Row[]
+          const items = []
+          const batch = await this.source.page(rows.slice(0, 20).map((r) => r.id))
+          for (const r of rows.slice(0, 20)) {
+            const value = await this.read(r, false, batch)
+            if (value)
+              items.push(
+                'message' in value
+                  ? {
+                      ...value,
+                      message: undefined,
+                      text: undefined,
+                      remaining: this.remaining(r.id, value.text.length),
+                      length: value.text.length,
+                      sender: value.message.sender,
+                      at: value.message.occurredAt,
+                      workspace: value.message.workspace,
+                      turn: value.message.turnId,
+                    }
+                  : value,
+              )
+          }
+          return { ...this.pending(), items, offset, water: through, after: rows[19]?.seq, truncated: rows.length > 20 }
+        },
+      }),
+      tool({
+        name: 'evidence_read',
+        description: '展开原文、图片或回执。',
+        schema: z
+          .object({
+            ...event,
+            ...snapshot,
+            mode: z.enum(['window', 'original', 'image', 'receipt']).default('original'),
+            knownVersion: text.optional(),
+            image: z.boolean().optional(),
+          })
+          .strict(),
+        execute: async (c) => {
+          const row = db.prepare('SELECT * FROM visible_change WHERE id=?').get(c.event) as Row | undefined
+          const through = Math.min(c.water ?? water(), water())
+          const value = row && row.seq <= through && (await this.read(row, c.image || c.mode === 'image'))
+          if (!row || !value) return { unavailable: true, ...(c.mode === 'window' ? { anchorFound: false } : {}) }
+          if (c.mode === 'window') {
+            if (!row.conversation) return { anchorFound: false, unavailable: true }
+            const page = (condition: string, order: string, limit: number, n: number) =>
+              db
+                .prepare(
+                  'SELECT * FROM visible_change WHERE conversation=? AND seq<=? AND seq ' +
+                    condition +
+                    " ? AND status!='superseded' ORDER BY seq " +
+                    order +
+                    ' LIMIT ' +
+                    limit,
+                )
+                .all(row.conversation, through, n) as Row[]
+            const near = [...page('<', 'DESC', 5, row.seq), row, ...page('>', 'ASC', 5, row.seq)]
+            const tail = page('>', 'ASC', 21, c.after ?? 0)
+            const selected =
+              c.after === undefined ? [...page('>', 'ASC', 5, 0), ...near, ...tail.slice(0, 20)] : tail.slice(0, 20)
+            const items = [],
+              gaps = []
+            const batch = await this.source.page(selected.map((r) => r.id))
+            for (const r of [...new Map(selected.map((r) => [r.seq, r])).values()].sort((a, b) => a.seq - b.seq)) {
+              const v = await this.read(r, false, batch)
+              if (!v || !('message' in v)) {
+                gaps.push(r.seq)
+                continue
+              }
+              const size = near.some((n) => n.seq === r.seq) ? 1200 : items.length < 5 ? 400 : 50
+              const part = candidateCard(v.message, v.text, size)
+              this.shown.set(v.id, Math.max(this.shown.get(v.id) ?? 0, part.text.length))
+              items.push({ id: v.id, seq: v.seq, version: v.version, ...part })
+            }
+            return {
+              items,
+              gaps,
+              anchorFound: true,
+              water: through,
+              conversationRef: row.conversation,
+              after: tail.length > 20 ? tail[19]?.seq : undefined,
+              truncated: tail.length > 20,
+            }
+          }
+          const cache = hash([this.scope, c.mode, !!c.image, row.id, value.version])
+          if (c.knownVersion === value.version && this.known.has(cache))
+            return { id: row.id, version: value.version, known: true }
+          this.known.add(cache)
+          if ('text' in value) this.shown.set(row.id, value.text.length)
+          return value
+        },
+      }),
+      tool({
+        name: 'matters_search',
+        description: '按 event 查引用、待澄清片段、关联和跨会话候选。指定 matter 展开，offset 翻页。',
+        schema: z
+          .object({
+            ...page,
+            ...topic,
+            matter: text.optional(),
+            event: text.optional(),
+            query: text.optional(),
+            field: z.enum(['title', 'background', 'progress', 'next']).optional(),
+          })
+          .strict(),
+        execute: async (c) => {
+          const anchor = c.event
+            ? (db.prepare('SELECT * FROM visible_change WHERE id=?').get(c.event) as Row)
+            : undefined
+          if (c.event && !anchor) throw Error('event unavailable')
+          const context = anchor && (await this.read(anchor, false))
+          if (anchor && !context) throw Error('event unavailable')
+          // The returned anchor includes its full text. No extra evidence_read is needed.
+          if (anchor && context && 'text' in context) this.shown.set(anchor.id, context.text.length)
+          const reply = context && 'message' in context ? context.message.replyTo?.id : undefined
+          const links = anchor
+            ? db
+                .prepare(
+                  `SELECT a.value->>'$.target' target,e.id,e.conversation,i.ref,a.value
+            FROM visible_change e JOIN assessment_result a ON a.input=e.id JOIN assessment_input i ON i.id=e.id
+            WHERE a.effective AND (e.conversation=? OR i.ref=? OR e.id=?) ORDER BY e.seq DESC`,
+                )
+                .all(anchor.conversation ?? null, reply ?? null, anchor.id)
+            : []
+          const rows = db
+            .prepare(
+              `SELECT value FROM matter m WHERE ? IS NULL OR EXISTS(SELECT 1 FROM assessment_result a JOIN change_event e ON e.id=a.input
+              WHERE a.effective=1 AND a.value->>'$.target'=m.id AND e.conversation=? AND e.status!='superseded') ORDER BY rowid DESC`,
+            )
+            .all(c.conversationRef ?? null, c.conversationRef ?? null)
+            .map((r) => JSON.parse(String(r.value)) as Matter)
+            .filter(
+              (m) =>
+                this.visible(m.id) &&
+                (!c.matter || m.id === c.matter) &&
+                (!c.query ||
+                  (c.field ? [m[c.field]] : [m.title, m.background, m.progress, m.next]).some((v) =>
+                    v?.includes(c.query!),
+                  )),
+            )
+          return {
+            guidance: anchor && rows.length
+              ? 'items 包括跨会话的已有目标。先对照目标、进展与冲突；同一目标用其 id 和 revision 继续，只有独立目标才 create。'
+              : undefined,
+            anchor: context,
+            window: context && 'message' in context ? await this.card(context, water()) : undefined,
+            unresolved: links
+              .filter((l) => !l.target && JSON.parse(String(l.value)).outcome === 'defer')
+              .slice(c.offset, c.offset + 20),
+            items: rows
+              .sort((a, b) => {
+                const rank = (m: Matter) =>
+                  m.id === anchor?.matter || m.id === c.matter
+                    ? 0
+                    : links.some((l) => l.target === m.id && l.ref === reply)
+                      ? 1
+                      : links.some((l) => l.target === m.id)
+                        ? 2
+                        : m.closed
+                          ? 4
+                          : 3
+                return rank(a) - rank(b)
+              })
+              .slice(c.offset, c.offset + 20)
+              .map((m) => ({
+                linkedFragments: links.filter((l) => l.target === m.id).slice(0, 10),
+                commitments: m.commitments,
+                receipts: db
+                  .prepare(
+                    'SELECT id,ticket,state,turn,reason FROM matter_dispatch WHERE matter=? ORDER BY rowid DESC LIMIT 10',
+                  )
+                  .all(m.id),
+                ...(c.matter
+                  ? m
+                  : {
+                      id: m.id,
+                      title: m.title,
+                      background: m.background,
+                      progress: m.progress,
+                      next: m.next,
+                      closed: m.closed,
+                      paused: m.paused,
+                      action: m.action,
+                    }),
+                via: c.matter
+                  ? 'id'
+                  : c.conversationRef
+                    ? 'conversationRef'
+                    : (c.field ?? (c.query ? 'text' : 'recent')),
+                revision: this.revision(m.id),
+                sources: c.matter ? m.sources : undefined,
+                entries: c.matter ? m.entries : undefined,
+                chats: this.store.get(workChats(m.id)),
+                tickets: this.store.tickets
+                  .list()
+                  .filter((t) => t.matterId === m.id)
+                  .map((t) => c.matter ? t
+                      : { id: t.id, title: t.title, ended: t.ended },
+                  ),
+              })),
+            truncated: rows.length > c.offset + 20,
+          }
+        },
+      }),
+      tool({
+        name: 'messages_search',
+        description: '按会话或原文检索可见消息和历史版本。offset 按扫描范围翻页。',
+        schema: z
+          .object({
+            ...page,
+            ...topic,
+            ...snapshot,
+            caseSensitive: z.boolean().default(false),
+            mode: z.enum(['contains', 'exact']).default('contains'),
+            query: text.optional(),
+          })
+          .strict(),
+        execute: async (c) => {
+          const through = c.water ?? water()
+          const norm = (s: string) => (c.caseSensitive ? s : s.toLowerCase())
+          const rows = db
+            .prepare(
+              "SELECT * FROM visible_change WHERE seq<=? AND seq<? AND status!='superseded' AND source IN ('dingtalk','codex','superagent') AND (? IS NULL OR conversation=?) ORDER BY seq DESC LIMIT 21 OFFSET ?",
+            )
+            .all(
+              through,
+              c.after ?? Number.MAX_SAFE_INTEGER,
+              c.conversationRef ?? null,
+              c.conversationRef ?? null,
+              c.offset,
+            ) as Row[]
+          const items = []
+          const batch = await this.source.page(rows.slice(0, 20).map((r) => r.id))
+          for (const row of rows.slice(0, 20)) {
+            const v = await this.read(row, false, batch)
+            if (
+              v &&
+              'text' in v &&
+              (!c.query || (c.mode === 'exact' ? norm(v.text) === norm(c.query) : norm(v.text).includes(norm(c.query))))
+            )
+              items.push({
+                ...v,
+                message: undefined,
+                currentTurn: v.message.nativeId ? this.inputs.get(v.message.nativeId)?.live === true : false,
+                text: v.text.slice(0, 500),
+                length: v.text.length,
+                at: v.message.occurredAt,
+              })
+          }
+          return {
+            items,
+            mode: c.mode,
+            caseSensitive: c.caseSensitive,
+            scanned: Math.min(rows.length, 20),
+            water: through,
+            after: rows[19]?.seq,
+            next: c.offset + 20,
+            truncated: rows.length > 20,
+          }
+        },
+      }),
+      tool({
+        name: 'targets_inspect',
+        description: '检查工作区和 Codex 会话能力。dispatch 是当前 local 派工策略，未设置项目规则也可派工。',
+        schema: z.object({ targetRef: text, matter: text.optional() }).strict(),
+        execute: async (c) => {
+          if (c.matter && !this.visible(c.matter)) return { unavailable: true }
+          return (
+            (await this.options.inspect?.(c.targetRef, c.matter)) ??
+            (await this.targets()).find((t) => 'targetRef' in t && t.targetRef === c.targetRef) ?? { unavailable: true }
+          )
+        },
+      }),
+      tool({
+        name: 'targets_list',
+        description: '查 Codex 目标。可选项目工作区新建会话。多条关联会话可选其一，续用时 targetRef 填所选 threadId。',
+        schema: z.object(page).strict(),
+        execute: async (c) => {
+          const rows = [
+            ...(await this.targets()).map((t) => ({ ...t, kind: 'project' })),
+            ...this.store.keys(workChats).flatMap((k) => {
+              const matter = k.slice(workChats.prefix.length)
+              if (!this.visible(matter)) return []
+              return (this.store.get(k) ?? []).map((l) => ({
+                kind: 'linked',
+                matter,
+                targetRef: l.threadId,
+                workspace: l.workspace,
+              }))
+            }),
+          ]
+          return { items: rows.slice(c.offset, c.offset + 20), truncated: rows.length > c.offset + 20 }
+        },
+      }),
+      tool({
+        name: 'operations_get',
+        description:
+          '用 operations[].operation 查回执。后续提交用返回的 matter、revision 填 expected.matters[matter]，assignment 为当前指派，operationAssignment 为本次投递的指派。',
+        schema: z.object({ id: text }).strict(),
+        execute: async ({ id }) => {
+          const w = db.prepare('SELECT state,body FROM main_watch WHERE id=? AND scope=?').get(id, this.scope!)
+          if (w) {
+            const value = JSON.parse(String(w.body))
+            if (value.matter && !this.visible(value.matter)) return { unavailable: true }
+            const native = this.store.get(family<{ state: string; taskId?: string }>('dingtalk-notice-receipt:')(id))
+            return {
+              ...w,
+              state: native?.state === 'sending' && !native.taskId ? 'unknown' : (native?.state ?? w.state),
+              native,
+            }
+          }
+          const row = db.prepare('SELECT * FROM matter_dispatch WHERE id=?').get(id)
+          if (row && this.visible(String(row.matter))) {
+            const t = this.store.tickets.get(String(row.ticket))
+            const last = t?.assignments.at(-1)
+            const matter = String(row.matter)
+            const revision = this.revision(matter)
+            const latest = db
+              .prepare('SELECT id FROM matter_dispatch WHERE ticket=? ORDER BY rowid DESC LIMIT 1')
+              .get(row.ticket!)
+            const decision = db.prepare('SELECT value FROM matter_decision WHERE id=?').get(row.decision!)
+            const auth = decision && JSON.parse(String(decision.value)).authorization
+            const events: Record<string, string> = {}
+            for (const fact of auth?.facts ?? []) {
+              if (!fact.event) continue
+              const event = db.prepare("SELECT * FROM visible_change WHERE id=? AND status!='superseded'").get(fact.event) as Row | undefined
+              if (event && event.version === fact.version) events[event.id] = this.stamp(event)
+            }
+            const receipt = {
+              expected: { policy: this.actionPolicy(), matters: { [matter]: revision }, events },
+              matter,
+              revision,
+              assignment: last?.id,
+              operationAssignment: row.assignment,
+              operation: row.id,
+              ticket: row.ticket,
+              state: row.state,
+              turn: row.turn,
+              reason: row.reason,
+            }
+            if (
+              row.state !== 'completed' ||
+              !row.turn ||
+              latest?.id !== row.id ||
+              !t ||
+              !last ||
+              last.id !== row.assignment ||
+              !last.report
+            )
+              return receipt
+            const evidence =
+              !t.ended && this.options.deliveryEvidence
+                ? await this.options.deliveryEvidence(t, String(row.turn)).catch(() => undefined)
+                : undefined
+            if (this.revision(matter) !== revision)
+              return { matter, operation: id, stale: true, remedy: '重新读取 operations_get' }
+            return {
+              ...receipt,
+              reportEvidence: { report: t.id },
+              report: last.report.state,
+              summary: last.report.summary,
+                goal: t.brief?.goal,
+              doneWhen: t.brief?.doneWhen,
+              evidence,
+              guidance: '核对目标与实际结果。若读取只是准备步骤，使用本次 expected 和 assignment 直接 revise 继续原单，不要提前 accept。',
+            }
+          }
+          return (
+            db.prepare('SELECT result FROM command_receipt WHERE id=? AND scope=?').get(id, this.scope!) ??
+            db.prepare("SELECT state,body FROM main_review WHERE id=? AND body->>'$.scope'=?").get(id, this.scope!) ?? {
+              unavailable: true,
+            }
+          )
+        },
+      }),
+      tool({
+        name: 'work_commit',
+        description:
+          'attach 归属并消费片段，关联 Codex 会话。已有事项仍须判断下一步，attach 和 update 不触发执行。可同组先 attach 再 open、revise、supply 或 continue。已结案仅允许 attach 和 note 留档，不新增活动会话。note 只引用，不归属不消费。ignore 表示无关，不是通用确认。主会话直接澄清，外部 defer 需 until 或同组 watch.related。一个原子组。新事项以 local 作为组内 matter。既有事项需 expected.matters[id]=revision。事件需 expected.events[id]=version。片段按 UTF16 [start,end)，默认全文。',
+        schema: command,
+        execute: async (c, signal) => this.commit(command.parse(c), signal),
+      }),
+    ].map((t) => ({
+      ...t,
+      execute: async (args: unknown, signal: AbortSignal) => {
+        await this.refresh()
+        this.scope ??= this.currentScope()
+        if (epoch !== this.epoch || id !== this.master) throw Error('expired lease')
+        this.check()
+        signal.throwIfAborted()
+        if (!this.running && Date.now() - this.started > 120000) {
+          this.started = Date.now()
+          this.calls = this.bytes = 0
+          this.reads.clear()
+        }
+        const k = hash([t.name, args]),
+          n = (this.reads.get(k) ?? 0) + 1
+        this.reads.set(k, n)
+        if (++this.calls > 80 || n > 6 || this.bytes > 400000) throw Error('Main budget exhausted')
+        this.diagnostics.tools[t.name] = (this.diagnostics.tools[t.name] ?? 0) + 1
+        const result = await t.execute(t.schema.parse(args), signal)
+        await this.refresh()
+        if (epoch !== this.epoch) throw Error('expired lease')
+        this.check()
+        this.bytes += JSON.stringify(result).length
+        this.diagnostics.returnedChars += JSON.stringify(result).length
+        const commandRefs = t.name === 'work_commit' ? Object.keys(command.parse(args).expected.events ?? {}) : []
+        const since = Number(
+          db
+            .prepare('SELECT max(seq) seq FROM visible_change WHERE id IN (SELECT value FROM json_each(?))')
+            .get(JSON.stringify(commandRefs))?.seq,
+        )
+        const observation =
+          t.name === 'work_commit'
+            ? {
+                ...this.pending(),
+                water: water(),
+                otherPending: Number(
+                  db
+                    .prepare(
+                      "SELECT count(*) n FROM visible_change WHERE status='pending' AND id NOT IN (SELECT value FROM json_each(?))",
+                    )
+                    .get(JSON.stringify(commandRefs))?.n,
+                ),
+                pendingAfterLastReference: since
+                  ? Number(
+                      db.prepare("SELECT count(*) n FROM visible_change WHERE status='pending' AND seq>?").get(since)
+                        ?.n,
+                    )
+                  : undefined,
+                pending: db
+                  .prepare("SELECT id,seq FROM visible_change WHERE status='pending' ORDER BY seq LIMIT 9")
+                  .all(),
+              }
+            : undefined
+        return JSON.parse(JSON.stringify({ policy: this.actionPolicy(), result, observation }))
+      },
+    }))
+  }
+  private remaining(id: string, length?: number) {
+    if (length === undefined) return
+    let start = 0
+    const ranges = []
+    for (const part of this.dispositions(id)) {
+      if (start < part.start) ranges.push([start, part.start])
+      start = part.end
+    }
+    if (start < Math.max(1, length)) ranges.push([start, Math.max(1, length)])
+    return ranges
+  }
+  private async commit(c: Command, signal: AbortSignal) {
+    const epoch = this.epoch
+    const { store } = this,
+      db = store.db,
+      digest = hash(c),
+      scope = this.scope!
+    const receipt = () => {
+      const old = db.prepare('SELECT * FROM command_receipt WHERE id=?').get(c.commandId)
+      if (!old) return
+      if (old.digest !== digest || old.scope !== scope) throw Error('commandId conflict')
+      return JSON.parse(String(old.result))
+    }
+    const save = (result: object) => {
+      db.prepare('INSERT INTO command_receipt VALUES(?,?,?,?,?)').run(
+        c.commandId,
+        digest,
+        JSON.stringify(c),
+        JSON.stringify(result),
+        scope,
+      )
+      return result
+    }
+    const inputs = new Map<string, Input>(),
+      targets = new Map<object, PreparedTarget>(),
+      locals = new Map<string, string>()
+    const resolve = (id: string) => locals.get(id) ?? id
+    const current = (id: string) => {
+      const row = db.prepare("SELECT * FROM change_event WHERE id=? AND status!='superseded'").get(id) as
+        | Row
+        | undefined
+      if (!row || (row.matter && !this.visible(row.matter))) throw Error('event unavailable ' + id)
+      const version = this.stamp(row)
+      if (version !== c.expected.events?.[id])
+        throw Error(
+          (c.expected.events?.[id] ? 'stale' : 'missing') +
+            ' expected.events[' +
+            JSON.stringify(id) +
+            '] = ' +
+            JSON.stringify(version) +
+            ' (event.version). Recheck changes_list or evidence_read and use a new commandId.',
+        )
+      return row
+    }
+    const guard = (id: string) => {
+      if (!this.visible(id) || !store.get(item(id))) throw Error('matter unavailable ' + id)
+      const revision = this.revision(id)
+      if (revision !== c.expected.matters?.[id])
+        throw Error(
+          (c.expected.matters?.[id] ? 'stale' : 'missing') +
+            ' expected.matters[' +
+            JSON.stringify(id) +
+            '] = ' +
+            JSON.stringify(revision) +
+            ' (matter.revision). Recheck matters_search and use a new commandId.',
+        )
+    }
+    try {
+      const previous = receipt()
+      if (previous) return previous
+      if (c.expected.policy !== this.actionPolicy()) throw Error('policy changed')
+      for (const a of c.changes)
+        if (a.op === 'create') {
+          if (locals.has(a.local) || store.get(item(a.local))) throw Error('duplicate local')
+          locals.set(a.local, key(this.master, c.commandId, a.local))
+        }
+      const refs = new Set(
+        c.changes.flatMap((a) =>
+          'evidence' in a
+            ? a.evidence.flatMap((e) => ('event' in e ? [e.event] : []))
+            : 'event' in a
+              ? [a.event]
+              : a.op === 'watch'
+                ? a.related
+                : [],
+        ),
+      )
+      for (const id of refs) {
+        const r = current(id)
+        if (['codex', 'dingtalk', 'superagent'].includes(r.source)) {
+          const input = await this.source.read(id)
+          if (!input) throw Error('source unavailable')
+          inputs.set(id, input)
+        }
+      }
+      for (const a of c.changes)
+        if (a.op === 'open' || a.op === 'revise') {
+          targets.set(
+            a,
+            await this.delivery.prepare(
+              resolve(a.matter),
+              new Date(this.now()).toISOString(),
+              a.targetRef,
+              a.op === 'revise' ? a.ticket : undefined,
+            ),
+          )
+        }
+      await this.refresh()
+      for (const [id, input] of inputs)
+        if ((await this.source.read(id))?.row.version !== input.row.version) throw Error('evidence changed')
+      return store.atomic(() => {
+        signal.throwIfAborted()
+        if (c.expected.policy !== this.actionPolicy()) throw Error('policy changed')
+        if (epoch !== this.epoch) throw Error('expired lease')
+        this.check()
+        const prior = receipt()
+        if (prior) return prior
+        for (const id of refs) current(id)
+        for (const a of c.changes) {
+          if ('matter' in a && a.matter && !locals.has(a.matter)) guard(a.matter)
+          if (a.op === 'correct') {
+            const old = this.dispositions(a.event).find((f) => f.id === a.supersedes)
+            if (!old) throw Error('stale disposition')
+            if (old.target) guard(old.target)
+          }
+        }
+        const operations: unknown[] = [],
+          at = new Date(this.now()).toISOString()
+        const decisionId = key(this.master, c.commandId)
+        for (const [i, a] of c.changes.entries()) {
+          const id = key(decisionId, String(i))
+          if (a.op === 'ack') {
+            if (
+              inputs.has(a.event) ||
+              !db
+                .prepare(
+                  "UPDATE change_event SET status='done' WHERE id=? AND source IN ('fact','review','timer') AND status='pending'",
+                )
+                .run(a.event).changes
+            )
+              throw Error('ack requires pending report, review or timer')
+            db.prepare('UPDATE matter_event SET handled=? WHERE id=?').run(id, a.event)
+            continue
+          }
+          if (a.op === 'create') {
+            const mid = resolve(a.local)
+            store.set(item(mid), {
+              id: mid,
+              title: a.title,
+              background: a.goal ?? a.title,
+              progress: '',
+              next: '',
+              action: 'none',
+              reason: c.reason,
+              at,
+              sources: [],
+            })
+            continue
+          }
+          if (a.op === 'cancel') {
+            if (
+              !db
+                .prepare("UPDATE main_watch SET state='cancelled' WHERE id=? AND scope=? AND state='active'")
+                .run(a.operation, scope).changes
+            )
+              throw Error('inactive operation')
+            continue
+          }
+          if (a.op === 'watch' || a.op === 'ask' || a.op === 'remind') {
+            if (a.op === 'watch') {
+              if (!a.until && !a.conversationRef) throw Error('missing wake condition')
+              if (
+                a.conversationRef &&
+                !a.related.some(
+                  (e) =>
+                    inputs.has(e) &&
+                    db.prepare('SELECT conversation FROM change_event WHERE id=?').get(e)?.conversation ===
+                      a.conversationRef,
+                )
+              )
+                throw Error('conversationRef requires related visible event')
+            }
+            const mid = 'matter' in a && a.matter ? resolve(a.matter) : undefined
+            const m = mid ? store.get(item(mid)) : undefined
+            if (mid && (!m || m.paused || m.closed || m.dismissed || m.planState)) throw Error('inactive matter')
+            const owner =
+              a.op !== 'watch' && a.channel === 'feishu' ? this.options.ownerNotice?.(mid!, a.text) : undefined
+            if (a.op !== 'watch' && !(a.channel === 'feishu' ? owner && this.options.feishu : this.options.notify))
+              throw Error('owner channel unavailable or text outside authorized projection')
+            db.prepare(
+              "INSERT INTO main_watch VALUES(?,?,?,'active',?,(SELECT coalesce(max(seq),0) FROM change_event))",
+            ).run(
+              id,
+              scope,
+              JSON.stringify({ ...a, matter: mid, owner, by: 'Main', reason: c.reason }),
+              mid ? this.revision(mid) : null,
+            )
+            operations.push(id)
+            continue
+          }
+          const mid = 'matter' in a ? resolve(a.matter) : '',
+            m = mid ? store.get(item(mid)) : undefined
+          if (mid && (!m || m.dismissed || (m.closed && a.op !== 'attach' && a.op !== 'note')))
+            throw Error('missing or closed matter')
+          if (a.op === 'ignore' || a.op === 'attach' || a.op === 'correct' || a.op === 'defer') {
+            const input = inputs.get(a.event),
+              start = a.start ?? 0,
+              end = a.end ?? Math.max(1, input?.text.length ?? 1)
+            if (!input && (m || a.start !== undefined || a.end !== undefined)) throw Error('whole receipt required：报告事件用 ack 整条确认，无需 attach。续办引用 {report:工单ID}。')
+            const status = a.op === 'defer' ? 'defer' : 'done'
+            if (!input) {
+              if (
+                !db.prepare("UPDATE change_event SET status=? WHERE id=? AND status!='done'").run(status, a.event)
+                  .changes
+              )
+                throw Error('already handled')
+              db.prepare('UPDATE matter_event SET handled=? WHERE id=?').run(id, a.event)
+            } else {
+              if ((this.shown.get(a.event) ?? 0) < end && input.text.length)
+                throw Error('unread fragment: expand evidence_read before consumption')
+              if (end <= start || end > Math.max(1, input.text.length)) throw Error('invalid fragment')
+              let supersedes: string | undefined
+              for (const f of this.dispositions(a.event)) {
+                if (f.end <= start || end <= f.start) continue
+                if (
+                  f.start !== start ||
+                  f.end !== end ||
+                  (a.op === 'correct' ? a.supersedes !== f.id : f.outcome !== 'defer')
+                )
+                  throw Error('fragment overlap')
+                if (f.target && f.target !== mid) {
+                  if (store.tickets.list().some((t) => t.brief?.evidence.includes(f.id) && !t.ended))
+                    throw Error('stop the affected delivery before correction')
+                  const old = store.get(item(f.target))!
+                  store.set(item(old.id), {
+                    ...old,
+                    sources: old.sources.filter(
+                      (s) =>
+                        s.reference !== (input.m.nativeId ?? input.m.ref.id) ||
+                        s.group !== input.m.conversationId ||
+                        s.content !== input.text.slice(start, end),
+                    ),
+                  })
+                }
+                supersedes = f.id
+                db.prepare('UPDATE assessment_result SET effective=0 WHERE id=?').run(f.id)
+              }
+              if (a.op === 'correct' && !supersedes) throw Error('missing original disposition')
+              const outcome = m ? ('matter' in a && locals.has(a.matter) ? 'new' : 'existing') : a.op
+              const f = {
+                input: a.event,
+                references: [],
+                waitingFor: a.op === 'defer' ? a.missing : undefined,
+                outcome,
+                target: mid || undefined,
+                start,
+                end,
+                reason: a.op === 'defer' ? a.missing : c.reason,
+              }
+              db.prepare("INSERT INTO assessment_result VALUES(?,?,?,?,'main-v5',?,1,?)").run(
+                id,
+                a.event,
+                decisionId,
+                this.now(),
+                JSON.stringify(f),
+                supersedes ?? null,
+              )
+              const parts = this.dispositions(a.event)
+              db.prepare('UPDATE assessment_input SET submitted=1 WHERE id=?').run(a.event)
+              const state =
+                parts.reduce((n, f) => n + f.end - f.start, 0) < Math.max(1, input.text.length)
+                  ? 'pending'
+                  : parts.some((f) => f.outcome === 'defer')
+                    ? 'defer'
+                    : 'done'
+              for (const table of ['assessment_input', 'change_event'])
+                db.prepare('UPDATE ' + table + ' SET status=? WHERE id=?').run(state, a.event)
+              if (m) {
+                const x = input.m,
+                  when = new Date(x.occurredAt ?? x.observedAt).toISOString()
+                const currentTopic = String(
+                  db.prepare('SELECT conversation FROM change_event WHERE id=?').get(a.event)?.conversation,
+                )
+                m.sources.push({
+                  source: x.ref.source === 'codex' ? 'Codex' : x.ref.source === 'superagent' ? 'Main' : 'DingTalk',
+                  conversationRef: currentTopic,
+                  role: m.closed ? 'ended' : 'reference',
+                  evidence: id,
+                  by: 'Main',
+                  group: x.conversationId,
+                  reference: x.nativeId ?? x.ref.id,
+                  at: when,
+                  content: input.text.slice(start, end),
+                  historical: !!input.row.historical,
+                })
+                store.set(item(mid), m)
+                if (!m.closed && x.ref.source === 'codex' && x.workspace) {
+                  const links = store.get(workChats(mid)) ?? []
+                  if (!links.some((l) => l.threadId === x.conversationId))
+                    store.set(workChats(mid), [
+                      ...links,
+                      {
+                        threadId: x.conversationId,
+                        workspace: x.workspace,
+                        at: when,
+                        by: 'judgment',
+                        conversationRef: currentTopic,
+                        role: 'reference',
+                        evidence: id,
+                      },
+                    ])
+                }
+              }
+            }
+            if (a.op === 'defer') {
+              if (
+                input?.row.source !== 'superagent' &&
+                !a.until &&
+                !c.changes.some((w) => w.op === 'watch' && w.related.includes(a.event))
+              )
+                throw Error('defer requires until or related watch')
+              if (a.until) {
+                db.prepare("INSERT INTO main_watch VALUES(?,?,?,'active',NULL,0)").run(id, scope, JSON.stringify(a))
+                operations.push(id)
+              }
+            }
+            continue
+          }
+          if (!m) throw Error('unknown matter')
+          if (m.paused && a.op !== 'stop') throw Error('operator paused')
+          if (a.op === 'update') {
+            const { op, matter, clear, ...patch } = a
+            if (
+              (patch.allowed && m.allowed && patch.allowed.some((x) => !m.allowed!.includes(x))) ||
+              (patch.workspaces && m.workspaces && patch.workspaces.some((x) => !m.workspaces!.includes(x)))
+            )
+              throw Error('事项只能收窄范围')
+            Object.assign(m, patch)
+            for (const field of clear ?? [])
+              if (field === 'next') m.next = ''
+              else delete m[field]
+          } else if (a.op === 'note') {
+            const x = inputs.get(a.event)?.m
+            if (!x) throw Error('missing citation')
+            db.prepare('INSERT OR IGNORE INTO matter_citation VALUES(?,?)').run(mid, a.event)
+            ;(m.entries ??= []).push({
+              id,
+              type: a.type,
+              versions: [
+                {
+                  id,
+                  text: a.text,
+                  at,
+                  sources: [
+                    {
+                      source: x.ref.source === 'codex' ? 'Codex' : x.ref.source === 'superagent' ? 'Main' : 'DingTalk',
+                      group: x.conversationId,
+                      reference: x.nativeId ?? x.ref.id,
+                      at,
+                    },
+                  ],
+                },
+              ],
+            })
+          } else if (a.op === 'pause') m.planState = 'suspend'
+          else if (a.op === 'resume') delete m.planState
+          else if (a.op === 'close') {
+            if (
+              m.commitments?.length ||
+              m.entries?.some((e) => e.type === 'question' && !e.versions[0].resolution) ||
+              store.tickets.list().some((t) => t.matterId === mid && !t.ended) ||
+              db
+                .prepare(
+                  "SELECT 1 FROM matter_dispatch WHERE matter=? AND state IN ('queued','pending','running','unknown')",
+                )
+                .get(mid)
+            )
+              throw Error('unresolved delivery or commitment')
+            db.prepare(
+              "UPDATE main_watch SET state='cancelled' WHERE body->>'$.matter'=? AND state IN ('active','submitted')",
+            ).run(mid)
+            for (const s of m.sources) s.role = 'ended'
+            const chats = store.get(workChats(mid))
+            if (chats)
+              store.set(
+                workChats(mid),
+                chats.map((c) => ({ ...c, role: 'ended' as const })),
+              )
+            m.closed = { source: 'Mate', group: mid, reference: id, at }
+          } else if ('evidence' in a) {
+            if (a.op !== 'open' && store.tickets.get(a.ticket)?.assignments.at(-1)?.id !== a.assignment)
+              throw Error('stale assignment')
+            const facts = a.evidence.flatMap<Fact>((e) => {
+              if ('commitment' in e) {
+                if (!m.commitments?.includes(e.commitment)) throw Error('missing commitment')
+                return {
+                  id: key(mid, e.commitment),
+                  source: 'matter',
+                  commitment: e.commitment,
+                  text: e.commitment,
+                  version: hash(e.commitment),
+                  matter: mid,
+                }
+              }
+              if ('report' in e) {
+                const t = store.tickets.get(e.report),
+                  report = t?.assignments.at(-1)?.report
+                if (!report || t?.matterId !== mid) throw Error('missing report：report 填同一事项已回报的工单 ID，见 operations_get 的 reportEvidence。')
+                return {
+                  id: key(t.id, report.at),
+                  source: 'report',
+                  report: t.id,
+                  text: report.summary,
+                  version: JSON.stringify(report),
+                  matter: mid,
+                }
+              }
+              const input = inputs.get(e.event)
+              const parts = this.dispositions(e.event).filter(
+                (f) => f.target === mid && (!e.fragment || e.fragment === f.id),
+              )
+              if (!input || !parts.length)
+                throw Error('先 attach 到此事项。evidence 只需填 {event}，单独选取时 fragment 填已归属片段 ID。')
+              return parts.map((part) => ({
+                id: part.id,
+                event: e.event,
+                source: String(input.row.source),
+                text: input.text.slice(part.start, part.end),
+                version: String(input.row.version),
+                matter: mid,
+                historical: !!input.row.historical,
+              }))
+            })
+            if (new Set(facts.map(f => f.id)).size !== facts.length) throw Error('重复引用同一依据')
+            if (facts.every((f) => f.historical)) throw Error('history alone cannot initiate dispatch')
+            const issued = this.delivery.issue(
+              mid,
+              a.op === 'open' || a.op === 'revise'
+                ? { ...a, kind: a.op, ticketId: a.op === 'revise' ? a.ticket : undefined }
+                : { kind: a.op === 'continue' ? 'resume' : 'supply', ticketId: a.ticket },
+              facts,
+              targets.get(a),
+              c.reason,
+              id,
+            )
+            const operation = db.prepare('SELECT id FROM matter_dispatch WHERE decision=?').get(issued.id)?.id
+            operations.push({ operation, ticket: issued.ticket, state: issued.deferred ? 'queued' : 'accepted' })
+            continue
+          } else if ('ticket' in a) {
+            const t = store.tickets.get(a.ticket),
+              last = t?.assignments.at(-1)
+            if (!t || !last || t.matterId !== mid || last.id !== a.assignment || t.ended) throw Error('stale ticket')
+            if (a.op === 'stop') {
+              if (!this.options.stop) throw Error('stop unavailable')
+              this.options.stop(t)
+              continue
+            }
+            if (
+              db
+                .prepare(
+                  "SELECT 1 FROM matter_dispatch WHERE ticket=? AND state IN ('queued','pending','unknown','running')",
+                )
+                .get(t.id) ||
+              t.undelivered.length
+            )
+              throw Error('unresolved delivery')
+            // Main judges the result. The host only checks the current delivery and authority.
+            if (a.op === 'accept') {
+              const receipt = db
+                .prepare(
+                  'SELECT state,turn FROM matter_dispatch WHERE ticket=? AND assignment=? ORDER BY rowid DESC LIMIT 1',
+                )
+                .get(t.id, last.id)
+              const policy = this.delivery.host.policy()
+              if (
+                last.report?.state !== 'review' ||
+                !last.report.summary.trim() ||
+                receipt?.state !== 'completed' ||
+                !receipt.turn ||
+                t.attention ||
+                policy.version !== t.mandate.policyVersion ||
+                !policy.revalidate(t.mandate) ||
+                !scopeCurrent(store, t)
+              )
+                throw Error('missing current completed delivery')
+              t.ended = { at, by: 'executor', outcome: 'completed' }
+              delete t.attention
+              last.state = 'ended'
+              last.endedAt = at
+              db.prepare("UPDATE matter_dispatch SET state='held' WHERE ticket=? AND state='pending'").run(t.id)
+            } else last.report = { state: 'failed', origin: 'acceptance', summary: c.reason, at }
+            t.updatedAt = at
+            store.tickets.save(t)
+            continue
+          } else throw Error('unsupported command')
+          store.set(item(mid), { ...m, at, reason: c.reason })
+          if (a.op === 'pause' || a.op === 'update') {
+            for (const row of db
+              .prepare("SELECT id,ticket FROM matter_dispatch WHERE matter=? AND state IN ('queued','pending')")
+              .all(mid)) {
+              const t = store.tickets.get(String(row.ticket))
+              if (!t || !scopeCurrent(store, t)) holdDispatch(store, String(row.id), '事项计划或范围已变化')
+            }
+          }
+        }
+        store.afterCommit(() => {
+          if (this.active() && epoch === this.epoch) this.healthy = true
+        })
+        for (const event of refs) this.ledger.progress(event)
+        const ids = new Set(
+          c.changes.flatMap((a) =>
+            'matter' in a && a.matter ? [resolve(a.matter)] : a.op === 'create' ? [resolve(a.local)] : [],
+          ),
+        )
+        return save({
+          revisions: Object.fromEntries([...ids].map((id) => [id, this.revision(id)])),
+          state: 'applied',
+          execution: operations.length ? 'check_operation_receipts' : 'no_execution_started',
+          decisionId,
+          locals: Object.fromEntries(locals),
+          operations,
+          events: [...refs].map((id) => {
+            const r = db.prepare('SELECT * FROM change_event WHERE id=?').get(id) as Row
+            return {
+              id,
+              status: r.status,
+              version: this.stamp(r),
+              remaining: this.remaining(id, inputs.get(id)?.text.length),
+            }
+          }),
+        })
+      })
+    } catch (error) {
+      signal.throwIfAborted()
+      if (epoch !== this.epoch) throw Error('expired lease')
+      this.check()
+      return receipt() ?? save({ state: 'rejected', reason: String(error) })
+    }
+  }
+}

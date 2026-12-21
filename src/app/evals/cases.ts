@@ -73,7 +73,6 @@ export const CaseSpec = z.object({
   labels: z.array(Label).default([]),
   /** Expectations about the whole case, such as how many pieces of work or Codex chats it should have. */
   checks: z.array(Expectation).default([]),
-  recordedDecisions: z.array(z.object({kind:z.enum(['assessment','intake','follow']),fingerprint:z.string(),decision:z.unknown()})).optional(),
   note: z.string().optional(),
   /** Where it came from, such as a decision a person said was wrong. */
   origin: z.string().optional(),

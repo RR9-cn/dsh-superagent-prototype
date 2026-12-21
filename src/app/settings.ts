@@ -1,3 +1,4 @@
+import {holdDispatch} from './delivery-commands.ts'
 /** Block-scoped settings validation, optimistic concurrency saves, processing pause control, and source policy synchronization. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
@@ -20,7 +21,7 @@ import { KV } from '../kv.ts'
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
-const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
+const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.autonomy,executor.directory, executor.prepare, executor.blockedCommands])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -51,7 +52,8 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
 
 /** Host dependencies used by `Settings`. */
 export interface SettingsHost {
-  readonly store: Pick<Store, 'settings' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get'>
+  revoke?:()=>void
+  readonly store: Pick<Store, 'matterMode'|'db'|'settings' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get'>
   readonly sources: SourceRegistry
   /** Notified when a settings save changes the policy version. */
   readonly engine: EngineForSettings
@@ -155,6 +157,12 @@ export class Settings {
     const current = store.settings()
     const candidate = rules.merge(current, parsed, id)
     rules.guard?.(current, candidate, origin)
+    if(kind==='executor' && candidate.executor.autonomy) {
+      const a=candidate.executor.autonomy, prior=current.executor.autonomy
+      // Removing a workspace also retires its file list. A later grant starts clean.
+      a.version=prior?.version??0
+      if(JSON.stringify(a)!==JSON.stringify(prior)) a.version=revision+1
+    }
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
     const old = store.settings()
@@ -171,9 +179,14 @@ export class Settings {
     const notified = [...effects.keys()]
     store.atomic(() => {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
+      if(store.matterMode&&(before!==after||JSON.stringify(settings.executor.autonomy)!==JSON.stringify(old.executor.autonomy))){
+        for(const row of store.db.prepare("SELECT id FROM matter_dispatch WHERE state IN ('pending','queued')").all())
+          holdDispatch(store,String(row.id),'自主范围或策略已变更，请重新提议')
+      }
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
+    if(before!==after||JSON.stringify(settings.executor.autonomy)!==JSON.stringify(old.executor.autonomy))this.host.revoke?.()
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
@@ -196,8 +209,13 @@ export class Settings {
     store.atomic(() => {
       const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
       store.saveSettings({ ...old, paused }, record)
+      if(paused&&store.matterMode){
+        for(const row of store.db.prepare("SELECT id FROM matter_dispatch WHERE state IN ('pending','queued')").all())
+          holdDispatch(store,String(row.id),'已暂停，恢复后需重新提议')
+      }
       if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
     })
+    if(paused)this.host.revoke?.()
     await sessions.delivery('settings:pause')
     this.host.requestPass()
     return { paused }

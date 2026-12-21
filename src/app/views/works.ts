@@ -43,6 +43,7 @@ function ticketGroup(store: Store, ticket: Ticket): Group {
 function matterGroup(store: Store, matter: Matter): Group {
   if (currentStep(store, matter.id)) return 'you'
   if (matter.closed || matter.dismissed || matter.action === 'none') return 'done'
+  if(store.matterMode && store.db.prepare('SELECT 1 FROM matter_event WHERE matter=? AND handled IS NULL AND due<=?').get(matter.id,Date.now()))return 'waiting'
   return matter.action === 'act' ? 'watch' : 'waiting'
 }
 
@@ -61,7 +62,7 @@ export function workList(host: ViewHost, group: WorkGroup, offset: number, limit
   const latestClosed = new Map<string, Ticket>()
   for (const ticket of ended) if (ticket.matterId && !latestClosed.has(ticket.matterId)) latestClosed.set(ticket.matterId, ticket)
   const byId=new Map(notes.map(m=>[m.id,m]))
-  const matters = notes.filter(matter => store.matterMode || !matter.ticketId).map(matter => {
+  const matters = notes.map(matter => {
     const main=primary.get(matter.id)
     const finished = main ? undefined : latestClosed.get(matter.id)
     const at=main && main.updatedAt>matter.at ? main.updatedAt : matter.at
@@ -72,8 +73,8 @@ export function workList(host: ViewHost, group: WorkGroup, offset: number, limit
           ...(finished ? { lastExecution: { outcome: finished.ended?.outcome, summary: finished.assignments.at(-1)?.report?.summary } } : {}),
           recordOnly:!main && !matter.closed && matter.tracking==='record',mine:operatorWorking(store,main),stopped:!matter.closed && !main && matter.tracking!=='record' && matterGroup(store,matter)==="done", source:matter.sources[0]?.source??main?.mandate.actor.source,
           primary:main ? {id:main.id,updatedAt:main.updatedAt,action:following(store,main)?undefined:ticketAction(main),summary:main.assignments.at(-1)?.report?.summary,
-            threadId:binding.get(main.id)?.thread as string|undefined}:undefined,paused:!!matter.paused,ticketCount:open.filter(t=>t.matterId===matter.id).length}:{}),
-        next: preview(nextForMatter(store,matter,main) || matter.progress, 160), messages: matter.sources.length, people: people.length,
+            threadId:binding.get(main.id)?.thread as string|undefined}:undefined,paused:!!matter.paused,ticketCount:store.tickets.list().filter(t=>t.matterId===matter.id).length}:{}),
+        next: !main && matter.tracking==='record' ? '' : preview(nextForMatter(store,matter,main) || matter.progress, 160), messages: matter.sources.length, people: people.length,
         chats: (store.get(workChats(matter.id)) ?? []).map(chat => chat.title ?? '关联会话'),
         ...(step => step ? { step } : {})(stepView(currentStep(store, main?.id ?? matter.id))) } }
   })
@@ -279,10 +280,17 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
         ...(m.reason==='操作者补充'?{supplement:m.entries?.at(-1)?.versions[0]?.text}:{}),
         reason:m.reason?.startsWith('Codex ·')?'Codex 会话有新进展':m.reason}
     }),
-    tickets:store.tickets.list().filter(t=>t.matterId===owner).map(t=>({id:t.id,title:t.title,stage:ticketStage(t).stage,action:ticketAction(t),updatedAt:t.updatedAt,question:t.attention?.question,retry:canRetry(t),summary:t.assignments.at(-1)?.report?.summary})),
+    tickets:store.tickets.list().filter(t=>t.matterId===owner).map(t=>({id:t.id,title:t.title,...t.mandate.authorization?{scope:{
+      workspace:t.mandate.authorization.workspace,environment:t.mandate.authorization.environment,
+      actions:t.mandate.authorization.actions,version:t.mandate.authorization.version,level:t.mandate.authorization.level,
+      evidence:t.mandate.authorization.facts.map(f=>f.text.slice(0,140)),doneWhen:t.brief?.doneWhen,
+      reason:store.db.prepare('SELECT reason FROM matter_dispatch WHERE ticket=? ORDER BY rowid DESC LIMIT 1').get(t.id)?.reason?.toString()
+    }}:{},stage:ticketStage(t).stage,action:ticketAction(t),updatedAt:t.updatedAt,question:t.attention?.question,retry:canRetry(t),summary:t.assignments.at(-1)?.report?.summary})),
     evidence:store.db.prepare('SELECT source,version,reason,at FROM matter_evidence WHERE matter=? ORDER BY at DESC LIMIT 50').all(owner!),
-    actions:store.db.prepare(`SELECT id,ticket,assignment,state,at,NULL AS turn FROM matter_action WHERE matter=?
-      UNION ALL SELECT id,ticket,assignment,state,at,turn FROM matter_dispatch WHERE matter=? ORDER BY at`).all(owner!,owner!),
+    decisions:store.db.prepare(`SELECT id,kind,at,value->>'$.hold' hold,coalesce(nullif(value->>'$.hold',''),value->>'$.plan.reason') reason,
+      value->>'$.plan.action.question' question FROM matter_decision WHERE matter=? ORDER BY rowid DESC LIMIT 50`).all(owner!),
+    actions:store.db.prepare(`SELECT id,ticket,assignment,state,at,NULL AS turn,NULL AS reason FROM matter_action WHERE matter=?
+      UNION ALL SELECT id,ticket,assignment,state,at,turn,reason FROM matter_dispatch WHERE matter=? ORDER BY at`).all(owner!,owner!),
     turns:store.db.prepare('SELECT ticket,turn,version,status,at FROM matter_turn WHERE matter=? ORDER BY at DESC LIMIT 50').all(owner!)
   } } : {}), id, kind: ticket ? 'ticket' as const : 'matter' as const, title: ticket?.title ?? matter!.title,
     group: ticket ? ticketGroup(store, ticket) : main ? ticketGroup(store,main) : matterGroup(store, matter!),

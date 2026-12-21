@@ -162,7 +162,7 @@ it('never sends to an operator chat without an authorized ticket', async () => {
   expect(send).not.toHaveBeenCalled()
   expect(store.get(workStep(matter.id))?.state).toBe('dropped')
   expect(note).not.toHaveBeenCalled()
-  memory.startTicket(matter.id, ticket('ticket-x'))
+  store.tickets.save({...ticket('ticket-x'),matterId:matter.id})
   propose({ ...step, id: 'step-n' })
   clock += STEP_COUNTDOWN_MS
   await effects.idle()

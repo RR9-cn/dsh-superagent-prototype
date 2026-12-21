@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { dingTalkMeta, type DingTalkMessage } from '../sources/dingtalk.ts'
+import { enqueueFact } from '../core/matter-decisions.ts'
+import { receiveDingTalk, dingTalkMeta, type DingTalkMessage } from '../sources/dingtalk.ts'
+import { imageMarker, type ImageReading } from './dingtalk-image.ts'
+import type { DingTalkOrigin } from './dingtalk-origin.ts'
 import { family } from '../kv.ts'
 import { attribution, workChats } from './work-keys.ts'
 import { key, type Ticket, type Trigger } from '../core/index.ts'
 import type { Collection } from './collection/index.ts'
 import type { NormalizedMessage } from './collection/normalize.ts'
-import { MatterMemory } from './matter-memory.ts'
+import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
-import { assessmentPolicyVersion, MessageAssessmentResult, type MessageAssessment } from './message-assessment-contract.ts'
+const assessmentPolicyVersion='main-v5'
+type Fragment={input:string;references:string[];waitingFor?:string;fact?:string;factType?:'decision'|'fact'|'hypothesis';start:number;end:number;target?:string;outcome:'ignore'|'defer'|'new'|'existing';reason:string;progress?:string;request?:string;title?:string}
 
 type Access = NonNullable<Awaited<ReturnType<Collection['assessmentAccess']>>>
 type Input = {
@@ -23,24 +27,17 @@ type Input = {
   due: number
   reason?: string
 }
-const scopeOf = (a: Access) => key(a.connection, a.principal, a.generation)
+const scopeOf = (a: Access) => key(a.source, a.connection, a.principal, a.generation)
 const matterKey = family<import('./matter-memory.ts').Matter>('matter:')
 function messageVersion(message: NormalizedMessage) {
   const { seq: _seq, observedAt: _observedAt, ...semantic } = message
   return createHash('sha256').update(JSON.stringify(semantic)).digest('hex')
 }
-const stableObjectKeys = (text: string) =>
-  [
-    ...new Set(
-      text.match(
-        /(?:\b[A-Z][A-Z0-9]{1,20}-[0-9]{1,12}\b|https?:\/\/[^\s<>()]+\/(?:issues|pull|tickets|orders|tasks)\/[A-Za-z0-9_-]+)\b/g,
-      ) ?? [],
-    ),
-  ].slice(0, 8)
 const messageText = (m: NormalizedMessage) =>
-  m.parts.flatMap((p) => (p.type === 'text' ? [p.text] : p.type === 'card' && p.preview ? [p.preview] : [])).join('\n')
+  m.parts.flatMap((p) => (p.type === 'text' ? [p.text] : p.type === 'card' && p.preview ? [p.preview] : [])).join('\n') || (m.parts.some(p => p.type === 'image') ? '[图片]' : '')
 /** Owns assessment intake, scoped checkpoints, normalized decisions and attributable matter evidence. */
 export class MessageAssessmentConsumer {
+  readImage?: (origin: DingTalkOrigin, version: string) => Promise<ImageReading>
   onCodexAssessment?: (threadId: string) => void
   private timer?: ReturnType<typeof setTimeout>
   private stopped = true
@@ -49,9 +46,8 @@ export class MessageAssessmentConsumer {
     private store: Store,
     private collection: Collection,
     private paused: () => boolean,
-    private judge: (input: object) => Promise<MessageAssessment>,
     private now = Date.now,
-    private receive?: (message: DingTalkMessage) => unknown,
+    private onEvidence?: (message: DingTalkMessage) => unknown,
     private authorized?: (ticket: Ticket) => boolean,
   ) {
     store.db.exec(`
@@ -74,6 +70,7 @@ export class MessageAssessmentConsumer {
         id TEXT PRIMARY KEY, input TEXT NOT NULL REFERENCES assessment_input(id), batch TEXT NOT NULL,
         at INTEGER NOT NULL, policy TEXT NOT NULL, value TEXT NOT NULL, effective INTEGER NOT NULL DEFAULT 1, supersedes TEXT
       );
+      CREATE TABLE IF NOT EXISTS matter_citation(matter TEXT,input TEXT,PRIMARY KEY(matter,input));
       CREATE INDEX IF NOT EXISTS assessment_by_input ON assessment_result(input,effective,at);
     `)
     store.db.exec("UPDATE assessment_input SET status='pending',lease_until=NULL WHERE status='running'")
@@ -83,7 +80,7 @@ export class MessageAssessmentConsumer {
     if (!access || !this.collection.canReadDingTalkConversation(message.conversationId)) return
     const { text, ...metadata } = message
     const ref = key(message.conversationId, message.messageId)
-    const scope = key(access.connection, '', access.generation)
+    const scope = key('dingtalk', access.connection, '', access.generation)
     if (!this.store.db.prepare('SELECT 1 FROM assessment_cursor WHERE scope=?').get(scope)) {
       this.store.db
         .prepare('INSERT OR IGNORE INTO assessment_cursor VALUES(?,?,?)')
@@ -110,6 +107,14 @@ export class MessageAssessmentConsumer {
       .run(scope, ref, digest, JSON.stringify(admitted), +control)
     this.hint()
   }
+  async excludedTurn(thread:string,turn:string,matter:string) {
+    const access=await this.collection.assessmentAccess('codex')
+    return !!access && this.turnDisposition(scopeOf(access),thread,turn,matter)==='excluded'
+  }
+  async ownsTurn(thread:string, turn:string, matter:string) {
+    const access = await this.collection.assessmentAccess('codex')
+    return !!access && this.turnDisposition(scopeOf(access),thread,turn,matter) === 'candidate'
+  }
   turnDisposition(scope: string, thread: string, turn: string, target: string): 'candidate' | 'assessment_pending' | 'excluded' {
     const db = this.store.db
     const inputs = db
@@ -124,7 +129,7 @@ export class MessageAssessmentConsumer {
     )
     const owners = new Set(
       results.flatMap((r) => {
-        const f = JSON.parse(String(r.value)) as MessageAssessment['fragments'][number]
+        const f = JSON.parse(String(r.value)) as Fragment
         return f.outcome === 'new' || f.outcome === 'existing' ? (f.target ? [f.target] : []) : []
       }),
     )
@@ -132,7 +137,7 @@ export class MessageAssessmentConsumer {
     const matter = this.store.tickets.get(target)?.matterId ?? target
     return owners.size === 1 && owners.has(matter) ? 'candidate' : 'excluded'
   }
-  guard(trigger: Trigger): boolean | undefined {
+  guard(trigger: Trigger, matterId?:string, version?:string): boolean | undefined {
     const meta = dingTalkMeta(trigger.meta)
     if (!meta) return undefined
     const db = this.store.db,
@@ -140,7 +145,7 @@ export class MessageAssessmentConsumer {
     if (!db.prepare("SELECT 1 FROM assessment_input WHERE source='dingtalk' AND ref=?").get(ref)) return undefined
     const access = this.collection.dingTalkAccess()
     if (!access || !this.collection.canReadDingTalkConversation(meta.conversationId)) return false
-    const scope = key(access.connection, '', access.generation)
+    const scope = key('dingtalk', access.connection, '', access.generation)
     const record = this.collection.readDingTalkLatest(access, meta.conversationId, meta.messageId)
     if (
       !record ||
@@ -153,12 +158,14 @@ export class MessageAssessmentConsumer {
     )
       return false
     const row = db
-      .prepare('SELECT id,status,historical FROM assessment_input WHERE scope=? AND ref=? ORDER BY seq DESC LIMIT 1')
+      .prepare('SELECT id,status,historical,seq,version FROM assessment_input WHERE scope=? AND ref=? ORDER BY seq DESC LIMIT 1')
       .get(scope, ref)
     if (
       !row ||
-      row.historical ||
-      row.status !== 'done' ||
+      row.historical || version && version!==row.version ||
+      !['done','pending','defer'].includes(String(row.status)) ||
+      (this.collection.dingTalkMessageSeq &&
+        this.collection.dingTalkMessageSeq(meta.conversationId,meta.messageId) !== row.seq) ||
       db
         .prepare('SELECT 1 FROM assessment_result WHERE input=? AND effective=1 AND policy<>?')
         .get(String(row.id), assessmentPolicyVersion)
@@ -172,7 +179,7 @@ export class MessageAssessmentConsumer {
     const placed = this.store.get(attribution(trigger.id))
     const matter =
       placed?.kind === 'matter' ? placed.workId : placed?.ticketId ? this.store.tickets.get(placed.ticketId)?.matterId : undefined
-    return owners.length === 1 && owners[0]?.target === matter
+    return matterId ? owners.some(row=>row.target===matterId) : owners.length === 1 && owners[0]?.target === matter
   }
   start() {
     this.stopped = false
@@ -195,6 +202,32 @@ export class MessageAssessmentConsumer {
       0,
     )
   }
+  private dependencies(ticket:Ticket, recheck=false){
+    const latest=ticket.assignments.at(-1)
+    const report=latest?.report ?? (recheck && latest?.state==='pending'?ticket.assignments.at(-2)?.report:undefined)
+    const grant=ticket.mandate.grant
+    if(!this.collection.completedDependencies || !ticket.matterId || ticket.ended || !grant || !report ||
+      !['waiting','blocked'].includes(report.state) || !this.authorized?.(ticket)) return []
+    return this.collection.completedDependencies(ticket.mandate.scope,report.summary,Date.parse(report.at))
+      .map(f=>({...f,id:key('jenkins',ticket.id,f.version),source:'jenkins',ticketId:ticket.id,matter:ticket.matterId!}))
+  }
+  async evidence(id: string) {
+    if(this.store.matterMode){
+      const row=this.store.db.prepare("SELECT value->>'$.dependency' ticket FROM matter_event WHERE id=?").get(id)
+      const ticket=row?.ticket && this.store.tickets.get(String(row.ticket))
+      if(ticket) return this.dependencies(ticket,true).find(f=>f.id===id)
+    }
+    const r = this.store.db.prepare(`SELECT i.*,r.value FROM assessment_result r JOIN assessment_input i ON r.input=i.id
+      WHERE r.id=? AND r.effective=1 AND r.policy=? AND i.status='done' AND i.historical=0`).get(id,assessmentPolicyVersion)
+    if (!r) return
+    const source = r.source as Access['source']
+    const access = await this.collection.assessmentAccess(source)
+    if (!access || scopeOf(access)!==r.scope) return
+    const m = await this.collection.normalizedAt(source,access,Number(r.seq))
+    if (!m || messageVersion(m)!==r.version) return
+    const f = JSON.parse(String(r.value))
+    return {id,source,text:messageText(m).slice(f.start,f.end),version:String(r.version),matter:f.target}
+  }
   async tick() {
     if (this.busy) return
     this.busy = true
@@ -204,7 +237,7 @@ export class MessageAssessmentConsumer {
           const access = await this.collection.assessmentAccess(source)
           if (!access) continue
           await this.reconcile(access)
-          if (!this.paused()) await this.evaluate(access)
+
         } catch (error) {
           this.store.db
             .prepare(
@@ -212,6 +245,12 @@ export class MessageAssessmentConsumer {
             )
             .run(source, this.now(), String(error).slice(0, 500))
         }
+      }
+      if (this.publish) {
+        if(this.store.matterMode)
+          for(const ticket of this.store.tickets.open()) for(const f of this.dependencies(ticket))
+            enqueueFact(this.store.db,f.matter,f.id,{version:f.version,dependency:ticket.id},this.now())
+        await this.publish()
       }
     } finally {
       this.busy = false
@@ -368,9 +407,13 @@ export class MessageAssessmentConsumer {
           policy: String(r.policy),
           effective: !!r.effective,
           supersedes: r.supersedes ? String(r.supersedes) : undefined,
-          fragment: JSON.parse(String(r.value)) as MessageAssessment['fragments'][number],
+          fragment: JSON.parse(String(r.value)) as Fragment,
         }))
-      return { ...row, message, text: messageText(message), results }
+      const delivery=this.publish?db.prepare(`SELECT d.request,d.attempt,d.queued,d.accepted,d.persisted,d.started,d.progress,d.ended,d.outcome,d.error,m.version
+        FROM main_member m JOIN main_delivery d USING(request) WHERE m.event=? ORDER BY d.rowid DESC LIMIT 1`).get(row.id):undefined
+      const operations=this.publish?db.prepare(`SELECT DISTINCT d.id,d.state,d.turn,d.reason FROM matter_dispatch d JOIN ticket t ON t.id=d.ticket
+        JOIN json_each(t.value,'$.brief.evidence') e JOIN assessment_result r ON e.value=r.id WHERE r.input=?`).all(row.id):[]
+      return { ...row, message, text: messageText(message), results, delivery,operations }
     })
     outcomes.ignore = (outcomes.ignore ?? 0) + (counts.ignore ?? 0)
     const metrics = {
@@ -395,12 +438,19 @@ export class MessageAssessmentConsumer {
   }
   async retry(id: string) {
     const row = this.store.db.prepare('SELECT source,scope,status,seq FROM assessment_input WHERE id=?').get(id)
-    if (!row || !['failed', 'defer'].includes(String(row.status))) return false
+    if (!row || !['failed', 'defer'].includes(String(row.status))&&!(row.status==='pending'&&this.publish&&this.store.db.prepare(
+      "SELECT d.error FROM main_delivery d JOIN main_member m USING(request) WHERE m.event=? ORDER BY d.rowid DESC LIMIT 1").get(id)?.error==='retry_limit'))return false
     const access = await this.collection.assessmentAccess(row.source as Access['source'])
     if (!access || scopeOf(access) !== row.scope) return false
     const message = await this.collection.normalizedAt(row.source as Access['source'], access, Number(row.seq))
     if (!message || (message.issues?.includes('conflict') && !message.attributionUncertain)) return false
-    this.store.db.prepare("UPDATE assessment_input SET status='pending',due=?,attempts=0 WHERE id=?").run(this.now(), id)
+    this.store.atomic(()=>{
+      this.store.db.prepare("UPDATE assessment_input SET status='pending',due=?,attempts=0 WHERE id=?").run(this.now(), id)
+      if(this.publish){
+        this.store.db.prepare("UPDATE change_event SET status='pending' WHERE id=? AND status='defer'").run(id)
+        this.store.db.prepare("UPDATE main_delivery SET error='manual_retry' WHERE request=(SELECT request FROM main_member WHERE event=? ORDER BY rowid DESC LIMIT 1)").run(id)
+      }
+    })
     this.hint()
     return true
   }
@@ -443,18 +493,18 @@ export class MessageAssessmentConsumer {
       .prepare('SELECT value,policy,supersedes FROM assessment_result WHERE input=? AND id=? AND effective=1')
       .get(inputId, resultId)
     if (!existing) return false
-    const fragment = JSON.parse(String(existing.value)) as MessageAssessment['fragments'][number]
+    const fragment = JSON.parse(String(existing.value)) as Fragment
     const memory = new MatterMemory(this.store)
     // Undo is another audited decision. Resolve the previous version server-side, never accept
     // a client-supplied destination as permission to revive a dismissed matter.
     const previous = undo && existing.policy === 'manual-correction-v1' && existing.supersedes
       ? db.prepare('SELECT value FROM assessment_result WHERE input=? AND id=? AND effective=0')
         .get(inputId, String(existing.supersedes)) : undefined
-    const restore = previous ? JSON.parse(String(previous.value)) as MessageAssessment['fragments'][number] : undefined
+    const restore = previous ? JSON.parse(String(previous.value)) as Fragment : undefined
     if (undo && !restore) return false
     if (restore) target = restore.target
     const desired = target ? memory.list().find(m => m.id === target) : undefined
-    const revive = !!restore && desired?.dismissed && !desired.ticketId && !desired.sources.length &&
+    const revive = !!restore && desired?.dismissed && !memory.hasTickets(desired.id) && !desired.sources.length &&
       desired.reason === '消息归属已人工订正'
     if (target && (!desired || (!revive && (desired.dismissed || !(await this.matters()).some(m=>m.id===target))))) return false
     const prior = fragment.target && memory.list(true).find((m) => m.id === fragment.target)
@@ -510,14 +560,14 @@ export class MessageAssessmentConsumer {
           WHERE r.effective=1 AND i.status<>'superseded' AND r.value ->> '$.target'=? ORDER BY i.seq DESC,r.at DESC LIMIT 1`,
           )
           .get(prior.id)
-        const summary = latest && (JSON.parse(String(latest.value)) as MessageAssessment['fragments'][number])
-        const untracked = !prior.ticketId && !remaining.length
+        const summary = latest && (JSON.parse(String(latest.value)) as Fragment)
+        const untracked = !memory.hasTickets(prior.id) && !remaining.length
         this.store.set(matterKey(prior.id), {
           ...prior,
           sources: remaining,
           entries,
           reason: '消息归属已人工订正',
-          ...(prior.ticketId
+          ...(memory.hasTickets(prior.id)
             ? {}
             : {
                 progress: summary?.progress ?? entries?.[0]?.versions[0].text ?? '消息归属已订正',
@@ -660,7 +710,7 @@ export class MessageAssessmentConsumer {
           const handledControl = !!db
             .prepare('SELECT 1 FROM assessment_admission WHERE scope=? AND ref=? AND control=1')
             .get(scope, m.ref.id)
-          const echo = handledControl || m.sentBy === 'superagent' || m.sentBy === 'tool' || !messageText(m).trim()
+          const echo = m.sentBy === 'superagent'
           db.prepare(
             'INSERT OR IGNORE INTO assessment_input(id,source,scope,seq,historical,ref,version,conversation,turn_id,added,status,due,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
           ).run(
@@ -668,20 +718,16 @@ export class MessageAssessmentConsumer {
             access.source,
             scope,
             m.seq,
-            +(m.occurredAt !== null && m.occurredAt < Number(prior.activated)),
+            +(!!m.historical||m.occurredAt !== null && m.occurredAt < Number(prior.activated)),
             m.ref.id,
             version,
             m.conversationId,
             m.turnId ?? null,
             m.observedAt,
-            conflict ? 'defer' : echo ? 'ignore' : 'pending',
-            this.now() + (m.replyTo || m.addressed || m.role === 'assistant' ? 0 : 15000),
+            echo ? 'ignore' : 'pending',
+            this.now(),
             conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
           )
-          if (!echo && !conflict)
-            db.prepare(
-              "UPDATE assessment_input SET status='pending',due=? WHERE scope=? AND conversation=? AND status='defer' AND reason IS NULL",
-            ).run(this.now(), scope, m.conversationId)
           db.prepare(
             "UPDATE assessment_input SET status='superseded' WHERE scope=? AND ref=? AND seq<? AND status NOT IN ('superseded')",
           ).run(scope, m.ref.id, m.seq)
@@ -695,473 +741,71 @@ export class MessageAssessmentConsumer {
       after = page.next
     }
   }
-  private async evaluate(access: Access) {
-    const db = this.store.db,
-      scope = scopeOf(access),
-      now = this.now()
-    const oldest = db
-      .prepare("SELECT conversation FROM assessment_input WHERE scope=? AND status='pending' AND due<=? ORDER BY seq LIMIT 1")
-      .get(scope, now)
-    if (!oldest) return
-    let rows = db
-      .prepare("SELECT * FROM assessment_input WHERE scope=? AND conversation=? AND status='pending' AND (attempts=0 OR due<=?) ORDER BY seq LIMIT 12")
-      .all(scope, String(oldest.conversation), now) as unknown as Input[]
-    const contextRows = db
-      .prepare(
-        "SELECT * FROM assessment_input WHERE scope=? AND conversation=? AND status NOT IN ('pending','superseded','running') ORDER BY seq DESC LIMIT 30",
-      )
-      .all(scope, String(oldest.conversation)) as unknown as Input[]
-    const availableRows = [...rows, ...contextRows]
-    const material = this.collection.normalizedAtMany
-      ? await this.collection.normalizedAtMany(
-          access.source,
-          access,
-          availableRows.map((r) => r.seq),
-        )
-      : new Map(
-          await Promise.all(
-            availableRows.map(async (r) => [r.seq, await this.collection.normalizedAt(access.source, access, r.seq)] as const),
-          ),
-        )
-    const load = (row: Input) => {
-      const message = material.get(row.seq)
-      if (!message) throw new Error('消息权限或版本失效')
-      return { id: row.id, message, text: messageText(message) }
-    }
-    const unavailable = rows.filter((row) => !material.has(row.seq))
-    for (const row of unavailable)
-      db.prepare(
-        "UPDATE assessment_input SET status='blocked',reason='来源权限或消息版本不可用' WHERE id=? AND status='pending'",
-      ).run(row.id)
-    rows = rows.filter((row) => material.has(row.seq))
-    if (!rows.length) return
-    const inputs = rows.map(load)
-    const recent = contextRows.filter((row) => material.has(row.seq)).map(load)
-    const history =
-      (await this.collection
-        .normalizedContext?.(access.source, access, String(oldest.conversation), rows[0]!.seq)
-        .catch(() => [])) ?? []
-    const quoteMessages: NormalizedMessage[] = []
-    const pendingQuotes = new Set(inputs.flatMap((i) => (i.message.replyTo ? [i.message.replyTo.id] : [])))
-    for (let depth = 0; depth < 3 && pendingQuotes.size; depth++) {
-      const requested = [...pendingQuotes].slice(0, 12)
-      pendingQuotes.clear()
-      const seqs = requested.flatMap((ref) =>
-        db
-          .prepare('SELECT seq FROM collection_record WHERE source=? AND id=? AND seq<=? ORDER BY seq DESC LIMIT 10')
-          .all(access.source, ref, access.waterline)
-          .map((row) => Number(row.seq)),
-      )
-      const linked = this.collection.normalizedAtMany
-        ? await this.collection.normalizedAtMany(access.source, access, seqs)
-        : new Map<number, NormalizedMessage>()
-      for (const ref of requested) {
-        const quote = [...linked.values()]
-          .filter((m) => m.ref.id === ref && m.ref.connection === access.connection)
-          .sort((a, b) => b.seq - a.seq)[0]
-        if (
-          !quote ||
-          quoteMessages.some((m) => m.ref.id === quote.ref.id) ||
-          inputs.some((i) => i.message.ref.id === quote.ref.id)
-        )
-          continue
-        quoteMessages.push(quote)
-        if (quote.replyTo) pendingQuotes.add(quote.replyTo.id)
-      }
-    }
-    const contextual = [...quoteMessages, ...recent.map((r) => r.message), ...history]
-    const seen = new Set<number>()
-    const context = contextual
-      .filter((m) => {
-        if (seen.has(m.seq) || inputs.some((i) => i.message.seq === m.seq)) return false
-        seen.add(m.seq)
-        return true
-      })
-      .slice(0, 30)
-      .map((m) => ({ id: key(scope, m.ref.id, String(m.seq)), message: m, text: messageText(m) }))
-    const memory = new MatterMemory(this.store)
-    const liveScopes = new Set<string>()
-    const visibleGroups = new Map<string, Set<string>>()
-    for (const source of ['dingtalk', 'codex'] as const) {
-      const current = await this.collection.assessmentAccess(source)
-      if (current) {
-        liveScopes.add(scopeOf(current))
-        visibleGroups.set(scopeOf(current), new Set(await this.visibleConversations(current)))
-      }
-    }
-    const admitted = db
-      .prepare(
-        `SELECT DISTINCT i.scope,i.source,i.conversation, r.value ->> '$.target' AS target
-      FROM assessment_result r JOIN assessment_input i ON i.id=r.input
-      WHERE r.effective=1 AND r.value ->> '$.target' IS NOT NULL`,
-      )
-      .all()
-    const blockedTargets = new Set(
-      admitted
-        .filter((row) => !visibleGroups.get(String(row.scope))?.has(String(row.conversation)))
-        .map((row) => String(row.target)),
-    )
-    const visible = new Set(
-      admitted
-        .filter((row) => liveScopes.has(String(row.scope)) && !blockedTargets.has(String(row.target)))
-        .map((row) => String(row.target)),
-    )
-    const authorizedTickets = this.store.tickets.list().filter((ticket) => !this.authorized || this.authorized(ticket))
-    const bound =
-      access.source === 'codex' &&
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_ticket_binding'").get()
-        ? new Set(
-            authorizedTickets
-              .filter((ticket) => {
-                const binding = db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(ticket.id)
-                if (!binding) return false
-                const parsed = JSON.parse(String(binding.value))
-                return (
-                  parsed.threadId === String(oldest.conversation) &&
-                  inputs.some((item) => item.message.workspace === parsed.workspace)
-                )
-              })
-              .map((ticket) => ticket.matterId),
-          )
-        : new Set<string | undefined>()
-    const sameConversation = (m: import('./matter-memory.ts').Matter) =>
-      m.sources.some((ref) =>
-        access.source === 'codex'
-          ? ref.source === 'Codex' && ref.group === String(oldest.conversation)
-          : ref.source === 'DingTalk' && ref.group === String(oldest.conversation),
-      ) || bound.has(m.id)
-    const candidates = memory
-      .list()
-      .filter(
-        (m) =>
-          !m.dismissed &&
-          !blockedTargets.has(m.id) &&
-          !this.store.tickets
-            .list()
-            .some((ticket) => ticket.matterId === m.id && !authorizedTickets.some((t) => t.id === ticket.id)) &&
-          (visible.has(m.id) ||
-            sameConversation(m) ||
-            (access.source === 'codex' &&
-              this.store.get(workChats(m.id))?.some((chat) => chat.threadId === String(oldest.conversation)))),
-      )
-      .sort((a, b) => Number(sameConversation(b)) - Number(sameConversation(a)) || b.at.localeCompare(a.at))
-      .slice(0, 100)
-    const versions = new Map(candidates.map((m) => [m.id, JSON.stringify(m)]))
 
-    const previousResults = rows.flatMap((row) =>
-      db
-        .prepare('SELECT id FROM assessment_result WHERE input=? AND effective=1 ORDER BY id')
-        .all(row.id)
-        .map((r) => String(r.id)),
-    )
-    const batch = key(assessmentPolicyVersion, ...rows.map((r) => r.id), ...previousResults)
-    db.prepare(
-      "UPDATE assessment_input SET status='running',lease_until=?,submitted=1,calls=calls+(id=?) WHERE id IN (" +
-        rows.map(() => '?').join(',') +
-        ')',
-    ).run(now + 150000, rows[0]!.id, ...rows.map((r) => r.id))
-    try {
-      const result = MessageAssessmentResult.parse(
-        await this.judge({
-          policy: assessmentPolicyVersion,
-          inputs,
-          context: context.map((item) => ({ ...item, text: item.text.slice(0, 2000), message: { ...item.message, parts: [] } })),
-          candidates: candidates.map((m) => ({
-            id: m.id,
-            title: m.title,
-            progress: m.progress,
-            next: m.next,
-            action: m.action,
-            references: m.sources.map(({ source, group, reference, at }) => ({ source, group, reference, at })),
-          })),
-        }),
-      )
-      const current = await this.collection.assessmentAccess(access.source)
-      if (!current || scopeOf(current) !== scope || this.paused()) throw new Error('评估授权已变化')
-      await this.reconcile(current)
-      const cited = [...inputs, ...context.filter((item) => result.fragments.some((f) => f.references.includes(item.id)))]
-      const verified = this.collection.normalizedAtMany
-        ? await this.collection.normalizedAtMany(
-            current.source,
-            current,
-            cited.map((item) => item.message.seq),
-          )
-        : new Map(
-            await Promise.all(
-              cited.map(
-                async (item) =>
-                  [item.message.seq, await this.collection.normalizedAt(current.source, current, item.message.seq)] as const,
-              ),
-            ),
-          )
-      if (
-        cited.some(
-          (item) =>
-            !verified.get(item.message.seq) || messageVersion(verified.get(item.message.seq)!) !== messageVersion(item.message),
-        )
-      )
-        throw new Error('消息或引用权限已变化')
-      const currentScopes = new Set<string>()
-      for (const source of ['dingtalk', 'codex'] as const) {
-        const next = await this.collection.assessmentAccess(source)
-        if (next) currentScopes.add(scopeOf(next))
-      }
-      if ([...liveScopes].some((scope) => !currentScopes.has(scope))) throw new Error('候选事项来源授权已变化')
-      for (const candidate of candidates) {
-        if (
-          result.fragments.some((f) => f.target === candidate.id && f.outcome === 'existing') &&
-          JSON.stringify(memory.list().find((m) => m.id === candidate.id)) !== versions.get(candidate.id)
-        )
-          throw new Error('目标事项评估期间有变化')
-      }
-      for (const item of context) {
-        if (!result.fragments.some((f) => f.references.includes(item.id))) continue
-        if (
-          db
-            .prepare('SELECT 1 FROM assessment_input WHERE scope=? AND ref=? AND seq>?')
-            .get(scope, item.message.ref.id, item.message.seq)
-        )
-          throw new Error('引用消息评估期间有变化')
-      }
-      const available = new Set([...inputs, ...context].map((m) => m.id))
-      const targets = new Map<string, string>()
-      for (const input of inputs) {
-        const fragments = result.fragments.filter((f) => f.input === input.id).sort((a, b) => a.start - b.start)
-        if (
-          !fragments.length ||
-          input.text.slice(0, fragments[0]!.start).trim() ||
-          input.text.slice(fragments.at(-1)!.end).trim() ||
-          fragments.some(
-            (f, i) =>
-              f.end > input.text.length ||
-              f.end <= f.start ||
-              (i > 0 && (fragments[i - 1]!.end > f.start || input.text.slice(fragments[i - 1]!.end, f.start).trim())) ||
-              f.references.some((r) => !available.has(r)) ||
-              (f.outcome === 'existing' && !candidates.some((m) => m.id === f.target)) ||
-              (f.action &&
-                f.action !== 'none' &&
-                (!f.next || !f.commitment || !input.text.slice(f.start, f.end).includes(f.commitment))) ||
-              (f.outcome === 'new' && (!f.target || !f.title || !f.progress)) ||
-              (f.outcome === 'defer' && !f.waitingFor),
-          )
-        )
-          throw new Error('无效评估结果')
-      }
-      if (result.fragments.some((f) => !inputs.some((i) => i.id === f.input))) throw new Error('未知输入')
-      this.store.atomic(() => {
-        for (const input of inputs) {
-          if (db.prepare('SELECT status FROM assessment_input WHERE id=?').get(input.id)?.status !== 'running') continue
-          const fragments = result.fragments.filter((f) => f.input === input.id)
-          const existing = db
-            .prepare('SELECT id,value FROM assessment_result WHERE input=? AND effective=1')
-            .all(input.id)
-            .map((r) => ({ id: String(r.id), fragment: JSON.parse(String(r.value)) as MessageAssessment['fragments'][number] }))
-          // Coverage has already been validated. One deferred range may split into several results,
-          // and several deferred ranges may become one. Retire the whole old pending set atomically.
-          for (const old of existing)
-            if (old.fragment.outcome === 'defer') db.prepare('UPDATE assessment_result SET effective=0 WHERE id=?').run(old.id)
-          let assigned: string | undefined
-          for (const original of fragments) {
-            const keys = stableObjectKeys(input.text.slice(original.start, original.end))
-            let fragment = {
-              ...original,
-              objectConflict: false,
-              objectKeys: [...new Set([...keys, ...(original.objectKeys ?? []).filter((value) => keys.includes(value))])],
-            }
-            if (fragment.outcome === 'new' && fragment.objectKeys.length) {
-              const claims = db
-                .prepare(
-                  `SELECT i.scope,i.conversation,r.value ->> '$.target' target FROM assessment_result r JOIN assessment_input i ON i.id=r.input
-                WHERE r.effective=1 AND i.status<>'superseded' AND r.value ->> '$.outcome' IN ('new','existing')
-                AND EXISTS(SELECT 1 FROM json_each(r.value,'$.objectKeys') WHERE value IN (SELECT value FROM json_each(?)))`,
-                )
-                .all(JSON.stringify(fragment.objectKeys))
-              const competing = claims.filter(
-                (row) =>
-                  visibleGroups.get(String(row.scope))?.has(String(row.conversation)) &&
-                  row.target !== targets.get(fragment.target!),
-              )
-              if (competing.length)
-                fragment = {
-                  ...fragment,
-                  objectConflict: true,
-                  outcome: 'defer',
-                  target: undefined,
-                  reason: '明确业务对象已有归属，需要核对',
-                  waitingFor: '核对已关联对象的事项',
-                }
-            }
-            const previous =
-              existing.find((r) => r.fragment.start === fragment.start && r.fragment.end === fragment.end) ??
-              existing.find(
-                (r) => r.fragment.outcome === 'defer' && r.fragment.start < fragment.end && r.fragment.end > fragment.start,
-              )
-            if (previous && previous.fragment.outcome !== 'defer') {
-              if (previous.fragment.outcome === 'new' || previous.fragment.outcome === 'existing')
-                assigned = previous.fragment.target
-              continue
-            }
-            if (
-              existing.some(
-                (r) => r.fragment.outcome !== 'defer' && r.fragment.start < fragment.end && r.fragment.end > fragment.start,
-              )
-            )
-              throw new Error('重评不能覆盖已确定片段')
-            const id = key(batch, input.id, String(fragment.start))
-            const outcome = fragment.outcome === 'new' && targets.has(fragment.target!) ? 'existing' : fragment.outcome
-            let target = outcome === 'defer' || outcome === 'ignore' ? undefined : fragment.target
-            if (fragment.outcome === 'new' || fragment.outcome === 'existing') {
-              const prior = memory.list().find((m) => m.id === (fragment.outcome === 'new' ? targets.get(target!) : target))
-              if (fragment.outcome === 'existing' && !prior) throw new Error('事项已变化')
-              const m = input.message
-              memory.observe(id, {
-                source: access.source === 'codex' ? 'Codex' : 'DingTalk',
-                reference: m.nativeId ?? m.ref.id,
-                group: m.conversationId,
-                at: new Date(m.occurredAt ?? m.observedAt).toISOString(),
-                content: input.text.slice(fragment.start, fragment.end),
-                sender: m.sender.id,
-              })
-              const reliableAuthor =
-                !m.attributionUncertain && m.role !== 'assistant' && !rows.find((row) => row.id === input.id)?.historical
-              const planned =
-                reliableAuthor && fragment.action && fragment.action !== 'none' && fragment.next && fragment.commitment
-                  ? ({ next: fragment.next, action: fragment.action, tracking: undefined } as const)
-                  : ({
-                      next: prior?.next ?? '',
-                      action: prior?.action ?? 'none',
-                      tracking: prior?.tracking ?? (!prior ? 'record' : undefined),
-                    } as const)
-              const actual = memory.save({
-                id: prior?.id,
-                evidence_id: id,
-                title: prior?.title ?? fragment.title!,
-                background: prior?.background ?? '',
-                progress: fragment.progress ?? prior?.progress ?? input.text.slice(fragment.start, fragment.end).slice(0, 500),
-                ...planned,
-                reason: fragment.reason.slice(0, 350),
-                entry_changes:
-                  fragment.fact || fragment.progress
-                    ? [
-                        {
-                          op: 'add',
-                          type: reliableAuthor
-                            ? (fragment.factType ?? 'fact')
-                            : fragment.factType === 'hypothesis'
-                              ? 'hypothesis'
-                              : 'fact',
-                          text: (fragment.fact ?? fragment.progress)!,
-                        },
-                      ]
-                    : undefined,
-              })
-              if (fragment.outcome === 'new') targets.set(target!, actual)
-              target = actual
-              if (m.ref.source === 'codex' && m.workspace) {
-                const chats = this.store.get(workChats(actual)) ?? []
-                if (!chats.some((chat) => chat.threadId === m.conversationId && chat.workspace === m.workspace))
-                  this.store.set(workChats(actual), [
-                    ...chats,
-                    {
-                      threadId: m.conversationId,
-                      workspace: m.workspace,
-                      by: 'judgment',
-                      at: new Date(m.occurredAt ?? m.observedAt).toISOString(),
-                    },
-                  ])
-              }
-              assigned = actual
-            }
-            db.prepare('INSERT INTO assessment_result(id,input,batch,at,policy,value,supersedes) VALUES(?,?,?,?,?,?,?)').run(
-              id,
-              input.id,
-              batch,
-              this.now(),
-              assessmentPolicyVersion,
-              JSON.stringify({ ...fragment, outcome, target }),
-              previous?.id ?? null,
-            )
-          }
-          if (
-            this.receive &&
-            input.message.ref.source === 'dingtalk' &&
-            assigned &&
-            fragments.length === 1 &&
-            input.message.nativeId &&
-            input.message.sender.id &&
-            !input.message.partial &&
-            input.text.length <= 4000
-          ) {
-            const m = input.message
-            const receipt = db
-              .prepare('SELECT digest,value,control FROM assessment_admission WHERE scope=? AND ref=?')
-              .get(scope, m.ref.id)
-            let metadata = receipt && (JSON.parse(String(receipt.value)) as Omit<DingTalkMessage, 'text'>)
-            if (!metadata && fragments[0]?.outcome === 'existing' && !rows.find((row) => row.id === input.id)?.historical) {
-              const ding = this.collection.dingTalkAccess()
-              const raw = ding && this.collection.readDingTalkLatest(ding, m.conversationId, m.nativeId!)
-              if (
-                raw &&
-                !raw.partial &&
-                raw.detail?.sender === m.sender.id &&
-                raw.text?.trim() === input.text.trim() &&
-                m.occurredAt !== null
-              ) {
-                metadata = {
-                  conversationId: m.conversationId,
-                  messageId: m.nativeId!,
-                  senderId: m.sender.id!,
-                  human: true,
-                  at: new Date(m.occurredAt).toISOString(),
-                  replyToMessageId: typeof raw.detail?.quote === 'string' ? raw.detail.quote : undefined,
-                }
-              }
-            }
-            if (
-              !receipt?.control &&
-              metadata &&
-              metadata.senderId === m.sender.id &&
-              (!receipt || receipt.digest === createHash('sha256').update(input.text.trim()).digest('hex')) &&
-              !rows.find((row) => row.id === input.id)?.historical
-            ) {
-              const triggerId = key('dingtalk', m.conversationId, m.nativeId!)
-              const quoted =
-                metadata.replyToMessageId &&
-                this.store.get(attribution(key('dingtalk', m.conversationId, metadata.replyToMessageId)))
-              const quotedTicket = quoted && quoted.ticketId && this.store.tickets.get(quoted.ticketId)
-              if (quotedTicket && quotedTicket.matterId === assigned)
-                this.store.set(attribution(triggerId), {
-                  workId: quotedTicket.id,
-                  ticketId: quotedTicket.id,
-                  kind: 'ticket',
-                  via: 'quote',
-                  at: new Date(now).toISOString(),
-                })
-              else
-                this.store.set(attribution(triggerId), {
-                  workId: assigned,
-                  kind: 'matter',
-                  via: 'judgment',
-                  at: new Date(now).toISOString(),
-                })
-              this.receive({ ...metadata, text: input.text })
-            }
-          }
-          const deferred = db
-            .prepare("SELECT 1 FROM assessment_result WHERE input=? AND effective=1 AND value ->> '$.outcome'='defer'")
-            .get(input.id)
-          db.prepare('UPDATE assessment_input SET status=?,reason=NULL,lease_until=NULL WHERE id=?').run(
-            deferred ? 'defer' : 'done',
-            input.id,
-          )
-          if (access.source === 'codex') this.store.afterCommit(() => this.onCodexAssessment?.(input.message.conversationId))
-        }
-      })
-    } catch (error) {
-      for (const row of rows)
-        db.prepare(
-          "UPDATE assessment_input SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END, attempts=attempts+1,due=?,reason=?,lease_until=NULL WHERE id=? AND status='running'",
-        ).run(this.now() + 60000, String(error).slice(0, 500), row.id)
-    }
+  private scopes=new Set<string>()
+  permitsScope(scope:string){return scope===this.nativeScope?.()||this.scopes.has(scope)}
+  inaccessible(){
+    const rows=this.store.db.prepare(`SELECT DISTINCT i.scope,r.value->>'$.target' target FROM assessment_input i
+      JOIN assessment_result r ON r.input=i.id WHERE r.effective=1 AND r.value->>'$.target' IS NOT NULL UNION SELECT i.scope,c.matter FROM matter_citation c JOIN assessment_input i ON i.id=c.input`).all()
+    return new Set(rows.filter(r=>!this.permitsScope(String(r.scope))).map(r=>String(r.target)))
   }
+  async fingerprint(){
+    const scopes=await Promise.all((['dingtalk','codex'] as const).map(async source=>{
+      const access=await this.collection.assessmentAccess(source)
+      if(!access&&this.collection.requiresPrincipal?.(source))throw Error('Source principal not verified')
+      return access?scopeOf(access):'disabled'
+    }))
+    this.scopes=new Set(scopes)
+    return key(...scopes)
+  }
+  publish?:()=>Promise<void>
+  /** A single visibility check and local projection per source and page. Never used for execution authorization. */
+  async page(ids:string[]){
+    const result=new Map<string,NonNullable<Awaited<ReturnType<MessageAssessmentConsumer['read']>>>>()
+    const rows=this.store.db.prepare("SELECT * FROM assessment_input WHERE id IN (SELECT value FROM json_each(?)) AND status!='superseded'").all(JSON.stringify(ids))
+    for(const row of rows.filter(r=>r.source==='superagent')){
+      const input=await this.read(String(row.id))
+      if(input)result.set(String(row.id),input)
+    }
+    for(const name of ['dingtalk','codex'] as const){
+      const selected=rows.filter(r=>r.source===name)
+      if(!selected.length)continue
+      const access=await this.collection.assessmentAccess(name)
+      if(!access)continue
+      const allowed=selected.filter(r=>r.scope===scopeOf(access))
+      const seqs=allowed.map(r=>Number(r.seq))
+      const messages=this.collection.normalizedAtMany?
+        await this.collection.normalizedAtMany(name,access,seqs):
+        new Map(await Promise.all(seqs.map(async n=>[n,await this.collection.normalizedAt(name,access,n)] as const)))
+      for(const row of allowed){
+        const m=messages.get(Number(row.seq))
+        if(m&&messageVersion(m)===row.version)result.set(String(row.id),{m,row,text:messageText(m)})
+      }
+    }
+    return result
+  }
+  async read(id:string,image=false):Promise<{m:NormalizedMessage;text:string;row:Record<string,import('node:sqlite').SQLOutputValue>;reading?:ImageReading}|undefined>{
+    const row=this.store.db.prepare("SELECT * FROM assessment_input WHERE id=? AND status!='superseded'").get(id)
+    if(!row) return
+    if(row.source==='superagent'){
+      if(row.scope!==this.nativeScope?.())return
+      const n=this.store.db.prepare('SELECT * FROM main_message WHERE id=? AND version=?').get(id,row.version!)
+      if(!n)return
+      return {row,text:String(n.text),m:JSON.parse(String(n.value))}
+    }
+    const source=row.source as Access['source']
+    const access=await this.collection.assessmentAccess(source)
+    if(!access || scopeOf(access)!==row.scope) return
+    const m=await this.collection.normalizedAt(source,access,Number(row.seq))
+    if(!m || messageVersion(m)!==row.version) return
+    const text=messageText(m)
+    const reading=image && this.readImage && source==='dingtalk' && m.nativeId && m.sender.id && (m.parts.some(p=>p.type==='image')||imageMarker(text))
+      ? await this.readImage({conversationId:m.conversationId,messageId:m.nativeId,senderId:m.sender.id},key(String(row.scope),String(m.seq))) : undefined
+    if(reading){
+      const check=await this.read(id,false)
+      if(!check||check.row.version!==row.version)return
+    }
+    return {m,text,row,reading}
+  }
+  nativeScope?:()=>string
 }

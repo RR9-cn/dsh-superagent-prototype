@@ -59,7 +59,7 @@ it('uses one message center, drills down by target across sources and opens corr
     metrics: { calls: 1, submissions: 1, corrected: 0, conflicts: 0, oldestDeferred: undefined, callsPerHundred: 100, meanDelayMs: 15000 },
     counts: { done: 1 }, outcomes: { new: 1 }, oldestPending: undefined, lastSuccess: at, next: undefined,
     matters: 1, items: [{
-      id: 'input', seq: 1, source: 'codex', scope: 'local', conversation: 'thread', added: at,
+      id: 'input', seq: 1, source: 'codex', scope: 'local',delivery:{request:'candidate-42',attempt:1,progress:at},operations:[{id:'dispatch-42',state:'unknown'}], conversation: 'thread', added: at,
       status: 'done', attempts: 0, due: at, text: '手机只看主会话',
       message: { kind: 'message', ref: { source: 'codex', connection: 'local', id: 'source' }, seq: 1, self: true,
         occurredAt: at, observedAt: at, partial: false, conversationId: 'thread', sender: { type: 'person' },
@@ -74,6 +74,8 @@ it('uses one message center, drills down by target across sources and opens corr
   expect(all('.dt-message-pages .dt-subtab').map(el => el.textContent)).toEqual(['消息', '事项', '来源', '评估', '执行'])
   expect(all('#dt-tab-collection')).toHaveLength(0)
   expect(text()).toContain('明确展示范围')
+  expect(text()).toContain('candidate-42')
+  expect(text()).toContain('dispatch-42')
   expect(server.requests.filter(r => r.path.startsWith('messages?'))).toHaveLength(0)
   await click('订正归属')
   expect(all('[role=dialog]')).toHaveLength(1)

@@ -1,6 +1,6 @@
 Workers can use lark-cli when Feishu is configured to retrieve ticket-relevant context beyond subscribed messages.
 Subscription controls push delivery, not CLI read access.
-The orchestrator uses orchestrator_eval_read for proactive assessment.
+The orchestrator reads matters and their evidence for context.
 It leaves other context reads and local downloads to workers, routes tickets and sends brief reports through orchestrator_reply.
 Do not alter remote state, authorization, or configuration while reading.
 Feishu uses --as bot; unavailable content does not authorize switching to the user's identity.

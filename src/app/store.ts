@@ -1,3 +1,4 @@
+import { enqueueFact } from '../core/matter-decisions.ts'
 import type { Matter } from './matter-memory.ts'
 import { checkMatterDatabase, createMatterDatabase } from './matter-schema.ts'
 import { retiredSource } from '../sources/kind.ts'
@@ -203,20 +204,6 @@ export class Store implements Repositories {
     if (name.startsWith('matter:') || name.startsWith('attribution:') || name.startsWith('work-followup:') || name === KV.settings.revision) this.workChanged()
   }
   private table(name: string) { return this.matterMode && name.startsWith('matter:') ? 'matter' : 'kv' }
-  private selected?: string
-  withMatter<T>(id: string | undefined, run: () => T): T {
-    const prior = this.selected
-    try { this.selected = id; return run() } finally { this.selected = prior }
-  }
-  prepareMatter(ticket: Ticket) {
-    const id = this.selected ?? key('matter', ticket.origin?.triggerId ?? ticket.decisionId)
-    const row = this.db.prepare('SELECT value FROM matter WHERE id=?').get(id)
-    if (this.selected && (!row || JSON.parse(String(row.value)).closed)) throw new Error('Matter is no longer open')
-    if (!row) this.db.prepare('INSERT INTO matter(key,value) VALUES (?,?)').run('matter:'+id,JSON.stringify({
-      id,title:ticket.title,at:ticket.createdAt,progress:ticket.title,next:'',action:'wait',reason:'',background:'',sources:[]
-    }))
-    return id
-  }
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
     const row = this.db.prepare(`SELECT value FROM ${this.table(name)} WHERE key=?`).get(name)
@@ -268,7 +255,17 @@ export class Store implements Repositories {
       this.indexThreads(trigger)
     }),
     disposition: (id: string): TriggerDisposition | undefined => { const row = this.db.prepare('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)); this.workChanged() },
+    saveDisposition: (id: string, value: TriggerDisposition): void => this.atomic(()=>{
+      this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value))
+      if(this.matterMode)for(const h of value.handbacks??[]){
+        const t=this.tickets.get(h.ticketId)
+        if(!t?.matterId)continue
+        const version=key(id,h.ticketId,h.at,h.reason)
+        enqueueFact(this.db,t.matterId,version,{kind:'handback',matter:t.matterId,ticket:t.id,assignment:t.assignments.at(-1)?.id,
+          version,evidence:id,reason:h.reason,at:h.at},Date.parse(h.at))
+      }
+      this.workChanged()
+    }),
   }
   readonly threads = {
     get: (keyValue: string): Thread | undefined => { const row = this.db.prepare('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
@@ -301,50 +298,71 @@ export class Store implements Repositories {
     const report=assignment?.report
     const source=key('ticket',ticket.id,assignment?.id??'')
     const record=this.db.prepare('INSERT OR IGNORE INTO matter_evidence VALUES (?,?,?,?,?)')
-    if(report) record.run(owner,source,key(JSON.stringify(report)),report.state,report.at)
-    if(ticket.ended) record.run(owner,source,key(JSON.stringify(ticket.ended)),ticket.ended.outcome,ticket.ended.at)
-    // ticketId is only the primary open ticket hint for intake. Ownership lives on each ticket.
-    const hint=this.db.prepare('SELECT id FROM ticket WHERE matter=? AND open=1 ORDER BY rowid DESC LIMIT 1').get(owner)?.id
-    const ticketId=typeof hint==='string'?hint:undefined
-    if (ticketId!==matter.ticketId) this.set(name,{...matter,ticketId,
-      ...(ticketId ? {} : {action:'wait' as const,reason:'工单已结束，事项目标待核对'})})
+    for(const result of [report,ticket.ended]) {
+      if(!result) continue
+      const version=key(JSON.stringify(result))
+      const status='state' in result ? result.state : result.outcome
+      if(!record.run(owner,source,version,status,result.at).changes)continue
+      const operation=this.db.prepare("SELECT id,state,turn FROM matter_dispatch WHERE ticket=? AND assignment=? AND state<>'queued' ORDER BY rowid DESC LIMIT 1").get(ticket.id,assignment?.id??'')
+      const question=ticket.attention
+      if(status==='progress'&&!question&&!report?.answers?.length)continue
+      enqueueFact(this.db,owner,key(source,version),{kind:question?'attention':'report',matter:owner,ticket:ticket.id,
+        assignment:assignment?.id,operation:operation?.id,native:operation?.turn,delivery:operation?.state,
+        question,result,at:result.at,version,evidence:ticket.brief?.evidence},Date.parse(result.at))
+    }
+    if(ticket.ended) {
+      this.db.prepare("UPDATE matter_dispatch SET state='cancelled' WHERE ticket=? AND state IN ('pending','queued')").run(ticket.id)
+      this.db.prepare("UPDATE matter_event SET due=? WHERE matter=? AND handled IS NULL AND due=?")
+        .run(Date.parse(ticket.ended.at),owner,Number.MAX_SAFE_INTEGER)
+    }
+  }
+  private projectTicket(ticket:Ticket):Ticket {
+    const target=ticket.assignments?.at(-1)?.target
+    if(!target)return ticket
+    const {provider,...route}=target
+    if(provider==='codex')return {...ticket,executionTarget:provider,codexTarget:route}
+    return ticket
   }
   readonly tickets = {
-    get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
+    get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? this.projectTicket(JSON.parse(String(row.value)) as Ticket) : undefined },
     save: (ticket: Ticket): void => this.atomic(() => {
-      if (this.matterMode && !ticket.matterId) ticket.matterId = this.prepareMatter(ticket)
+      if (this.matterMode && !ticket.matterId) throw new Error('Missing matter owner')
+      if(this.matterMode && ticket.assignments.at(-1)?.target){
+        const {executionTarget,codexTarget,...neutral}=ticket
+        ticket=neutral
+      }
       this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket))
       if (this.matterMode && ticket.matterId) this.recordTicketEvidence(ticket,ticket.matterId)
       const assignment = ticket.assignments.at(-1)
       if (this.matterMode && assignment && ticket.matterId) {
-        this.db.prepare(`INSERT INTO matter_action VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state`)
+        for(const assignment of ticket.assignments) this.db.prepare(`INSERT INTO matter_action VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state`)
           .run(key(ticket.id,assignment.id),ticket.matterId,ticket.id,assignment.id,assignment.state,ticket.updatedAt)
       }
       this.workChanged()
     }),
     /** Newest first. */
-    list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
+    list: (): Ticket[] => this.values<Ticket>('SELECT value FROM ticket ORDER BY rowid DESC').map(t=>this.projectTicket(t)),
     recentCompleted: (limit: number): Ticket[] => this.db.prepare(
       `SELECT value FROM ticket WHERE open IS NULL AND value ->> '$.ended.outcome' IN ('completed', 'merged')
        ORDER BY value ->> '$.ended.at' DESC, rowid DESC LIMIT ?`,
-    ).all(limit).map(row => JSON.parse(String(row.value)) as Ticket),
+    ).all(limit).map(row => this.projectTicket(JSON.parse(String(row.value)) as Ticket)),
     completedDingTalkCodex: (conversation: string, requester: string, ticketId?: string): Ticket[] => this.db.prepare(
       `SELECT t.value FROM ticket t
        JOIN trigger origin ON origin.id = t.value ->> '$.origin.triggerId'
        JOIN codex_ticket_binding b ON b.ticket = t.id
        WHERE t.open IS NULL AND t.value ->> '$.ended.by' = 'executor' AND t.value ->> '$.ended.outcome' = 'completed'
-         AND t.value ->> '$.executionTarget' = 'codex' AND origin.value ->> '$.source' = 'dingtalk'
+         AND t.value ->> '$.assignments[#-1].target.provider' = 'codex' AND origin.value ->> '$.source' = 'dingtalk'
          AND origin.value ->> '$.meta.conversationId' = ? AND origin.value ->> '$.actor.id' = ?
          AND t.value ->> '$.mandate.actor.id' = origin.value ->> '$.actor.id'
-         AND b.value ->> '$.workspace' = t.value ->> '$.codexTarget.workspace'
+         AND b.value ->> '$.workspace' = t.value ->> '$.assignments[#-1].target.workspace'
          AND b.value ->> '$.state' = 'completed' AND length(b.value ->> '$.threadId') > 0
          AND (? IS NULL OR t.id = ?)
        ORDER BY t.value ->> '$.ended.at' DESC, t.rowid DESC LIMIT 8`,
-    ).all(conversation, requester, ticketId ?? null, ticketId ?? null).map(row => JSON.parse(String(row.value)) as Ticket),
+    ).all(conversation, requester, ticketId ?? null, ticketId ?? null).map(row => this.projectTicket(JSON.parse(String(row.value)) as Ticket)),
     /** Newest first. */
-    open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
+    open: (): Ticket[] => this.values<Ticket>('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC').map(t=>this.projectTicket(t)),
     /** Newest first. */
-    active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
+    active: (): Ticket[] => this.values<Ticket>('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC').map(t=>this.projectTicket(t)),
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },

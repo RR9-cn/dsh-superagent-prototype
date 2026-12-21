@@ -9,7 +9,8 @@ export interface EngineOptions {
   policy: () => Policy
   /** Decides whether a Source listens to a trigger; one it does not listen to is stored with a `filtered` disposition. */
   scope: SourceScope
-  assessor: Assessor
+  assessor?: Assessor
+  command?: (ticket:Ticket,kind:'answer'|'retry'|'note',answerTo?:string)=>void
   executor: Executor
   outbox: Outbox
   /** Whether to assess an incoming message that has no worker deciding it. Explicit replays are separate. */

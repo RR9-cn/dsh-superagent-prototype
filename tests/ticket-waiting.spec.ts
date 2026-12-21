@@ -6,7 +6,7 @@ import { Effects } from '../src/app/effects.ts'
 import { gmailDelivery } from '../src/app/gmail-delivery.ts'
 import { mateSnapshot } from '../src/app/mate.ts'
 import { Store } from '../src/app/store.ts'
-import { currentReminder, ticketReminders } from '../src/app/ticket-reminders.ts'
+import { ticketReminder, waitingKey } from '../src/app/ticket-reminders.ts'
 import { DEFAULT_WAIT_MS, currentWaiting, messagesSince, parseWaiting, ticketWaiting, waitLonger } from '../src/app/ticket-waiting.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -69,36 +69,6 @@ it('counts live and pulled messages in the original conversation since the wait 
   expect(messagesSince(store, 'other', at)).toEqual({ count: 0 })
 })
 
-it('turns an overdue wait into one reminder, shown as needing you on Mate, and again after waiting longer', async () => {
-  const ticket = waitingTicket()
-  waitingTicket('no-promise', {})
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const remind = vi.fn<(ticket: Ticket, key: string) => void>()
-  ticketReminders({ store, effects, paused: () => false, remind, now: () => clock })
-  effects.start()
-  await effects.idle()
-  expect(mateSnapshot(store, clock).tickets.find(item => item.id === ticket.id)).toMatchObject({ stage: 'idle',
-    waiting: { for: '李想', what: '导出样本', until, overdue: false, newMessages: 0 } })
-
-  clock = Date.parse(until)
-  await effects.idle()
-  expect(remind.mock.calls.map(([item]) => item.id)).toEqual(['ticket-1'])
-  expect(mateSnapshot(store, clock).tickets.find(item => item.id === ticket.id)?.waiting?.overdue).toBe(true)
-
-  // Without a promised time it looks again a day after the wait began.
-  clock = Date.parse(at) + DEFAULT_WAIT_MS
-  await effects.idle()
-  expect(remind.mock.calls.map(([item]) => item.id)).toEqual(['ticket-1', 'no-promise'])
-
-  store.atomic(() => { waitLonger(store, ticket, clock) })
-  expect(currentReminder(store, ticket)).toBeUndefined()
-  expect(mateSnapshot(store, clock).tickets.find(item => item.id === ticket.id)?.waiting?.overdue).toBe(false)
-  clock = Date.parse(until) + 2 * DEFAULT_WAIT_MS
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(3)
-  await effects.drain()
-})
-
 it('words the overdue reminder mail around the promise and new messages', async () => {
   writeFileSync(join(directory, 'gmail-delivery.json'), JSON.stringify({
     email: 'operator@example.com', dingTalkOwner: 'operator-open-id', clientId: 'id', clientSecret: 'secret', refreshToken: 'token',
@@ -109,7 +79,6 @@ it('words the overdue reminder mail around the promise and new messages', async 
   const effects = new Effects(store, new HealthBoard(), () => clock)
   const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
     lifetime: new AbortController().signal, request })
-  ticketReminders({ store, effects, paused: () => false, remind: ticket => deliver(ticket, 'reminder'), now: () => clock })
   const ticket = waitingTicket()
   store.triggers.save({ id: 'later', source: 'dingtalk', actor: { source: 'dingtalk', id: 'lixiang' }, threads: [], human: true,
     at: '2026-12-07T03:00:00.000Z', text: '晚点给', meta: { conversationId: 'chat' } })
@@ -117,6 +86,8 @@ it('words the overdue reminder mail around the promise and new messages', async 
   effects.start()
   await effects.idle()
   clock = Date.parse(until)
+  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:until})
+  deliver(ticket,'reminder')
   await effects.idle()
   const bodies = request.mock.calls.filter(([url]) => String(url).endsWith('/messages/send')).map(([, options]) => {
     const [, body = ''] = Buffer.from(JSON.parse(String(options?.body)).raw, 'base64url').toString().split('\r\n\r\n')

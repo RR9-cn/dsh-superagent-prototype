@@ -1,3 +1,5 @@
+import {scopeCurrent,holdDispatch} from './delivery-commands.ts'
+import { enqueueFact } from '../core/matter-decisions.ts'
 import { codexIdPattern } from './collection/codex-delegation.ts'
 import { CollectionCursorExpired } from './collection/read.ts'
 import type { Collection } from './collection/index.ts'
@@ -12,7 +14,7 @@ import { MESSAGE_RESULTS, THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api,
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
-import { policyVersion,settingsPolicy } from '../policy.ts'
+import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, key, type EngineForPeople, type Ticket, type Trigger } from '../core/index.ts'
@@ -42,7 +44,7 @@ import { followView } from './work-followup.ts'
 import { chatsOf, workDetail, workList } from './views/works.ts'
 import { messageList } from './views/messages.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
-import { holdStep, currentStep, workStep, initiative, announcedSteps } from './work-steps.ts'
+import { STEP_STALE_MS, holdStep, currentStep, workStep, initiative, announcedSteps } from './work-steps.ts'
 import type { EvalApi } from './evals/api.ts'
 
 export interface HttpHost {
@@ -80,6 +82,7 @@ export interface HttpHost {
   links(): LinkTarget
   ticketEnvironment(ticket: Ticket): Variable[]
   checkSetup(): void
+  approved?(ticket:string):void
   requestPass(): void
   models(): Promise<ModelCatalog>
 }
@@ -192,6 +195,20 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
+export function inaccessibleWorks(runtime: HttpHost, external = false) {
+  const { store, collection, machine } = runtime
+  const denied = new Set<string>()
+  if (!store.matterMode) return denied
+  const reader = collection && machine.collectionEnabled !== false ? collection : undefined
+  for(const id of reader?.assessment?.inaccessible?.()??[])denied.add(id)
+  if (external || reader) {
+    for (const matter of new MatterMemory(store).list(true)) {
+      if (matter.sources.some(s => s.source === 'DingTalk' && !reader?.canReadDingTalkConversation(s.group))) denied.add(matter.id)
+    }
+  }
+  return denied
+}
+
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -212,15 +229,7 @@ function routes(runtime: HttpHost): Routes {
     await service.run(mode, source)
     return service.view(source)
   }
-  const inaccessible = () => {
-    const denied = new Set<string>()
-    if (!store.matterMode) return denied
-    const policy = settingsPolicy(store.settings(),runtime.sources)
-    for (const ticket of store.tickets.list()) if(ticket.matterId && !policy.revalidate(ticket.mandate)) denied.add(ticket.matterId)
-    if(runtime.collection && runtime.machine.collectionEnabled!==false) for(const matter of new MatterMemory(store).list(true))
-      if(matter.sources.some(s=>s.source==='DingTalk' && !runtime.collection!.canReadDingTalkConversation(s.group))) denied.add(matter.id)
-    return denied
-  }
+  const inaccessible = () => inaccessibleWorks(runtime)
   const evals = () => { if (!runtime.evals) throw new RouteError(400, 'Replay evaluation needs direct Codex execution'); return runtime.evals }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
@@ -238,12 +247,15 @@ function routes(runtime: HttpHost): Routes {
       return {changed:true}
     },
     'POST mate/initiative': async ({body})=>{
-      const {level}=z.object({level:z.enum(['remind','ask','announce'])}).strict().parse(await body(512))
+      const {level}=z.object({level:z.enum(['remind','ask','announce','scope'])}).strict().parse(await body(512))
       if(!store.matterMode) throw new RouteError(400,'事项模式未开启')
       return store.atomic(()=>{
-        if((store.get(initiative)??'announce')!==level){
+        if((store.get(initiative)??'scope')!==level){
+          for(const row of store.db.prepare("SELECT id FROM matter_dispatch WHERE state IN ('pending','queued')").all())
+            holdDispatch(store,String(row.id),'主动程度已修改，需重新提议')
           for(const step of announcedSteps(store)) holdStep(store,step.workId,step.id,'主动程度已更改')
-          store.set(initiative,level)
+          if(level==='scope')store.delete(initiative)
+          else store.set(initiative,level)
         }
         return {changed:true}
       })
@@ -252,11 +264,14 @@ function routes(runtime: HttpHost): Routes {
       const {workId,stepId}=z.object({workId:z.string(),stepId:z.string()}).strict().parse(await body(2048))
       return store.atomic(()=>{
         const step=currentStep(store,workId)
-        const owner=store.tickets.get(workId)?.matterId
+        const active=store.tickets.get(workId)
+        if(active?.mandate.authorization&&(!scopeCurrent(store,active)||!store.db.prepare("SELECT 1 FROM matter_dispatch WHERE id=? AND ticket=? AND state='pending'").get(stepId,workId)))throw new RouteError(400,'授权已变化')
+        const owner=active?.matterId
         if(!store.matterMode || !owner || inaccessible().has(owner) || !step || step.id!==stepId ||
-          step.preference!=='ask'||store.get(initiative)!=='ask')throw new RouteError(400,'这一步已变化')
+          !(Date.now()-Date.parse(step.proposedAt)<STEP_STALE_MS)||step.preference!=='ask'||(step.level??store.get(initiative))!=='ask')throw new RouteError(400,'这一步已变化')
         const now=new Date().toISOString()
-        store.set(workStep(workId),{...step,preference:undefined,visibleAt:now,dueAt:now})
+        store.set(workStep(workId),{...step,preference:undefined,confirmedAt:now,visibleAt:now,dueAt:now})
+        store.afterCommit(()=>runtime.approved?.(workId))
         return {changed:true}
       })
     },
@@ -363,6 +378,7 @@ function routes(runtime: HttpHost): Routes {
       return store.atomic(()=>{
         if (!store.matterMode || !new MatterMemory(store).change(params.id,input.revision,input.action,input.text,input.type))
           throw new RouteError(400,'事项已变化、缺少依据或仍有开放工单，请刷新')
+        enqueueFact(store.db,params.id,key(params.id,String(input.revision),input.action),{internal:input.text,operatorAction:input.action},Date.now())
         if (input.action==='pause') for (const child of store.tickets.open().filter(t=>t.matterId===params.id)) {
           const step=currentStep(store,child.id)
           if (step) holdStep(store,child.id,step.id,'暂停事项跟进')
@@ -378,11 +394,8 @@ function routes(runtime: HttpHost): Routes {
       const requireAccess = () => {
         if (!store.matterMode) return
         const owner=store.tickets.get(params.id)?.matterId ?? params.id
-        const policy=settingsPolicy(store.settings(),runtime.sources)
-        const matter=new MatterMemory(store).list(true).find(m=>m.id===owner)
-        if (store.tickets.list().some(t=>t.matterId===owner && !policy.revalidate(t.mandate)) ||
-          matter?.sources.some(s=>s.source==='DingTalk' && runtime.collection && runtime.machine.collectionEnabled!==false &&
-            !runtime.collection.canReadDingTalkConversation(s.group))) throw new RouteError(403,'来源读取权限已变化')
+        // Work history follows source visibility, independent of whether a ticket can run again.
+        if (inaccessible().has(owner)) throw new RouteError(403,'来源读取权限已变化')
       }
       requireAccess()
       const chats = chatsOf(store, params.id)
@@ -415,8 +428,10 @@ function routes(runtime: HttpHost): Routes {
       const { stepId } = z.object({ stepId:z.string().min(1).max(200) }).strict().parse(await body(1024))
       return store.atomic(() => {
         const id = ticket(params.id)
+        const active=store.tickets.get(id)
+        if(active?.mandate.authorization&&(!scopeCurrent(store,active)||!store.db.prepare("SELECT 1 FROM matter_dispatch WHERE id=? AND ticket=? AND state='pending'").get(stepId,id)))return {visible:false}
         const step = currentStep(store,id)
-        if (!step || step.id !== stepId || step.kind !== 'ticket'||step.preference) return {visible:false}
+        if (!step || step.id !== stepId || step.kind !== 'ticket'||step.preference||!(Date.now()-Date.parse(step.proposedAt)<STEP_STALE_MS)||(step.level??store.get(initiative)??'announce')!=='announce') return {visible:false}
         if (!step.visibleAt) {
           const now = Date.now()
           const window = Date.parse(step.dueAt) - Date.parse(step.proposedAt)
@@ -461,16 +476,24 @@ function routes(runtime: HttpHost): Routes {
       return { removed, thread: params.key, context_delivery: await runtime.sessions.delivery(`subscription:${params.key}`) }
     },
     'POST triggers/:id/requeue': ({ params }) => {
-      const queued = runtime.engine.reevaluate(params.id)
-      runtime.requestPass()
-      return { queued }
+      if(store.matterMode) {
+        const row=store.db.prepare("SELECT matter FROM matter_event WHERE value->>'$.triggerId'=? ORDER BY rowid DESC LIMIT 1").get(params.id)
+        if(!row || inaccessible().has(String(row.matter))) return {queued:false}
+        enqueueFact(store.db,String(row.matter),key('recheck',params.id,String(Date.now())),{internal:'仅复核，不重发',reviewOnly:true},Date.now())
+        runtime.requestPass()
+        return {queued:true}
+      }
+      return {queued:false}
     },
     'GET decisions': ({ query }) => {
       const { kind, window, offset, limit } = DecisionsQuery.parse(query)
       const since = window ? new Date(Date.now() - 86_400_000).toISOString() : ''
       return decisionList(views(runtime), kind.split(',').filter(Boolean), offset, limit, since)
     },
-    'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
+    'POST decisions/:id/dismiss': ({ params }) => { const decision=store.decisions.get(params.id)
+      if(!decision || decision.kind!=='unavailable') throw new RouteError(404,'Decision not found')
+      store.decisions.save({...decision,dismissed:true})
+      return { dismissed: true } },
     'GET tickets': ({ query }) => {
       const { state, offset, limit } = TicketsQuery.parse(query)
       return ticketList(views(runtime), state, offset, limit)

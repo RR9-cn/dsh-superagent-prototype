@@ -206,9 +206,9 @@ it('opens one matter from home with two linked tickets and readable evidence',as
     matter:{at,action:'wait',progress:'正在查',next:'等原片',background:'',reason:''},
     aggregate:{mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
       {source:'Codex',group:'session',reference:'session',at,conversationName:'下载检查'}],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
-      tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,summary:'已开始',question:undefined})),
+      tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,scope:i?undefined:{actions:['dispatch'],workspace:'/fixture',environment:'local',level:'ask',version:3,reason:'等待确认',evidence:['上传记录'],doneWhen:['提交排查报告']},summary:'已开始',question:undefined})),
       entries:[{id:'fact1',type:'fact',latest:{id:'v1',text:'机型已核实',at,sources:[]}}],
-      changes:[{revision:1,progress:'正在查',next:'等原片',at,reason:'收到机型'}],evidence:[],actions:[],turns:[]}}
+      changes:[{revision:1,progress:'正在查',next:'等原片',at,reason:'收到机型'}],evidence:[],actions:[],turns:[],decisions:[]}}
   await mount()
   expect(text().match(/混剪排查/g)).toHaveLength(1)
   await click(find('混剪排查'))
@@ -220,7 +220,7 @@ it('opens one matter from home with two linked tickets and readable evidence',as
   await click('认知与记忆')
   expect(text()).toContain('机型已核实')
   await click('工单 2')
-  for(const label of ['排查上传','复核切片','暂停跟进']) expect(text()).toContain(label)
+  for(const label of ['排查上传','复核切片','暂停跟进','上传记录','提交排查报告','规则 v3','等待确认']) expect(text()).toContain(label)
   await click(find('暂停跟进'))
   expect(server.requests.find(r=>r.path==='matters/mix/change')?.body).toMatchObject({revision:1,action:'pause'})
 })

@@ -6,7 +6,7 @@ import { Effects } from '../src/app/effects.ts'
 import { gmailDelivery } from '../src/app/gmail-delivery.ts'
 import { mateSnapshot } from '../src/app/mate.ts'
 import { Store } from '../src/app/store.ts'
-import { REMINDER_AFTER_MS, currentReminder, ticketReminders, untilDaytime } from '../src/app/ticket-reminders.ts'
+import { waitingKey, ticketReminder, untilDaytime } from '../src/app/ticket-reminders.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 
@@ -36,14 +36,6 @@ function waiting(id = 'ticket-1', overrides: Partial<Ticket> = {}): Ticket {
   store.tickets.save(ticket)
   return ticket
 }
-function start() {
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const remind = vi.fn<(ticket: Ticket, key: string) => void>()
-  ticketReminders({ store, effects, paused: () => paused, remind, now: () => clock })
-  effects.start()
-  return { effects, remind }
-}
-
 it('opens the reminder window from 09:00 to 21:00 Beijing time', () => {
   expect(untilDaytime(Date.parse('2026-12-07T02:00:00Z'))).toBe(0)
   expect(untilDaytime(Date.parse('2026-12-07T12:59:00Z'))).toBe(0)
@@ -51,73 +43,11 @@ it('opens the reminder window from 09:00 to 21:00 Beijing time', () => {
   expect(untilDaytime(Date.parse('2026-12-06T19:00:00Z'))).toBe(6 * HOUR)
 })
 
-it('reminds once after four unchanged hours, and again only after the waiting state changes', async () => {
-  const ticket = waiting()
-  waiting('working', { assignments: [{ id: 'w', state: 'running', createdAt: at }] })
-  waiting('ended', { ended: { at, by: 'human', outcome: 'completed' } })
-  waiting('retired', { executionTarget: undefined })
-  const { effects, remind } = start()
-  clock += REMINDER_AFTER_MS - 60_000
-  await effects.idle()
-  expect(remind).not.toHaveBeenCalled()
-  expect(currentReminder(store, ticket)).toBeUndefined()
-
-  clock += 60_000
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(1)
-  expect(remind.mock.calls[0]![0].id).toBe('ticket-1')
-  expect(currentReminder(store, ticket)).toEqual({ key: `review:${at}`, at: new Date(clock).toISOString() })
-  clock += HOUR
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(1)
-
-  const changed = { ...ticket, updatedAt: new Date(clock).toISOString() }
-  store.tickets.save(changed)
-  expect(currentReminder(store, changed)).toBeUndefined()
-  clock += REMINDER_AFTER_MS
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(2)
-  await effects.drain()
-})
-
-it('counts the four hours from the operator\'s last turn in the ticket\'s Codex chat when it is later', async () => {
-  waiting()
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const remind = vi.fn<(ticket: Ticket, key: string) => void>()
-  const operatorAt = Date.parse(at) + 2 * HOUR
-  ticketReminders({ store, effects, paused: () => false, remind, now: () => clock, operatorAt: () => operatorAt })
-  effects.start()
-  clock += REMINDER_AFTER_MS + 60_000
-  await effects.idle()
-  expect(remind).not.toHaveBeenCalled()
-  clock = operatorAt + REMINDER_AFTER_MS
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(1)
-  await effects.drain()
-})
-
-it('holds reminders overnight and while processing is paused', async () => {
-  waiting('ticket-1', { updatedAt: '2026-12-07T10:00:00.000Z' })
-  const { effects, remind } = start()
-  // 14:00 + 4 h is 22:00 Beijing time, outside the window.
-  clock = Date.parse('2026-12-07T14:05:00Z')
-  await effects.idle()
-  expect(remind).not.toHaveBeenCalled()
-  paused = true
-  clock = Date.parse('2026-12-08T01:00:00Z')
-  await effects.idle()
-  expect(remind).not.toHaveBeenCalled()
-  paused = false
-  clock += 5 * 60_000
-  await effects.idle()
-  expect(remind).toHaveBeenCalledTimes(1)
-  await effects.drain()
-})
-
 it('shows the reminder on the Mate snapshot only for the waiting state it belongs to', async () => {
   const ticket = waiting()
-  const { effects } = start()
-  clock += REMINDER_AFTER_MS
+  const effects=new Effects(store,new HealthBoard(),()=>clock)
+  clock+=4*HOUR
+  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:new Date(clock).toISOString()})
   await effects.idle()
   expect(mateSnapshot(store).tickets[0]).toMatchObject({ id: ticket.id, remindedAt: new Date(clock).toISOString() })
   store.tickets.save({ ...ticket, updatedAt: new Date(clock).toISOString() })
@@ -135,12 +65,14 @@ it('emails the reminder in the ticket conversation', async () => {
   const effects = new Effects(store, new HealthBoard(), () => clock)
   const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
     lifetime: new AbortController().signal, request })
-  ticketReminders({ store, effects, paused: () => false, remind: ticket => deliver(ticket, 'reminder'), now: () => clock })
   const ticket = waiting()
   deliver(ticket, 'created')
   effects.start()
   await effects.idle()
-  clock += REMINDER_AFTER_MS
+  clock+=4*HOUR
+  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:new Date(clock).toISOString()})
+  await effects.idle()
+  deliver(ticket,'reminder')
   await effects.idle()
   const mails = () => request.mock.calls.filter(([url]) => String(url).endsWith('/messages/send')).map(([, options]) => {
     const { raw, threadId } = JSON.parse(String(options?.body))
@@ -165,9 +97,9 @@ it('drops a queued reminder mail when the ticket changed before sending', async 
   const effects = new Effects(store, new HealthBoard(), () => clock)
   const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
     lifetime: new AbortController().signal, request })
-  ticketReminders({ store, effects, paused: () => true, remind: ticket => deliver(ticket, 'reminder'), now: () => clock })
   const ticket = waiting()
-  clock += REMINDER_AFTER_MS
+  clock+=4*HOUR
+  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:new Date(clock).toISOString()})
   store.set(`ticket-reminder:${ticket.id}` as never, { key: `review:${at}`, at: new Date(clock).toISOString() })
   deliver(ticket, 'reminder')
   store.tickets.save({ ...ticket, updatedAt: new Date(clock).toISOString() })

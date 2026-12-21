@@ -26,6 +26,7 @@ interface Base {
   issues?: Issue[]
 }
 export interface NormalizedMessage extends Base {
+  historical?:boolean
   kind: 'message'
   conversationId: string
   sender: { id?: string; name?: string; type: 'person' | 'bot' | 'agent' | 'unknown' }
@@ -37,6 +38,7 @@ export interface NormalizedMessage extends Base {
   turnId?: string
   /** Readable content without verified speaker attribution. Never establishes a mandate. */
   attributionUncertain?: boolean
+  firstOperatorInput?: true
   workspace?: string
   nativeId?: string
   addressed?: 'direct' | 'mention'

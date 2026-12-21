@@ -26,6 +26,7 @@ export interface CodexFollowupBridge {
 }
 
 export interface CodexTicketBridge extends CodexFollowupBridge {
+  lookupCreation?(requestId:string):Promise<string|undefined>
   projects(): Promise<{ path: string; label: string }[]>
   create(title: string, prompt: string, requestId: string): Promise<string>
   creationTurns(id: string, prompt: string): Promise<string[]>
@@ -88,7 +89,15 @@ export function codexBridge(node: string, launcher: string, workspace: string, s
     if (result.isError) throw new Error(`Codex Bridge could not confirm ${name}`)
     return result.structuredContent
   }
-  return ticketBridge(workspace, signal, call)
+  const bridge=ticketBridge(workspace,signal,call)
+  bridge.lookupCreation=async requestId=>{
+    const client=await (connection ??= connect())
+    const name='lookup_codex_thread_creation'
+    if(!(await client.listTools({}, {signal,timeout:requestTimeoutMs})).tools.some(t=>t.name===name && t.annotations?.readOnlyHint===true)) return
+    const result=await call(name,{cwd:workspace,requestId})
+    return z.object({requestId:z.literal(requestId),threadId:z.string().uuid().nullable()}).parse(result).threadId??undefined
+  }
+  return bridge
 }
 
 function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall): CodexTicketBridge {

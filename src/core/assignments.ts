@@ -14,6 +14,7 @@ export interface WorkerReport {
   /** Identifies a failed automatic acceptance separately from a failed executor turn. */
   origin?: 'acceptance'
   /** Open question for a person: a string asks it, `null` clears an open one, and `undefined` keeps the current one. */
+  requiresApproval?: boolean
   question?: string | null
   /** The person's message whose request raised the question; routes the question to the channel where it was written. */
   askedBy?: string
@@ -40,7 +41,7 @@ export class Assignments extends EnginePart {
     assignment.state = 'running'; assignment.startedAt ??= this.now()
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
-    if (liveTicket(ticket) && ticket.undelivered.length) this.options.executor.deliver(ticket, assignment)
+    if (!this.repo.matterMode && liveTicket(ticket) && ticket.undelivered.length) this.options.executor.deliver(ticket, assignment)
     this.emit('assignment.started', { ticketId, assignmentId })
   }
   /**
@@ -114,14 +115,14 @@ export class Assignments extends EnginePart {
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
     const previous = ticket.attention
-    const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
+    const ask = (question: string) => ({ ...(report.requiresApproval?{requiresApproval:true}:{}), id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at,
+    assignment.report = { answers:report.answers,state: report.state, summary: report.summary, at,
       ...(report.origin ? { origin: report.origin } : {}) }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]

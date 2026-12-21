@@ -1,46 +1,47 @@
+import {evidenceCurrent} from '../delivery-commands.ts'
+import {MainInbox} from '../main-inbox.ts'
+import type { Matter } from '../matter-memory.ts'
 /**
  * Replays one evaluation case through the live judging code in a sandbox. A fresh SQLite store holds only the operator's
- * identity; a virtual clock follows the case's signals; DingTalk messages enter through the DingTalk source, the intake
- * route, the follow-up of each open piece of work and its announced steps exactly as they run live, with the real model. Nothing leaves the sandbox: sending to Codex, creating a chat and messaging DingTalk are only recorded, and
+ * identity. A virtual clock feeds attribution and matter planning from signals and recorded decisions. Nothing leaves the sandbox: sending to Codex, creating a chat and messaging DingTalk are only recorded, and
  * the case's recorded Codex turns stand in for Codex.
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { Engine, key, type Assignment, type Candidate, type SourceScope, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { Engine, key, type Assignment, type SourceScope, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { HealthBoard } from '../../infra/health.ts'
 import { settingsPolicy, type Settings } from '../../policy.ts'
-import { dingTalkMeta, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake } from '../../sources/dingtalk.ts'
+import { dingTalkMeta } from '../../sources/dingtalk.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import type { ThreadTurn } from '../../executor/codex-thread-log.ts'
-import type { CodexActivity } from '../../executor/codex-activity.ts'
 import { isOwnNotice, sentNotice } from '../dingtalk-notify.ts'
 import { Effects } from '../effects.ts'
-import { IntakeReviewSchema, type IntakeReview } from '../intake-review.ts'
-import { routeIntake } from '../intake-route.ts'
-import { attribution, workChats, type RecentChat } from '../attribution.ts'
-import { candidateCard, candidateTrigger } from '../links.ts'
-import { following, operatorCandidates, related, observeTurn, needsApproval, reconcileOperator, returnEvidence, turnVersion } from '../matter-return.ts'
+import { DeliveryCommands, dispatchScope, standaloneWorkspace, approveCommand, activateSupplement } from '../delivery-commands.ts'
+
+import { selectedMatterChat } from '../work-keys.ts'
+import {parseQuestion} from '../ticket-waiting.ts'
+import { attribution, workChats } from '../attribution.ts'
+import { following, turnVersion } from '../matter-return.ts'
 import type { Collection } from '../collection/index.ts'
 import { CollectionStore, type CollectedRecord } from '../collection/store.ts'
 import { connectionId, normalize, type NormalizedMessage } from '../collection/normalize.ts'
 import { MessageAssessmentConsumer } from '../message-assessment.ts'
-import { MessageAssessmentResult, type MessageAssessment } from '../message-assessment-contract.ts'
+
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
-import { followWork, forwardTo, FollowDecision, type FollowInput } from '../work-followup.ts'
-import { workStep, workSteps } from '../work-steps.ts'
-import type { MainToolsHost } from '../tools/main.ts'
+import { FollowDecision } from '../work-followup.ts'
+import { workStep,vetoReason } from '../work-steps.ts'
 import type { CodexSignal, DingTalkSignal, EvalCase } from './cases.ts'
 
 const STEP_MS = 15_000
 /** After the last signal, quiet windows and countdowns still run out. */
 const TAIL_MS = 20 * 60_000
 const OPERATOR_ACTIVE_MS = 10 * 60_000
-const CONTEXT_LIMIT = 12
 
 export type ReplayEvent = { at: string } & (
   | { type: 'intake'; messageId: string; route: string; judged: string; ticketId?: string; matterId?: string; reason?: string; refused?: string; attributedTo?: string; via?: string; delivered?: boolean }
   | { type: 'ticket'; ticketId: string; title: string; messageId?: string; existingChat?: string }
+  | { type:'linked'; chat:string; matterId:string }
   | { type: 'codex_start'; ticketId: string; chat: string | null; newChat: boolean }
   | { type: 'codex_send'; target: string; text: string; ticketId?: string; conversationId?: string }
   | { type: 'followup'; workId: string; kind: 'ticket' | 'matter'; decision: FollowDecision; evidence: string[]; chat?: string }
@@ -50,19 +51,20 @@ export type ReplayEvent = { at: string } & (
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string })
 
-export interface WorkSnapshot { kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string }
+export interface WorkSnapshot { matterId?:string; kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string; action?: Matter['action']; next?: string; planState?: Matter['planState'] }
 export interface ReplayOutcome {
   timeline?: {at:string;matterId:string;ticketId:string;question?:string;following:boolean;progress:string}[]
   events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string
-  recordedDecisions?: EvalCase['recordedDecisions'] }
+  diagnostics?:{requests:MainInbox['diagnostics']['requests'];wakeAttempts:number;failures:string[];noProgress:number;pending:unknown[];finals:string[];missingFinals:string[];tools:Record<string,number>;returnedChars:number;
+    outcomes:unknown[];deliveries:unknown[];matters:number;tickets:number}
+  receipts?:unknown[] }
 
 export interface ReplayHost {
   sandboxRoot: string
   sources: SourceRegistry & SourceScope
   settings: Settings
-  assessment?(input: object): Promise<MessageAssessment>
-  intake(input: object): Promise<IntakeReview>
-  follow(input: FollowInput): Promise<FollowDecision>
+  main?(store:Store,directory:string,effects:Effects):Promise<{inbox:MainInbox;dispose():void}>
+  transport?(notice:string,tools:ReturnType<MainInbox['tools']>,signal:AbortSignal):Promise<void>
   projects(): Promise<{ path: string; label: string }[]>
   localWorkspace?: string | undefined
   signal: AbortSignal
@@ -72,24 +74,12 @@ const iso = (time: number) => new Date(time).toISOString()
 
 export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<ReplayOutcome> {
   const directory = mkdtempSync(join(host.sandboxRoot, 'sandbox-'))
-  const unified=!!host.assessment && (!kase.recordedDecisions || kase.recordedDecisions.some(r=>r.kind==='assessment'))
-  const store = new Store(join(directory, 'state.sqlite'),undefined,unified||kase.signals.some(s=>s.kind==='codex' && s.role==='dsh'))
+  const store = new Store(join(directory, 'state.sqlite'),undefined,true)
   const timeline:NonNullable<ReplayOutcome['timeline']>=[]
   const events: ReplayEvent[] = []
+  let isolated:Awaited<ReturnType<NonNullable<ReplayHost['main']>>>|undefined
+  let transportError:string|undefined
   let calls = 0
-  const captured: NonNullable<EvalCase['recordedDecisions']> = []
-  let receiptIndex=0
-  const judge=async(kind:'assessment'|'intake'|'follow',input:object)=>{
-    const fingerprint=key(JSON.stringify(input))
-    const replay=kase.recordedDecisions?.[receiptIndex++]
-    if (kase.recordedDecisions && (!replay || replay.kind!==kind || replay.fingerprint!==fingerprint))
-      throw new Error('Recorded decision does not match the replay input')
-    if (!replay) calls++
-    const raw=replay?.decision ?? (kind==='assessment'?await host.assessment!(input):kind==='intake'?await host.intake(input):await host.follow(input as FollowInput))
-    const decision=kind==='assessment'?MessageAssessmentResult.parse(raw):kind==='intake'?IntakeReviewSchema.parse(raw):FollowDecision.parse(raw)
-    captured.push({kind,fingerprint,decision})
-    return decision
-  }
   const dingtalk = kase.signals.filter((item): item is DingTalkSignal => item.kind === 'dingtalk')
   const codex = kase.signals.filter((item): item is CodexSignal => item.kind === 'codex')
   let clock = Date.parse(kase.signals[0]?.at ?? new Date().toISOString()) - 60_000
@@ -104,22 +94,19 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         at: '2000-01-01T00:00:00.000Z', text: '(replay)', meta: { conversationId: selfChat, messageId: 'replay', senderId: operator, threadRootId: 'replay' } })
     }
     const effects = new Effects(store, new HealthBoard(), () => clock)
+    isolated=await host.main?.(store,directory,effects)
     const later: (() => void)[] = []
     /** Codex chats recorded in the case for DSH's tickets, handed out to tickets in creation order. */
     const dshChats = [...new Set(codex.filter(turn => turn.role === 'dsh').map(turn => turn.threadId))]
     const boundChat = new Map<string, string>()
     const reported = new Set<string>()
-    const reviewed=new Set<string>()
+
     const turnsOf = (threadId: string): ThreadTurn[] => codex.filter(turn => turn.threadId === threadId && Date.parse(turn.at) <= clock).map(turn => {
       const ended = turn.endedAt !== undefined && Date.parse(turn.endedAt) <= clock
       return { id: turn.turnId, revision:turn.revision, by: turn.by as ThreadTurn['by'], startedAt: Date.parse(turn.at), status: ended ? turn.status as ThreadTurn['status'] : 'running',
         ...(ended ? { endedAt: Date.parse(turn.endedAt!) } : {}), ...(turn.text ? { text: turn.text } : {}),
         ...(ended && turn.final ? { final: turn.final } : {}), items: [] }
     })
-    /** The case's Codex chats as attribution sees them at the current time: the ones with a turn so far, newest first. */
-    const recentChats = (): RecentChat[] => [...new Set(codex.filter(turn => Date.parse(turn.at) <= clock).map(turn => turn.threadId))]
-      .map(threadId => ({ threadId, workspace: codex.find(turn => turn.threadId === threadId)!.workspace, title: threadId.slice(0, 8), turns: turnsOf(threadId) }))
-      .sort((a, b) => (b.turns.at(-1)?.startedAt ?? 0) - (a.turns.at(-1)?.startedAt ?? 0))
     const operatorActiveIn = (threadId: string | undefined) => {
       if (!threadId) return false
       const mine = turnsOf(threadId).filter(turn => turn.by === 'operator')
@@ -127,14 +114,19 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     }
 
     let engine!: Engine
+    const starting = new Set<string>()
     const delivering = new Set<string>()
     const executor = {
       start(ticket: Ticket, assignment: Assignment) {
+        // A pending assignment can be woken twice by creation and its matter brief.
+        // The live executor coalesces both in the same queued effect.
+        if (starting.has(assignment.id)) return
+        starting.add(assignment.id)
         const existing = ticket.codexTarget?.threadId
         const chat = existing ?? dshChats.find(id => ![...boundChat.values()].includes(id))
         if (chat) boundChat.set(ticket.id, chat)
         log({ type: 'codex_start', ticketId: ticket.id, chat: existing ?? null, newChat: !existing })
-        later.push(() => { engine.assignmentStarted(ticket.id, assignment.id) })
+        later.push(() => { starting.delete(assignment.id); engine.assignmentStarted(ticket.id, assignment.id) })
       },
       deliver(ticket: Ticket, assignment: Assignment) {
         // Match the executor's coalescing. Read committed inputs once after
@@ -155,75 +147,12 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     }
     const outbox = { send: (message: { text: string }) => { log({ type: 'notice', text: message.text.slice(0, 400) }) }, status: () => undefined, withdraw() {} }
     engine = new Engine({ repo: store, policy: () => settingsPolicy(store.settings(), host.sources), scope: host.sources, executor, outbox,
-      assessor: { request: (candidate: Candidate) => effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) },
-      intakeMatter: trigger => {
-        if(!unified) return undefined
-        const assigned=store.get(attribution(trigger.id))
-        return assigned?.kind==='matter'?assigned.workId:assigned?.ticketId?store.tickets.get(assigned.ticketId)?.matterId:undefined
-      },
-      assessOnIntake: trigger => trigger.source !== 'dingtalk' || !!trigger.addressed,
-      requesterConfirmation: (ticket, trigger) => ticket.executionTarget === 'codex' && dingTalkRequesterConfirmation(trigger),
-      prepareTicket: (ticket, outcome) => ({ ...ticket, ...(store.matterMode ? {matterId:store.prepareMatter(ticket)} : {}), executionTarget: 'codex', ...(outcome.codexTarget ? { codexTarget: outcome.codexTarget } : {}) }),
+      command:(t,k,answerTo)=>approveCommand(store,settingsPolicy(store.settings(),host.sources),t,k,answerTo),
       now: () => iso(clock),
-      emit: event => {
-        if (event.type !== 'ticket.created') return
-        const ticket = store.tickets.get(event.data.ticketId)
-        const origin = ticket && dingTalkMeta(store.triggers.get(ticket.origin.triggerId)?.meta)
-        if (ticket?.matterId) new MatterMemory(store).syncTicket(ticket)
-        if (ticket) log({ type: 'ticket', ticketId: ticket.id, title: ticket.title, ...(origin ? { messageId: origin.messageId } : {}),
-          ...(ticket.codexTarget?.threadId ? { existingChat: ticket.codexTarget.threadId } : {}) })
-      } })
+    })
     const matters = new MatterMemory(store)
-    const toolHost = { engine, store, matters, quietly: <T>(run: () => T) => run(), requestPass() {}, async sendReplies() {},
-      codexProjects: async () => host.projects(), codexThread: async () => false } as unknown as MainToolsHost
-    const links = { store, sources: host.sources }
-
-    effects.handle('assessment', async ({ triggerId }, evalId) => {
-      const candidate = engine.candidate(triggerId)
-      if (candidate?.evalId !== evalId) return
-      const trigger = candidateTrigger(candidate)
-      const meta = dingTalkMeta(trigger.meta)
-      if (candidate.strength !== 'explicit' || !meta) {
-        engine.decide(trigger.id, { kind: 'ignore', evalId, reason: 'Inferred candidates go to the main Session, which a replay does not run' })
-        return
-      }
-      const nearby = store.read.dingTalkConversation(meta.conversationId, CONTEXT_LIMIT + 1, trigger.at)
-        .filter(message => message.id !== trigger.id && message.text.trim())
-      const quoted = meta.quotedMessageId ? store.triggers.get(key('dingtalk', meta.conversationId, meta.quotedMessageId)) : undefined
-      const context = { ...(quoted ? { quoted_message: { message_id: meta.quotedMessageId, sender: quoted.actor.id, at: quoted.at, text: quoted.text.slice(0, 4000) } } : {}),
-        preceding_messages: nearby.slice(0, CONTEXT_LIMIT).reverse().map(message => ({ message_id: dingTalkMeta(message.meta)?.messageId,
-          sender: dingTalkMeta(message.meta)?.senderId, at: message.at, text: message.text.slice(0, 1000) })), preceding_messages_unavailable: false }
-      const card = await candidateCard(links, candidate, context)
-      const routed = await routeIntake({ engine, store, toolHost, signal: host.signal, now: () => clock,
-        live: () => engine.candidate(triggerId)?.evalId === evalId, fixedAttribution:unified,
-        review: async input => judge('intake',input) as Promise<IntakeReview>, projects: () => host.projects(), localWorkspace: host.localWorkspace,
-        chats: async () => recentChats() }, candidate, card)
-      if (routed) log({ type: 'intake', ...routed })
-    }, { limit: () => 1 })
-
-    const turnsFor = async (chat: { threadId: string }) => turnsOf(chat.threadId)
-    const propose = workSteps({ store, effects, now: () => clock, authorized: () => true, paused: () => false, turns: turnsFor,
-      engine: { note: (ticketId, text) => engine.note(ticketId, text) },
-
-      announce: step => log({ type: 'step', workId: step.workId, kind: step.kind, id: step.id, text: step.step,
-        evidence: step.evidence.map(item => item.id), ...(step.chat ? { chat: step.chat.threadId } : {}) }) })
-    const activities = (): CodexActivity[] => [...new Set(codex.filter(turn => turn.role === 'operator' && Date.parse(turn.at) <= clock).map(turn => turn.threadId))]
-      .map(threadId => { const turn = codex.find(item => item.threadId === threadId)!
-        return { threadId, workspace: turn.workspace, title: threadId.slice(0, 8), state: 'finished' as const, at: turn.at } })
-    followWork({ store, effects, now: () => clock, authorized: () => true, paused: () => false, propose, turns: turnsFor,
-      forward: (ticket, ids, contextOnly, excerpts) => { const sent = forwardTo(engine)(ticket, ids, contextOnly, excerpts); if (sent.length) log({ type: 'forward', workId: ticket.id, ids: sent }); return sent },
-      ticketChat: ticket => (threadId => threadId ? { threadId, workspace: codex.find(turn => turn.threadId === threadId)?.workspace ?? '' } : undefined)(boundChat.get(ticket.id)),
-      operatorActive: ticket => operatorActiveIn(boundChat.get(ticket.id)),
-      activities: async () => activities(),
-      judge: async input => { const decision = await judge('follow',input) as FollowDecision
-        log({ type: 'followup', workId: input.work.work_id, kind: input.work.kind, decision, evidence: input.new_evidence.map(item => item.id),
-          ...(input.codex_chat ? { chat: input.codex_chat.thread_id } : {}) }); return decision } })
-
     effects.start()
-    const intake: DingTalkIntake = { scope: {}, getTrigger: id => store.triggers.get(id),
-      getReference: id => store.triggers.disposition(id)?.filtered ? undefined : store.triggers.get(id),
-      receive: trigger => engine.receive(trigger), confirmMention: id => engine.confirmMention(id) }
-    const journal=unified?new CollectionStore(store):undefined
+    const journal=new CollectionStore(store)
     const native=new Map<number,NormalizedMessage>()
     let sequence=0
     const sourceAccess=(source:'codex'|'dingtalk')=>({source,connection:connectionId(source,'replay'),generation:'replay',
@@ -234,7 +163,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       const item=normalize({...record,source,seq:sequence,added:clock},'replay')
       if(item?.kind==='message') native.set(sequence,{...item,workspace})
     }
-    const assessment=unified?new MessageAssessmentConsumer(store,{
+    const assessment=new MessageAssessmentConsumer(store,{
       assessmentAccess:async(source:'dingtalk'|'codex')=>sourceAccess(source),
       dingTalkAccess:()=>sourceAccess('dingtalk'),canReadDingTalkConversation:()=>true,
       normalizedChanges:async(source:'dingtalk'|'codex',_access:unknown,after:number,through:number)=>({next:through,
@@ -243,22 +172,102 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       normalizedAt:async(_source:unknown,_access:unknown,seq:number)=>native.get(seq),
       normalizedContext:async(source:'dingtalk'|'codex',_access:unknown,conversation:string,before:number)=>[...native.values()].filter(m=>m.ref.source===source&&m.conversationId===conversation&&m.seq<before).slice(-30),
       readDingTalkLatest:(_access:unknown,group:string,id:string)=>journal!.latest('dingtalk','replay',key(group,id)),
-    } as unknown as Collection,()=>false,input=>judge('assessment',input) as Promise<MessageAssessment>,()=>clock,message=>receiveDingTalk(intake,message)):undefined
-    await assessment?.tick()
+    } as unknown as Collection,()=>false,()=>clock)
+    // Stable synthetic identities keep later ticket references and receipt fingerprints reproducible.
+    let serial=0
+    const planner=new DeliveryCommands(store,{now:()=>clock,paused:()=>false,nextId:()=>key(kase.id,String(++serial)),
+      policy:()=>settingsPolicy(store.settings(),host.sources),
+      target:async(m,t,ref,ownTicket)=>{
+        const link=selectedMatterChat(store,m.id,t.at,ref,ownTicket)
+        const projects=await host.projects()
+        if(!link) {
+
+          const workspace=standaloneWorkspace(projects,ref)
+          return workspace ? {workspace}:undefined
+        }
+        if(ref!==link.threadId || !projects.some(p=>p.path===link.workspace)) return
+        const latest=turnsOf(link.threadId).at(-1)
+        if(!latest || latest.by==='other'||latest.status!=='completed'||!latest.endedAt ||
+          latest.endedAt>Date.parse(t.at)||!await assessment!.ownsTurn(link.threadId,latest.id,m.id)) return
+        return {workspace:link.workspace,threadId:link.threadId,operatorTurn:{id:latest.id,version:turnVersion(latest)}}
+      },
+      schedule:t=>{
+        const origin=dingTalkMeta(store.triggers.get(t.origin.triggerId)?.meta)
+        if(t.assignments.length===1 && !t.inputs.length) log({type:'ticket',ticketId:t.id,title:t.title,messageId:origin?.messageId,existingChat:t.codexTarget?.threadId})
+      }
+    })
+    const inbox:MainInbox=isolated?.inbox??new MainInbox(store,'replay',async notice=>{
+      if(!host.transport)throw Error('Missing Main transport')
+      calls++
+      try{await host.transport(notice,inbox.tools('replay'),host.signal)}
+      catch(error){transportError=String(error).slice(0,160);throw error}
+    },host.signal,()=>settingsPolicy(store.settings(),host.sources).version,()=>host.signal.aborted,async()=>(await host.projects()).map(p=>({label:p.label,targetRef:p.path})))
+    inbox.bind(assessment,planner,{now:()=>clock,
+      inspect:async(ref,mid)=>{
+        const link=mid?(store.get(workChats(mid))??[]).find(l=>l.threadId===ref):undefined
+        const workspace=link?.workspace??standaloneWorkspace(await host.projects(),ref)
+        if(!workspace)return
+        const latest=link?turnsOf(ref).at(-1):undefined
+        return {workspace,targetRef:ref,dispatch:dispatchScope(store,workspace,mid).result,canResume:!link||latest?.status==='completed',latest:latest&&{id:latest.id,by:latest.by,status:latest.status,version:turnVersion(latest)}}
+      },
+      stop:t=>engine.stopTicket(t.id),notify:(_id,text)=>log({type:'notice',text})})
+    assessment.publish=()=>inbox.publish(true)
+    await assessment!.tick()
     const recordedFinals=new Set<string>()
+    const finals:string[]=[]
     const announced = new Map<string, string>()
     const settle = async () => {
       if(assessment) {
         for(const turn of codex.filter(t=>t.endedAt&&Date.parse(t.endedAt)<=clock&&t.final)) {
+
           const id=key(turn.threadId,turn.turnId,'final')
           if(recordedFinals.has(id)) continue
           recordedFinals.add(id)
           archive('codex',{id,kind:'assistant-message',group:turn.threadId,at:Date.parse(turn.endedAt!),text:turn.final,detail:{turn:turn.turnId}},turn.workspace)
+          if(native.get(sequence)?.role==='assistant'&&native.get(sequence)?.turnId===turn.turnId)finals.push(turn.turnId)
         }
         await assessment.tick()
+        for(const m of matters.list()) for(const link of store.get(workChats(m.id))??[])
+          if(!events.some(e=>e.type==='linked' && e.chat===link.threadId && e.matterId===m.id))
+            log({type:'linked',chat:link.threadId,matterId:m.id})
+        for(const row of store.db.prepare("SELECT DISTINCT ticket FROM matter_dispatch WHERE state='queued'").all())
+          store.atomic(()=>activateSupplement(store,String(row.ticket),clock))
+        for(const row of store.db.prepare("SELECT * FROM matter_dispatch WHERE state='pending'").all()){
+          if(!inbox.available())continue
+          const t=store.tickets.get(String(row.ticket))!
+          const target=t.codexTarget!
+          const latest=target.threadId ? turnsOf(target.threadId).at(-1):undefined
+          if((row.kind==='open'||row.kind==='revise') && target.threadId && (!latest || latest.by==='other' || !selectedMatterChat(store,t.matterId!,store.triggers.get(t.origin.triggerId)!.at,target.threadId,t.id) || latest.id!==target.operatorTurn?.id || turnVersion(latest)!==target.operatorTurn.version ||
+            latest.status!=='completed'||operatorActiveIn(target.threadId))||t.ended||!await evidenceCurrent(store,t,assessment)||!planner.host.policy().revalidate(t.mandate)) continue
+          const step=store.get(workStep(t.id))
+          if(t.mandate.authorization?.level!=='direct'){
+          if(!step || step.id!==row.id) continue
+          if(!announced.has(step.id)){
+            announced.set(step.id,'announced')
+            log({type:'step',kind:'ticket',workId:t.id,id:step.id,text:step.step,evidence:[t.origin.triggerId],chat:target.threadId})
+          }
+          if(!step.visibleAt && !step.preference && step.state==='announced'){
+            const duration=Date.parse(step.dueAt)-Date.parse(step.proposedAt)
+            store.set(workStep(t.id),{...step,visibleAt:iso(clock),dueAt:iso(clock+duration)})
+          }
+          if(vetoReason(store,t.id,step.id,clock)) continue
+          store.set(workStep(t.id),{...step,state:'sent',settledAt:iso(clock)})
+          }
+          store.db.prepare("UPDATE matter_dispatch SET state='delivered' WHERE id=?").run(row.id!)
+          if(row.kind==='supply') {
+            const ids=(step?.evidence??[]).flatMap(e=>{
+              const ref=store.db.prepare('SELECT value FROM matter_event WHERE id=?').get(e.id)
+              const item=ref && JSON.parse(String(ref.value))
+              const message=item && dingtalk.find(m=>key(m.conversationId,m.messageId)===item.ref)
+              return message ? [key('dingtalk',message.conversationId,message.messageId)]:[]
+            })
+            log({type:'forward',workId:t.matterId!,ids})
+            executor.deliver(t,t.assignments.at(-1)!)
+          }
+          else executor.start(t,t.assignments.at(-1)!)
+        }
       }
       for (let round = 0; round < 20; round++) {
-        engine.evaluateDue()
         while (later.length) later.shift()!()
         await effects.idle()
         if (!later.length) break
@@ -268,8 +277,8 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         for (const turn of codex.filter(item => item.threadId === threadId && item.by === 'dsh' && item.endedAt && Date.parse(item.endedAt) <= clock)) {
           if (reported.has(turn.turnId) || store.tickets.get(ticketId)?.ended) continue
           reported.add(turn.turnId)
-          const question = turn.final?.split('\n').find(line => line.startsWith('DSH_QUESTION '))
-          const report: WorkerReport = question ? { state: 'waiting', question: JSON.parse(question.slice(13)).question ?? '', summary: (turn.final ?? '').slice(0, 1500) }
+          const asked=parseQuestion(turn.final)
+          const report:WorkerReport=asked.question?{state:'waiting',question:asked.question,requiresApproval:asked.requiresApproval!==false,summary:asked.text}
             : { state: 'review', question: null, summary: (turn.final ?? 'Codex 本轮结束。').slice(0, 1500) }
           try { engine.report(ticketId, report) } catch (error) { log({ type: 'error', message: String(error).slice(0, 300) }) }
         }
@@ -280,30 +289,6 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         const turns=turnsOf(thread)
         const dispatch=turns.findLast(t=>t.by==='dsh' && t.status==='completed')
         if (!dispatch) continue
-        const request=store.triggers.get(ticket.origin.triggerId)?.text??''
-        if (kase.codexReviews) {
-          for (const receipt of kase.codexReviews.filter(r=>r.threadId===thread && r.at<=clock && !reviewed.has(r.id))) {
-            const batch=receipt.batch.map(item=>turns.find(turn=>turn.id===item.id && turnVersion(turn)===item.revision && turn.status==='completed'))
-            if (batch.some(turn=>!turn) || receipt.selected.some(id=>!batch.some(turn=>turn?.id===id))) continue
-            if (needsApproval(ticket)) continue
-            reviewed.add(receipt.id)
-            const selected=batch.flatMap(turn=>turn && receipt.selected.includes(turn.id)?[turn]:[])
-            store.atomic(()=>{
-              for (const turn of selected) observeTurn(store,ticket,thread,turn,true)
-              const last=selected.at(-1)
-              if (!last) return
-              if (receipt.decision.outcome==='pass') {
-                const reported=engine.report(ticket.id,{state:'ready',summary:receipt.decision.reason})
-                returnEvidence(store,ticket,reported.updatedAt,receipt.decision.reason,'等待事项目标确认','录制验收 '+last.id)
-                reconcileOperator(store,reported,thread,last.id,receipt.decision)
-              } else reconcileOperator(store,ticket,thread,last.id,receipt.decision)
-            })
-          }
-        } else {
-          // Historical fixtures without a recorded review preserve their explicit relation checks.
-          for (const turn of operatorCandidates(turns,dispatch.id,Date.parse(ticket.createdAt)).filter(t=>related(t,ticket,request)))
-            observeTurn(store,ticket,thread,turn)
-        }
         const progress=matters.list(true).find(m=>m.id===ticket.matterId)?.progress??''
         const snapshot={matterId:ticket.matterId,ticketId,question:ticket.attention?.question,following:following(store,ticket),progress}
         const previous=timeline.findLast(t=>t.ticketId===ticketId)
@@ -326,7 +311,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         await settle()
       }
     }
-    const direct = new Set(dingtalk.filter(item => item.addressed === 'direct').map(item => item.conversationId))
+
     for (const item of kase.signals) {
       await advance(Date.parse(item.at))
       if (item.kind==='codex') {
@@ -337,19 +322,19 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       if (isOwnNotice(item.text)) continue
       const text = item.text.trim().slice(0, 4000) || `[${item.messageType || '消息'}]`
       const message={ conversationId:item.conversationId,messageId:item.messageId,senderId:item.senderId,human:true as const,
-        at:item.at,text,addressed:item.addressed??(direct.has(item.conversationId)?'direct' as const:undefined),replyToMessageId:item.quotedMessageId }
+        at:item.at,text,addressed:item.addressed,replyToMessageId:item.quotedMessageId }
       if(assessment){
         archive('dingtalk',{id:key(item.conversationId,item.messageId),kind:'message',group:item.conversationId,at:Date.parse(item.at),text,
           direction:item.operator?'out':'in', detail:{message:item.messageId,sender:item.senderId,direct:message.addressed==='direct',
             mention:message.addressed==='mention',quote:item.quotedMessageId}})
-        assessment.admit(message)
-      } else {
-        const result=receiveDingTalk(intake,message)
-        if(typeof result!=='string') log({type:'error',message:`message ${item.messageId} not accepted: ${result.manual}`})
+        if(item.seenLive)assessment.admit(message)
+        else if(native.has(sequence))native.get(sequence)!.historical=true
       }
       await settle()
     }
-    await advance(clock + TAIL_MS)
+    const lastEnd=codex.reduce((end,t)=>t.endedAt&&Number.isFinite(Date.parse(t.endedAt))?Math.max(end,Date.parse(t.endedAt)):end,clock)
+    await advance(lastEnd+TAIL_MS)
+    await assessment.tick()
     if(assessment) {
       const results=await assessment.view()
       for(const item of results.items.filter(m=>m.source==='dingtalk')) for(const result of item.results.filter(r=>r.effective)) {
@@ -368,22 +353,32 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     // A matter keeps only its latest sources; the messages it ever took are the ones its memory filed with it.
     const filed = (matterId: string) => dingtalk.flatMap(item => matters.handledBy(key('matter-dingtalk', key('dingtalk', item.conversationId, item.messageId))) === matterId ? [item.messageId] : [])
     const works: WorkSnapshot[] = [
-      ...store.tickets.list().map(ticket => ({ kind: 'ticket' as const, id: ticket.id, title: ticket.title,
+      ...store.tickets.list().map(ticket => ({ kind: 'ticket' as const, matterId:ticket.matterId, id: ticket.id, title: ticket.title,
         messages: [ticket.origin.triggerId, ...ticket.origin.triggerIds, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])]
           .flatMap(id => (meta => meta ? [meta.messageId] : [])(dingTalkMeta(store.triggers.get(id)?.meta))).concat(attributed(ticket.id)),
         chats: [...new Set([...(boundChat.get(ticket.id) ? [boundChat.get(ticket.id)!] : []), ...picked(ticket.id)])],
         ...(ticket.ended ? { ended: ticket.ended.outcome } : {}) })),
-      ...matters.list(true).filter(matter=>!store.matterMode || !matter.ticketId).map(matter => ({ kind: 'matter' as const, id: matter.id, title: matter.title,
+      ...matters.list(true).map(matter => ({ kind: 'matter' as const, id: matter.id, title: matter.title,
         messages: [...new Set([...matter.sources.filter(source => source.source === 'DingTalk').map(source => source.reference), ...attributed(matter.id), ...filed(matter.id)])],
         chats: picked(matter.id),
-        ...(matter.ticketId ? { ended: `ticket:${matter.ticketId}` } : matter.closed ? { ended: 'closed' } : {}) })),
+        action: matter.action, next: matter.next, planState: matter.planState,
+        ...(matter.closed ? { ended: 'closed' } : {}) })),
     ]
     await effects.drain()
-    if (kase.recordedDecisions && receiptIndex!==kase.recordedDecisions.length) throw new Error('Unused recorded decisions')
-    return { events, works, calls, recordedDecisions:captured, timeline }
+    const pending=store.db.prepare("SELECT seq,id,source,matter FROM change_event WHERE status='pending' ORDER BY seq").all()
+    const missingFinals=codex.filter(t=>t.final&&!finals.includes(t.turnId)).map(t=>t.turnId)
+    const outcomes=store.db.prepare(`SELECT e.seq,e.source,e.status,a.value->>'$.outcome' outcome,a.value->>'$.target' matter,
+      a.value->>'$.start' start,a.value->>'$.end' end,a.value->>'$.waitingFor' missing FROM change_event e
+      LEFT JOIN assessment_result a ON a.input=e.id AND a.effective=1 ORDER BY e.seq,start`).all()
+    const deliveries=store.db.prepare('SELECT request,attempt,queued,accepted,persisted,started,progress,ended,outcome,error FROM main_delivery ORDER BY rowid').all()
+    const diagnostics={...inbox.diagnostics,pending,finals,missingFinals,outcomes,deliveries,matters:matters.list(true).length,tickets:store.tickets.list().length}
+    const errors=[...transportError?[transportError]:diagnostics.failures,...pending.length?['pending changes: '+pending.length]:[],...missingFinals.length?['missing Codex finals: '+missingFinals.join(',')]:[]]
+    calls=diagnostics.wakeAttempts
+    return { events, works, calls, timeline,diagnostics,...errors.length?{error:errors.join(' | ')}:{},receipts:store.db.prepare('SELECT result FROM command_receipt ORDER BY rowid').all().map(r=>JSON.parse(String(r.result))) }
   } catch (error) {
     return { events, works: [], calls, error: error instanceof Error ? error.message : String(error) }
   } finally {
+    isolated?.dispose()
     store.close()
     rmSync(directory, { recursive: true, force: true })
   }

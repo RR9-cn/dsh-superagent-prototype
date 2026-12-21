@@ -100,7 +100,7 @@ export function OverviewPage() {
         onChanged={reload} />)}</ul>
     </Section>}
     {worksError && <LoadState loading={false} error={worksError}/>}
-    {!works ? null : works.version===1 ? <Dashboard works={works} reload={reloadWorks}/> : <>
+    {!works ? null : works.version===2 ? <Dashboard works={works} reload={reloadWorks}/> : <>
     {steps.length > 0 && <Section title={t('home.now')} count={steps.length} hint={t('home.nowHint')}>
       <ul className="dt-list dt-cards">{steps.map(row => <li key={row.id} className="dt-row dt-link">
         <div className="dt-row-main">

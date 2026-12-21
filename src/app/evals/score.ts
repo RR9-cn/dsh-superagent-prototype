@@ -98,7 +98,7 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
   const workOf = (id: string): WorkSnapshot | undefined =>
     outcome.works.find(work => work.kind === 'ticket' && work.messages.includes(id) && !work.ended?.startsWith('ticket:'))
     ?? outcome.works.find(work => work.kind === 'matter' && work.messages.includes(id))
-  const identity = (work: WorkSnapshot | undefined) => work?.ended?.startsWith('ticket:') ? work.ended.slice(7) : work?.id
+  const identity = (work: WorkSnapshot | undefined) => work?.matterId ?? (work?.ended?.startsWith('ticket:') ? work.ended.slice(7) : work?.id)
   const titleOf = (id: string | undefined) => outcome.works.find(work => work.id === id)?.title
   const first = new Map<string, string>()
   for (const message of messages) {
@@ -113,7 +113,7 @@ export function actuals(kase: EvalCase, outcome: Pick<ReplayOutcome, 'events' | 
     const id = identity(work)
     const began = !!id && first.get(id) === message.messageId
     const action: Action = routed?.route === 'accept' && routed.ticketId ? 'ticket' : routed?.route === 'manual' ? 'manual'
-      : !id ? 'none' : began ? (work?.kind === 'ticket' ? 'ticket' : 'matter') : 'existing'
+      : !id ? 'none' : routed?.route === 'existing' ? 'existing' : began ? (work?.kind === 'ticket' ? 'ticket' : 'matter') : 'existing'
     const step = steps.find(item => owner.get(item.id) === message.messageId)
     const forwarded = outcome.events.some(event => event.type === 'forward' && event.ids.includes(triggerId))
     const followed = outcome.events.find((event): event is Extract<ReplayEvent, { type: 'followup' }> => event.type === 'followup'

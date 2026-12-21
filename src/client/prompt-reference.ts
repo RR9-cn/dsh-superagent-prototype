@@ -19,7 +19,7 @@ const normalize = (text: string): string => text.trim().split(/\r?\n(?:[ \t]*\r?
   .map(paragraph => paragraph.split(/\r?\n/).map(line => line.trim()).join(' ')).join('\n')
 
 const environment = "Execution environment (from this installation's settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:\n{variables}"
-const policyHead = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
+const policyHead = '## Policy\nPolicy version {version}; accept mode {mode}. Host authorization always applies.'
 const pendingEnvironment = 'Execution environment: dsh-superagent is waiting for setup; the management panel names what is missing.'
 
 const originals: Record<string, string> = {
@@ -35,7 +35,7 @@ const originals: Record<string, string> = {
   'runtime/handoff/worker': `${normalize(handoff)}\n${normalize(workerHandoff)}`,
   'runtime/environment': environment,
   'runtime/policy': `${policyHead} The enabled rules, by name and id:\n{rules}`,
-  'runtime/policy/none': `${policyHead} No rule is enabled: a proactive candidate can only be ignored.`,
+  'runtime/policy/none': `${policyHead} No proactive rule is enabled.`,
   communication: normalize(communication),
   scope: normalize(scope),
   delivery: normalize(delivery),

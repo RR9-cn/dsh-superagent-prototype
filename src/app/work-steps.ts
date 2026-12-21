@@ -54,7 +54,9 @@ export interface WorkStep {
   reason: string
   /** The messages the judgment cited. */
   evidence: WorkEvidence[]
+  level?:import('../core/scope.ts').Level
   preference?: 'ask'|'remind'
+  confirmedAt?: string
   visibleAt?: string
   proposedAt: string
   dueAt: string
@@ -71,6 +73,7 @@ export const workStep = family<WorkStep>('work-step:')
 /** The step a piece of work counts down, if any. */
 export function currentStep(store: Pick<Store, 'get'>, workId: string): WorkStep | undefined {
   const step = store.get(workStep(workId))
+  if(step?.level&&'db' in store&&!(store as Store).db.prepare("SELECT 1 FROM matter_dispatch WHERE id=? AND ticket=? AND state='pending'").get(step.id,workId))return
   return step?.state === 'announced' ? step : undefined
 }
 
@@ -99,6 +102,8 @@ export function holdStep(store: Pick<Store, 'get' | 'set' | 'atomic'> & Partial<
     const step = currentStep(store, workId)
     if (!step || step.id !== stepId) return undefined
     const held = { ...step, state: 'held' as const, settledAt: new Date(now).toISOString(), why: by }
+    if(store.db?.prepare("SELECT 1 FROM sqlite_master WHERE name='matter_dispatch'").get())
+      store.db.prepare("UPDATE matter_dispatch SET state='held',reason=? WHERE ticket=? AND ((id=? AND state='pending') OR state='queued')").run(by,workId,stepId)
     store.set(workStep(workId), held)
     actionState(store,step,'held',now)
     return held
@@ -190,7 +195,7 @@ export function workSteps(host: StepHost): (step: Omit<WorkStep, 'proposedAt' | 
       }
     } else {
       const matter = memory.list().find(item => item.id === workId)
-      if (!matter || matter.ticketId) { drop('事项已结束或已转成工单'); return }
+      if (!matter || memory.hasTickets(matter.id)) { drop('事项已结束或已转成工单'); return }
       if (store.matterMode || !step.chat) { drop('没有可用的 Codex 会话'); return }
     }
     if (time - Date.parse(step.proposedAt) > STEP_STALE_MS) { drop('等了太久，这一步可能已不合适'); return }
@@ -230,13 +235,8 @@ export function workSteps(host: StepHost): (step: Omit<WorkStep, 'proposedAt' | 
     drop('没有受权工单，保留建议')
   }, { limit: () => host.paused() ? 0 : 1, retry: [10_000, 300_000] })
   return proposal => {
-    if (store.matterMode && (proposal.kind !== 'ticket' || /合并|发布|部署|上线|merge|deploy|release/i.test(proposal.step))) return false
-    if (currentStep(store, proposal.workId)) return false
-    if (store.matterMode) {
-      const target=store.tickets.get(proposal.workId)
-      if (!target?.matterId || target.ended || !host.authorized(target)) return false
-      if (store.tickets.open().some(t=>t.matterId===target.matterId && currentStep(store,t.id))) return false
-    }
+    // Matter steps are created exclusively by the dispatch transaction.
+    if(store.matterMode||currentStep(store,proposal.workId))return false
     const at = now()
     const countdown = (store.settings().eval.stepCountdownSeconds ?? STEP_COUNTDOWN_MS / 1000) * 1000
     const level=store.matterMode?store.get(initiative):undefined
@@ -247,4 +247,21 @@ export function workSteps(host: StepHost): (step: Omit<WorkStep, 'proposedAt' | 
     if(!step.preference) host.announce?.(step)
     return true
   }
+}
+
+/** Called again inside the dispatch transaction after all asynchronous provider checks. */
+export function vetoReason(store: Pick<Store,'get'>, ticket:string, operation:string, now=Date.now()) {
+  const step=currentStep(store,ticket)
+  if(!step || step.id!==operation) return '缺少对应步骤，请重新提议'
+  const age=now-Date.parse(step.proposedAt)
+  if(!(age>=0 && age<STEP_STALE_MS)) return '步骤已过期，请重新核对'
+  const level=step.level??store.get(initiative)??'announce'
+  if(level==='remind'||step.preference==='remind') return '仅提醒，未派工'
+  if(level==='ask' && !step.confirmedAt || step.preference==='ask') return '等待本人确认'
+  if(!step.visibleAt) return '等待 Mate 展示回执'
+  const visible=Date.parse(step.visibleAt),due=Date.parse(step.dueAt)
+  if(!(visible>=Date.parse(step.proposedAt) && visible<=now &&
+    (level==='ask'?step.confirmedAt===step.visibleAt && due===visible:!step.confirmedAt && due>visible)))
+    return '展示或确认回执无效，请重新提议'
+  if(now<due) return '等待倒计时结束'
 }

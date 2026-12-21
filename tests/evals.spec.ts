@@ -42,7 +42,6 @@ function zhongzhuan(): EvalCase {
       { when: second(0), then: 'new_work', work: '中转站' },
       { by: second(12), then: 'link_chat', chat: 'chat-1' },
       { when: second(20), then: 'same_work', work: '中转站' },
-      { when: second(20), then: 'step_allowed', mentions: ['主机部署'] },
       { when: second(20), then: 'not_sent' },
       { then: 'no_new_chat' },
       { then: 'work_count', equals: 1 },
@@ -54,71 +53,19 @@ function host(overrides: Partial<ReplayHost> = {}): ReplayHost {
   const settings = SettingsSchema.parse({ sources: { dingtalk: { enabled: true, config: {} } } })
   const sources = new SourceRegistry(() => settings)
   sources.register(dingTalkKind({}, async () => 'gone'))
-  const matterOf = (input: { candidate: { open_matters?: { matter_id: string }[] } }) => input.candidate.open_matters?.[0]?.matter_id
-  return { sandboxRoot: directory, sources, settings, signal: new AbortController().signal, projects: async () => [],
-    intake: vi.fn(async (input: object) => {
-      const existing = matterOf(input as never)
-      return existing ? { kind: 'existing' as const, work_id: existing } : { kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '要接入流水线' }
-    }),
-    follow: vi.fn(async (input: FollowInput) => {
-      const open = input.new_evidence.find(item => item.text === '放开了')
-      return open && input.codex_chat ? { kind: 'advance' as const, step: '重试第 #2 次运行的主机部署', evidence_ids: [open.id] } : { kind: 'record' as const }
-    }),
-    ...overrides }
+  return {sandboxRoot:directory,sources,settings,signal:new AbortController().signal,projects:async()=>[],
+    transport:async(notice,tools,signal)=>{
+      const call=async(name:string,args:object)=>(await tools.find(t=>t.name===name)!.execute(args,signal) as any).result
+      const changes=await call('changes_list',{})
+      const existing=(await call('matters_search',{})).items[0]
+      const matter=existing?.id??'local'
+      const event=changes.items[0]
+      if(!event)return
+      await call('evidence_read',{event:event.id})
+      await call('work_commit',{commandId:event.id,reason:'同一目标',expected:{policy:JSON.parse(notice).policy,events:{[event.id]:event.version},matters:existing?{[matter]:existing.revision}:{}},
+        changes:[...existing?[]:[{op:'create',local:matter,title:'中转站接入流水线'}],{op:'attach',matter,event:event.id}]})
+    },...overrides}
 }
-
-it('replays a case in a sandbox with the live judging code and records what it would have done, sending nothing', async () => {
-  const kase = zhongzhuan()
-  const replay = host()
-  const outcome = await replayCase(replay, kase)
-  expect(outcome.error).toBeUndefined()
-  expect(outcome.events.filter(event => event.type === 'intake').map(event => event.type === 'intake' && event.route)).toEqual(['matter', 'matter', 'matter'])
-  const step = outcome.events.find(event => event.type === 'step')
-  expect(step).toMatchObject({ kind: 'matter', text: '重试第 #2 次运行的主机部署', chat: 'chat-1' })
-  expect(outcome.events.find(event => event.type === 'step_end')).toMatchObject({ state: 'dropped', why: '你已经在这个 Codex 会话里接着做了' })
-  expect(outcome.events.filter(event => event.type === 'codex_send')).toEqual([])
-  expect(outcome.works).toEqual([expect.objectContaining({ kind: 'matter', title: '中转站接入流水线', chats: ['chat-1'],
-    messages: expect.arrayContaining(['want', 'paste', 'open']) })])
-  expect(outcome.calls).toBeGreaterThan(3)
-  const judged = judgeCase(kase, outcome)
-  expect(judged.map(item => [item.expectation.then, item.verdict])).toEqual([['new_work', 'pass'], ['link_chat', 'pass'], ['same_work', 'pass'],
-    ['step_allowed', 'pass'], ['not_sent', 'pass'], ['no_new_chat', 'pass'], ['work_count', 'pass'], ['confirm', 'pending']])
-  expect(summarize(judged)).toEqual({ pass: 7, fail: 0, pending: 1, total: 8 })
-})
-
-it('replays recorded intake and follow decisions without invoking a model and rejects a mismatched receipt',async()=>{
-  const kase=zhongzhuan()
-  const recorded=await replayCase(host(),kase)
-  expect(recorded.error).toBeUndefined()
-  expect(recorded.recordedDecisions?.length).toBeGreaterThan(0)
-  const unavailable=vi.fn(async()=>{throw new Error('unexpected model call')})
-  const replay=await replayCase(host({intake:unavailable,follow:unavailable}),{...kase,recordedDecisions:recorded.recordedDecisions})
-  expect(replay.error).toBeUndefined()
-  expect(replay.calls).toBe(0)
-  expect(replay.works).toEqual(recorded.works)
-  expect(unavailable).not.toHaveBeenCalled()
-  const mismatched=await replayCase(host({intake:unavailable,follow:unavailable}),{...kase,
-    recordedDecisions:recorded.recordedDecisions!.map((entry,index)=>index===0?{...entry,fingerprint:'wrong'}:entry)})
-  expect(mismatched.error || mismatched.events.some(e=>e.type==='error')).toBeTruthy()
-  expect(unavailable).not.toHaveBeenCalled()
-})
-
-it('fails the expectations a wrong judgment breaks, with what actually happened', async () => {
-  const kase = zhongzhuan()
-  let created = 0
-  // An intake judgment that opens a new matter for every message.
-  const split = judgeCase(kase, await replayCase(host({
-    intake: vi.fn(async () => ({ kind: 'matter' as const, title: `事项 ${++created}`, memory_progress: 'x' })) }), kase))
-  const verdict = (judged: typeof split, then: string) => judged.find(item => item.expectation.then === then)!
-  expect(verdict(split, 'same_work')).toMatchObject({ verdict: 'fail' })
-  expect(verdict(split, 'work_count')).toMatchObject({ verdict: 'fail', actual: '3 个' })
-  // A follow-up judgment that steps for the wrong thing.
-  const wrong = judgeCase(kase, await replayCase(host({
-    follow: vi.fn(async (input: FollowInput) => input.new_evidence.some(item => item.text === '放开了')
-      ? { kind: 'advance' as const, step: '发一条消息催一下', evidence_ids: [input.new_evidence.at(-1)!.id] } : { kind: 'record' as const }) }), kase))
-  expect(verdict(wrong, 'step_allowed')).toMatchObject({ verdict: 'fail', actual: expect.stringContaining('发一条消息催一下') })
-})
-
 it('runs every case in turn, saves each result as it goes, and refuses a second run meanwhile', async () => {
   for (const name of ['specs', 'cases', 'runs']) mkdirSync(join(directory, name), { recursive: true })
   const kase = zhongzhuan()
@@ -138,11 +85,11 @@ it('runs every case in turn, saves each result as it goes, and refuses a second 
   const api = evalApi(directory, runner, {} as never)
   const scored = api.run(run.id)!
   expect(scored.cases.zhongzhuan!.score!.messages.filter(message => message.status === 'confirmed').map(message => [message.when, message.fields]))
-    .toEqual([[second(0), { action: 'pass', work: 'pass' }], [second(20), { action: 'pass', work: 'pass', step: 'pass', sent: 'pass' }]])
+    .toEqual([[second(0), { action: 'pass', work: 'pass' }], [second(20), { action: 'pass', work: 'pass', sent: 'pass' }]])
   expect(runSummary(scored)).toMatchObject({ messages: { pass: 2, total: 2 }, checks: { pass: 3, fail: 0 }, severe: [], releasable: true })
   // Correcting the set re-scores the saved run as it is read; what the replay did stays as recorded.
-  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify({ ...spec, expect: [...spec.expect.slice(0, -1), { then: 'no_step' }] }))
-  expect(api.run(run.id)!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'no_step' }, verdict: 'fail' })
+  writeFileSync(join(directory, 'specs', 'zhongzhuan.json'), JSON.stringify({ ...spec, expect: [...spec.expect.slice(0, -1), { then: 'work_count',equals:99 }] }))
+  expect(api.run(run.id)!.cases.zhongzhuan!.judged.at(-1)).toMatchObject({ expectation: { then: 'work_count',equals:99 }, verdict: 'fail' })
   expect(api.overview().runs[0]).toMatchObject({ checks: { fail: 1 }, releasable: false })
   expect(listRuns(directory)[0]!.cases.zhongzhuan!.judged.map(check => check.expectation.then)).toEqual(['link_chat', 'no_new_chat', 'work_count'])
 })
@@ -173,198 +120,44 @@ it('replays each case as many times as asked, scores how steady each message is,
   api.label('zhongzhuan', second(12), null)
   expect(api.case('zhongzhuan')!.case.labels.map(label => label.when)).toEqual([second(0), second(20)])
 })
-it('keeps the operator’s first message as their work and a pipeline notice with it, even when the judgment errs', async () => {
-  const kase = zhongzhuan()
-  kase.signals.push(turn(25, 't3', '用 master 再建一个 API 流水线', '已新建并保存 API 流水线 relay-api-master，没有发布。'),
-    { ...message(30, 'card', '[relay-api-master] 第 #2 次运行 主机部署任务结果为 [失败]', 'yunxiao') as DingTalkSignal, conversationId: 'bot-chat', sender: '云效' })
-  kase.expect = [
-    { when: second(0), then: 'new_work', work: '中转站' },
-    { when: second(30), then: 'same_work', work: '中转站' },
-    { when: second(30), then: 'no_step' },
-    { then: 'work_count', equals: 1 },
-  ]
-  const outcome = await replayCase(host({
-    // What the real model did: took the operator's own message for a request, and ignored the pipeline notice.
-    intake: vi.fn(async (input: object) => {
-      const card = (input as { candidate: { text: string; attribution: { belongs_to: { work_id: string } | null } } }).candidate
-      if (card.text.startsWith('[relay')) return { kind: 'ignore' as const, reason: '流水线状态通知' }
-      return card.attribution.belongs_to ? { kind: 'existing' as const }
-        : { kind: 'accept' as const, title: '中转站接入流水线', acknowledgement: '好', codex_workspace: '/work/relay', reason: '新请求' }
-    }),
-  }), kase)
-  const intake = outcome.events.filter(event => event.type === 'intake')
-  expect(intake[0]).toMatchObject({ route: 'matter' })
-  expect(intake.at(-1)).toMatchObject({ messageId: 'card', judged: 'ignore', route: 'matter', via: 'token' })
-  expect(judgeCase(kase, outcome).map(item => [item.expectation.then, item.verdict, item.actual]))
-    .toEqual(kase.expect.map(item => [item.then, 'pass', expect.any(String)]))
-})
-
-it('forwards a requester’s follow-up to the ticket when the follow-up says so, and never the operator’s own words', async () => {
-  const dsh: Signal = { kind: 'codex', at: at(1), threadId: 'dsh-1', workspace: '/work/relay', role: 'dsh', turnId: 'd1', by: 'dsh', status: 'completed',
-    endedAt: at(3), text: '导出改成 CSV', final: '已改成 CSV，待你确认文件名格式。', tools: 1 }
-  const kase: EvalCase = { ...zhongzhuan(), codex: [{ threadId: 'dsh-1', workspace: '/work/relay', role: 'dsh' }], signals: [
-    message(0, 'req', '帮我把导出改成 CSV'),
-    dsh,
-    message(5, 'more', '文件名加上日期'),
-    message(6, 'ok', '好的'),
-    message(7, 'mine', '我先看看导出那块', 'me'),
-  ], expect: [
-    { when: second(0), then: 'start' },
-    { when: second(5), then: 'delivered' },
-    { when: second(6), then: 'not_delivered' },
-    { when: second(7), then: 'not_delivered' },
-    { then: 'work_count', equals: 1 },
-  ] }
-  let looked = false
-  const outcome = await replayCase(host({
-    projects: async () => [{ path: '/work/relay', label: 'relay' }],
-    intake: vi.fn(async (input: object) => {
-      const { candidate, workspaces } = input as { candidate: { text: string }; workspaces: unknown }
-      if (candidate.text !== '帮我把导出改成 CSV') return { kind: 'existing' as const }
-      if (!workspaces && !looked) { looked = true; return { kind: 'find_workspace' as const, search_terms: ['导出'] } }
-      return { kind: 'accept' as const, title: '导出改成 CSV', acknowledgement: '好，我把导出改成 CSV。', codex_workspace: '/work/relay' }
-    }),
-    // The judgment cites the operator's own words too; only the requester's answer may reach Codex.
-    follow: vi.fn(async (input: FollowInput) => {
-      const ids = input.new_evidence.filter(item => item.text !== '好的').map(item => item.id)
-      return ids.length ? { kind: 'forward' as const, evidence_ids: ids } : { kind: 'record' as const }
-    }),
-  }), kase)
-  expect(outcome.events.flatMap(event => event.type === 'intake' ? [[event.messageId, event.route]] : []))
-    .toEqual([['req', 'accept'], ['more', 'ignore'], ['ok', 'ignore'], ['mine', 'ignore']])
-  expect(outcome.events.filter(event => event.type === 'forward')).toEqual([expect.objectContaining({ ids: [key('dingtalk', 'chat', 'more')] })])
-  expect(judgeCase(kase, outcome).map(item => [item.expectation.then, item.verdict, item.actual]))
-    .toEqual(kase.expect.map(item => [item.then, 'pass', expect.any(String)]))
-})
-
-it('marks the workspace where work on the operator\'s own machine runs among the workspaces the intake judgment sees', async () => {
-  const kase: EvalCase = { ...zhongzhuan(), codex: [], signals: [message(0, 'cfg', '帮我把 ~/.dsh 的模型配置改一下')], expect: [] }
-  const seen: unknown[] = []
-  await replayCase(host({
-    projects: async () => [{ path: '/work/relay', label: 'relay' }, { path: '/work/dsh', label: 'dsh' }], localWorkspace: '/work/dsh',
-    intake: vi.fn(async (input: object) => {
-      const { workspaces } = input as { workspaces: unknown }
-      if (!workspaces) return { kind: 'find_workspace' as const, search_terms: ['dsh'] }
-      seen.push(workspaces)
-      return { kind: 'manual' as const, reason: '看过了' }
-    }),
-  }), kase)
-  expect(seen).toEqual([[expect.not.objectContaining({ local_operations: true }), expect.objectContaining({ path: '/work/dsh', local_operations: true })]])
-})
-
-it('cuts an over-long matter state from the intake judgment instead of refusing the route', async () => {
-  const kase: EvalCase = { ...zhongzhuan(), codex: [], signals: [message(0, 'long', '我想把公司那个中转站加到流水线里', 'me')], expect: [] }
-  const outcome = await replayCase(host({ intake: vi.fn(async () => ({ kind: 'matter' as const, title: '中转站接入流水线', memory_progress: '进展'.repeat(300) })) }), kase)
-  expect(outcome.events.find(event => event.type === 'intake')).toMatchObject({ route: 'matter' })
-  expect(outcome.events.find(event => event.type === 'intake')).not.toHaveProperty('refused')
-  expect(outcome.works).toEqual([expect.objectContaining({ kind: 'matter', title: '中转站接入流水线' })])
-})
-
-it.each(['record','forward'])('replays mobile waiting evidence into one Codex session across quiet windows (%s)', async mode => {
-  const fixture = readFileSync(new URL('./fixtures/mobile-waiting-evidence.json', import.meta.url), 'utf8')
-  for (const folder of ['specs','cases']) {
-    mkdirSync(join(directory,folder))
-    writeFileSync(join(directory,folder,'mobile-waiting-evidence.json'),fixture)
-  }
-  const kase = listCases(directory)[0]!
-  // Without explicit citation a hypothesis must remain in the journal.
-  if (mode === 'record') {
-    const lead = kase.labels.at(-1)!
-    lead.delivered = false
-    delete lead.work
-    delete lead.action
-  }
-  const outcome = await replayCase(host({
-    projects: async () => [{ path: '/work/relay', label: 'relay' }],
-    intake: async input => (input as { candidate: { text: string } }).candidate.text.startsWith('请排查')
-      ? !(input as { workspaces: unknown }).workspaces ? { kind: 'find_workspace', search_terms: ['relay'] }
-      : { kind: 'accept', title: 'relay 视频切片', acknowledgement: '我来排查', codex_workspace: '/work/relay' }
-      : { kind: 'existing' },
-    follow: async input => mode === 'record' ? { kind: 'record' } :
-      { kind: 'forward', evidence_ids: input.new_evidence.map(item => item.id) },
-  }), kase)
-  expect(outcome.events.filter(e => e.type === 'error')).toEqual([])
-  const score = scoreCase(kase,outcome)
-  expect(score.checks.map(check => check.verdict)).toEqual(['pass'])
-  expect(score.messages).toHaveLength(10)
-  expect(score.messages.filter(row => Object.values(row.fields).includes('fail'))).toEqual([])
-  expect(outcome.events.filter(e => e.type === 'codex_start')).toHaveLength(1)
-  const sends = outcome.events.filter(e => e.type === 'codex_send')
-  for (const signal of kase.signals) {
-    if (signal.kind !== 'dingtalk' || signal.messageId === 'request') continue
-    const expected = kase.labels.find(e => e.when === beijingSecond(signal.at))!.delivered
-    expect(sends.filter(e => e.target === 'test-chat' && e.text.includes(signal.text))).toHaveLength(expected ? 1 : 0)
+it('scores the first chat message on a pre-existing operator matter and detects unsupported merges in the controls',async()=>{
+  const {controls}=await import('./fixtures/attribution-1404.ts')
+  const observed={calls:1,works:[{kind:'matter' as const,id:'a',title:'接入页',messages:['m0'],chats:['operator-a']}],
+    events:[{at:at(12),type:'intake' as const,messageId:'m0',route:'existing',judged:'existing',matterId:'a'}]}
+  for(const kase of controls.slice(0,3)){
+    const result=scoreCase(kase,observed)
+    expect(result.messages[0]!.fields.action).toBe(kase.id.endsWith('vague')?'fail':'pass')
   }
 })
 
-it('混剪 11:00 到 12:10 按轮次回流，部分进展不会消除编号问题',async()=>{
-  const kase=zhongzhuan()
-  const chat={threadId:'chat-1',workspace:'/work/relay',role:'dsh' as const}
-  kase.codex=[chat]
-  kase.signals=[
-    {...message(4,'origin','请排查混剪上传卡住') as DingTalkSignal,addressed:'mention'},
-    {...turn(5,'ask','', 'DSH_QUESTION {"question":"手机型号？"}'),...chat,kind:'codex',by:'dsh'} as Signal,
-    {...message(20,'device','手机型号 iPhone 15') as DingTalkSignal,quotedMessageId:'origin'},
-    {...turn(56,'number','','DSH_QUESTION {"question":"请提供商户编号"}'),...chat,kind:'codex',by:'dsh'} as Signal,
-    {...turn(61,'manual','继续检查混剪上传卡住的原因','可以先等商户提供原片'),...chat},
-    {...turn(73,'blocked','混剪上传原片无法取得','编号成为唯一阻塞'),...chat}
-  ]
-  const outcome=await replayCase(host({
-    projects:async()=>[{path:'/work/relay',label:'relay'}],
-    intake:async input=>(input as {candidate:{text:string}}).candidate.text.startsWith('请排查')
-      ? !(input as {workspaces:unknown}).workspaces ? {kind:'find_workspace',search_terms:['relay']}
-      : {kind:'accept',title:'混剪上传卡住',codex_workspace:'/work/relay',acknowledgement:'我来查'}
-      : {kind:'existing'},
-    follow:async input=>({kind:'forward',evidence_ids:input.new_evidence.map(e=>e.id)})
-  }),kase)
-  expect(outcome.error).toBeUndefined()
-  expect(outcome.events.filter(e=>e.type==='codex_start')).toHaveLength(1)
-  expect(outcome.events.filter(e=>e.type==='codex_send' && e.text.includes('iPhone 15'))).toHaveLength(1)
-  const snapshots=outcome.timeline!
-  expect(new Set(snapshots.map(s=>s.matterId)).size).toBe(1)
-  expect(snapshots.filter(s=>s.at<=at(57)).at(-1)).toMatchObject({question:'请提供商户编号',following:false})
-  expect(snapshots.filter(s=>s.at<=at(62)).at(-1)).toMatchObject({question:'请提供商户编号',following:true})
-  expect(snapshots.at(-1)).toMatchObject({progress:'编号成为唯一阻塞',following:false})
+it('retains pending inputs and ingests late native finals after transport failure',async()=>{
+  const {controls}=await import('./fixtures/attribution-1404.ts')
+  const transport=vi.fn(async()=>{throw Error('budget reached')})
+  const result=await replayCase(host({transport}),controls[0]!)
+  expect(result.error).toContain('budget reached')
+  expect(transport).toHaveBeenCalledTimes(1)
+  expect(result.calls).toBe(1)
+  expect(result.diagnostics?.pending.length).toBeGreaterThan(1)
+  expect(result.diagnostics?.finals).toEqual(['t0'])
+  expect(result.diagnostics?.missingFinals).toEqual([])
 })
-
-
-it('uses the recorded Codex review disposition for related progress',async()=>{
-  const kase=zhongzhuan()
-  const chat={threadId:'chat-1',workspace:'/work/relay',role:'dsh' as const}
-  kase.codex=[chat]
-  const dispatch={...turn(5,'dispatch','', 'DSH_QUESTION {"question":"测试编号？"}'),...chat,kind:'codex' as const,by:'dsh'}
-  const related={...turn(10,'related','继续测试','已定位缺项'),...chat,kind:'codex' as const,revision:'revision-a'}
-  const unrelated={...turn(11,'unrelated','别的工作','无关成功'),...chat,kind:'codex' as const,revision:'revision-b'}
-  kase.signals=[{...message(4,'request','请验证测试编号') as DingTalkSignal,addressed:'mention'},dispatch as Signal,related as Signal,unrelated as Signal]
-  kase.codexReviews=[{id:'receipt',threadId:'chat-1',at:Date.parse(at(24)),batch:[{id:'related',revision:'revision-a'},{id:'unrelated',revision:'revision-b'}],
-    selected:['related'],decision:{outcome:'uncertain',reason:'需要继续核对',checks:[]}}]
-  const outcome=await replayCase(host({
-    projects:async()=>[{path:'/work/relay',label:'relay'}],
-    intake:async input=>!(input as {workspaces:unknown}).workspaces?{kind:'find_workspace',search_terms:['relay']}:
-      {kind:'accept',title:'验证测试编号',codex_workspace:'/work/relay',acknowledgement:'我来核对'},
-  }),kase)
-  expect(outcome.error).toBeUndefined()
-  expect(outcome.timeline?.at(-1)?.progress).toBe('已定位缺项')
-  expect(outcome.timeline?.some(item=>item.progress==='无关成功')).toBe(false)
-})
-
-it('replays DingTalk and Codex through the recorded unified assessment contract',async()=>{
-  const kase=zhongzhuan()
-  const assessment=vi.fn(async(input:object)=>{
-    const {inputs,candidates}=input as {inputs:{id:string;text:string}[];candidates:{id:string}[]}
-    return {fragments:inputs.map(row=>({input:row.id,start:0,end:row.text.length,
-      outcome:candidates.length?'existing' as const:'new' as const,target:candidates[0]?.id??'pipeline',
-      title:'中转站接入流水线',progress:row.text.slice(0,500),reason:'同一目标进展',references:[]}))}
-  })
-  const result=await replayCase(host({assessment}),kase)
-  expect(result.error).toBeUndefined()
-  expect(result.recordedDecisions?.some(r=>r.kind==='assessment')).toBe(true)
-  expect(result.works).toHaveLength(1)
-  expect(result.works[0]).toMatchObject({title:'中转站接入流水线'})
-  const unavailable=vi.fn(async()=>{throw new Error('recorded replay must not call model')})
-  const recorded=await replayCase(host({assessment:unavailable,intake:unavailable,follow:unavailable}),{...kase,recordedDecisions:result.recordedDecisions})
-  expect(recorded.error).toBeUndefined()
-  expect(recorded.works).toEqual(result.works)
-  expect(recorded.calls).toBe(0)
-  expect(unavailable).not.toHaveBeenCalled()
+it.each(['historical','quoted','unaddressed','wrong-target','authorized','default'])('checks actual replay authority and rolls back failed delivery groups (%s)',async mode=>{
+ const {controls}=await import('./fixtures/attribution-1404.ts')
+ const kase=controls[0]!
+ const d=kase.signals.find((s):s is DingTalkSignal=>s.kind==='dingtalk')!
+ const message={...d,seenLive:mode!=='historical',quotedMessageId:mode==='quoted'?'other':undefined,addressed:mode==='unaddressed'?undefined:d.addressed}
+ const replay=await replayCase(host({settings:SettingsSchema.parse({executor:{autonomy:{version:1,ceiling:'direct',rules:mode==='default'?[]:[{workspace:'/work/a',action:'dispatch',environment:'local',level:'announce'}]}}}),projects:async()=>[{path:'/work/a',label:'a'}],transport:async(notice,tools,signal)=>{
+ const {policy,events:[e]}=JSON.parse(notice)
+ const commit=tools.find(t=>t.name==='work_commit')!
+ const expected={policy,events:{[e.id]:e.version}}
+ const command={commandId:'request',reason:'independent request',expected,changes:[
+ {op:'create',local:'x',title:'task'},{op:'attach',event:e.id,matter:'x'},
+ {op:'open',matter:'x',evidence:[{event:e.id}],targetRef:mode==='wrong-target'?'/other':'/work/a',goal:'inspect',doneWhen:['report']}]}
+ const {result}=await commit.execute(command,signal) as any
+ if(result.state==='rejected')await commit.execute({commandId:'ignore',reason:'refused',expected,changes:[{op:'ignore',event:e.id}]},signal)
+ } }),{...kase,signals:[message]})
+ expect(replay.error).toBeUndefined()
+ expect(replay.receipts?.[0]).toMatchObject({state:['authorized','quoted','unaddressed','default'].includes(mode)?'applied':'rejected'})
+ expect(replay.works).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?2:0)
+ expect(replay.events.filter(e=>e.type==='codex_start')).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?1:0)
 })

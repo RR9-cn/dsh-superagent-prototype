@@ -35,9 +35,9 @@ it('reads the Chinese reference across views without changing saved prompts or t
   expect(text()).toContain('My English draft.')
   expect(document.querySelector('textarea, .dt-savebar')).toBeNull()
   await click(builtInItem(zh['promptPart.runtime/dispatch']))
-  expect(text()).toContain('候选卡包含来源引用')
+  expect(text()).toContain('按交付目标和验收标准核对所有工单')
   await click(tab(zh.promptViewFull))
-  expect(text()).toContain('候选卡包含来源引用')
+  expect(text()).toContain('按交付目标和验收标准核对所有工单')
   expect(text()).toContain('My English draft.')
   expect(document.querySelector('.dt-preview-part[data-editable]')).toBeNull()
   const preview = server.requests.filter(request => request.path === 'prompts/preview').at(-1)
@@ -65,7 +65,7 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   await click(tab(zh.promptViewFull))
   // The full prompt shows every part, team or built in, as editable, in the order the Session reads them.
   const parts = all('.dt-preview-part').map(part => [part.querySelector('b')?.textContent, part.hasAttribute('data-editable')])
-  expect(parts.slice(0, 5)).toEqual([['共享约定', true], ['主 Session 角色', true], ['沟通方式', true], ['工单范围', true], ['交付要求', true]])
+  expect(parts.slice(0, 5)).toEqual([['主 Session 角色',true],['沟通方式',true],['主 Session 接单约束',true],['路由',true],['策略（没有启用的规则时）',true]])
   expect(text()).toContain('Custom communication rule')
   await click(all('.dt-preview-part').find(part => part.querySelector('b')?.textContent === '沟通方式')!.querySelector('button')!)
   await click(zh.promptResetSection)
@@ -158,7 +158,7 @@ it('edits a built-in part as an override of its built-in text, marks it changed,
   const shared = builtInParts()['runtime/shared']!
   await click(builtInItem(zh['promptPart.runtime/shared']))
   expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe(shared.text)
-  expect(text()).toContain(zh['promptReadBy.both'])
+  expect(text()).toContain(zh['promptReadBy.worker'])
   await type(field<HTMLTextAreaElement>(zh.promptBody), 'Shared, the team way.')
   expect(builtInItem(zh['promptPart.runtime/shared']).querySelector('.dt-changed-tag')?.textContent).toBe(zh.promptChanged)
   await click(zh.save)
@@ -166,6 +166,11 @@ it('edits a built-in part as an override of its built-in text, marks it changed,
   expect(server.prompts.current.config.overrides).toEqual({ 'runtime/shared': { text: 'Shared, the team way.', base: builtInBase(shared.text) } })
   // The full prompt reads the override in place of the built-in text, compared with the defaults.
   await click(tab(zh.promptViewFull))
+  await act(async()=>{
+    const target=field<HTMLSelectElement>(zh.promptPreviewTarget)
+    target.value='worker'
+    target.dispatchEvent(new Event('change',{bubbles:true}))
+  })
   expect(all('.dt-preview-part ins').map(line => line.textContent)).toContain('Shared, the team way.\n')
   await click(all('.dt-preview-part[data-editable] button')[0]!)
   await click(zh.promptResetSection)
@@ -248,6 +253,11 @@ it('shows a draft\'s template of a generated part filled, and names a part by it
   await click(builtInItem(zh['promptPart.runtime/environment']))
   await type(field<HTMLTextAreaElement>(zh.promptBody), 'Where you work:\n{variables}')
   await click(tab(zh.promptViewFull))
+  await act(async()=>{
+    const target=field<HTMLSelectElement>(zh.promptPreviewTarget)
+    target.value='worker'
+    target.dispatchEvent(new Event('change',{bubbles:true}))
+  })
   const environment = all('.dt-preview-part').find(part => part.querySelector('b')?.textContent === zh['promptPart.runtime/environment'])!
   expect(environment.querySelector('pre')?.textContent).toBe('Where you work:\n')
   await click(tab(zh.promptViewEdit))

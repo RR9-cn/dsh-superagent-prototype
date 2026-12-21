@@ -82,7 +82,7 @@ export function openWorks(store: Store, now = Date.now(), follow = false): Work[
   })
   const history = follow && store.matterMode ? store.tickets.list() : []
   const matters = memory.list().filter(matter => !matter.dismissed && (store.matterMode && follow
-    || !matter.ticketId && matter.action !== 'none' && matter.at >= since))
+    || matter.action !== 'none' && matter.at >= since))
     .map((matter: Matter): Work => {
       const dingtalk = matter.sources.filter(source => source.source === 'DingTalk')
       const extra = linked(matter.id)

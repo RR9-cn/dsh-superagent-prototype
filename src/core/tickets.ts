@@ -36,6 +36,7 @@ export class Tickets extends EnginePart {
    */
   create(id: string, decisionId: string, mandate: Mandate, evaluation: Pick<Evaluation, 'triggerIds' | 'primary'>,
     outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, at: string): void {
+    if(this.repo.matterMode) throw new Error('Only a matter decision may open a ticket')
     const { triggerIds } = evaluation
     // Fall back to the last trigger for Evals recorded before `primary` existed.
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
@@ -198,7 +199,7 @@ export class Tickets extends EnginePart {
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
-    this.options.executor.start(ticket, assignment)
+    if(!this.repo.matterMode) this.options.executor.start(ticket, assignment)
     return ticket
   }
   /**
@@ -272,7 +273,7 @@ export class Tickets extends EnginePart {
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket) && !executorNote
     if (!held) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
-    if (!liveTicket(ticket) || held) return
+    if (this.repo.matterMode || !liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
@@ -291,6 +292,7 @@ export class Tickets extends EnginePart {
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
+    if(this.repo.matterMode) return
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
@@ -302,7 +304,7 @@ export class Tickets extends EnginePart {
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
     this.repo.tickets.save(ticket)
-    this.options.executor.start(ticket, assignment)
+    if(!this.repo.matterMode) this.options.executor.start(ticket, assignment)
     this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
   }
   /** The Triggers of a ticket's trigger Inputs, or of those of them whose Input ids are `ids`. */
@@ -360,7 +362,7 @@ export class Tickets extends EnginePart {
     const input: TicketInput = { id: key('input', ticket.id, 'restart', assignment.id), kind: 'text', text: note, at }
     ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
     this.repo.tickets.save(ticket)
-    this.options.executor.start(ticket, assignment)
+    if(!this.repo.matterMode) this.options.executor.start(ticket, assignment)
   }
   /**
    * Put back, ahead of what waits, the Trigger Inputs delivered to `replaced` that no step of its worker took: a cancel may
@@ -417,7 +419,7 @@ export class Tickets extends EnginePart {
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
   private newAssignment(ticket: Ticket): Assignment {
-    const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
+    const assignment: Assignment = { target:ticket.assignments.at(-1)?.target, id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
     ticket.assignments.push(assignment)
     delete ticket.delivery
     return assignment

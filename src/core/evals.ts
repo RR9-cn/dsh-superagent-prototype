@@ -65,7 +65,7 @@ export class Evals extends EnginePart {
     thread.expired = expired
     thread.pending = [...triggerIds, ...thread.pending.filter(item => !triggerIds.includes(item))]
     this.repo.threads.save(thread)
-    this.options.assessor.release?.(id)
+    this.options.assessor?.release?.(id)
   }
   /** Start one Eval of the Triggers queued on a Thread, judged by the gate, and ask the assessor for it. */
   start(threadKeyValue: string, policy: Policy): void {
@@ -115,7 +115,7 @@ export class Evals extends EnginePart {
       this.repo.triggers.saveDisposition(trigger.id, { ...(this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }), evalId })
     }
     this.emit('eval.started', { evalId, threadKey: thread.key, triggerIds: thread.evaluating.triggerIds, strength: strongest.strength })
-    this.options.assessor.request(this.candidateOf(thread))
+    this.options.assessor!.request(this.candidateOf(thread))
   }
   /** The candidate of the Eval that holds `triggerId`, or undefined while no Eval holds it. */
   candidate(triggerId: string): Candidate | undefined {
@@ -348,7 +348,7 @@ export class Evals extends EnginePart {
     if (thread.evaluating?.id !== evaluation.id) return decision
     delete thread.evaluating; delete thread.expired
     this.repo.threads.save(thread)
-    this.options.assessor.release?.(evaluation.id)
+    this.options.assessor?.release?.(evaluation.id)
     return decision
   }
   private record(thread: Thread, evaluation: Evaluation, outcome: Finished): Decision {

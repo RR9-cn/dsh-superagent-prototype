@@ -28,6 +28,10 @@ export class Intake extends EnginePart {
       return 'filtered'
     }
     this.repo.triggers.save(trigger)
+    if(this.repo.matterMode){
+      this.repo.triggers.saveDisposition(trigger.id,{recordedOnly:true,fanout:[],at})
+      return 'stored'
+    }
     const keys = trigger.threads.map(threadKey)
     // Track reached tickets and whether they were reached only via context threads (a ticket's own thread makes `context` false).
     const reached = new Map<string, { ticket: Ticket; context: boolean }>()

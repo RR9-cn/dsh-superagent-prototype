@@ -80,7 +80,10 @@ it('sends one notice per person stage to the operator, and maps the sent message
   const value = ticket()
   ticket('working', { assignments: [{ id: 'w', state: 'running', createdAt: at }], attention: undefined })
   const { command, calls } = dws()
-  const { effects } = start(command)
+  const { effects,notify } = start(command)
+  await effects.idle()
+  expect(calls).toEqual([])
+  notify(value,'attention')
   await effects.idle()
   const sends = () => calls.filter(args => args.includes('+messages-send') || args.includes('+messages-reply'))
   expect(sends()).toHaveLength(1)
@@ -95,6 +98,9 @@ it('sends one notice per person stage to the operator, and maps the sent message
   store.tickets.save({ ...value, assignments: [{ ...value.assignments[0]!, report: { state: 'blocked', at: new Date(clock).toISOString(), summary: '缺权限' } }],
     attention: undefined } as Ticket)
   clock += 60_000
+  await effects.idle()
+  expect(sends()).toHaveLength(1)
+  notify(store.tickets.get(value.id)!,'attention')
   await effects.idle()
   expect(sends()).toHaveLength(2)
   // Once the self-chat is known, a later notice quotes the ticket's latest message there, keeping one chain.
@@ -140,6 +146,7 @@ it('skips a queued notice once the ticket moved on, and never resends after a lo
   const { command, calls } = dws({ status: () => delivered ? { messageRef: { openConversationId: self, openMessageId: 'msg-late' } } : {} })
   const { effects, notify } = start(command)
   const value = ticket()
+  notify(value,'attention')
   await effects.idle()
   expect(calls.filter(args => args.includes('+messages-send'))).toHaveLength(1)
   delivered = true

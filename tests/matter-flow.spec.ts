@@ -11,7 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { workList, workDetail } from '../src/app/views/works.ts'
 import { Store } from '../src/app/store.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
-import { reconcileOperator, recordActivity, following, observeTurn, returnIndependent, related, operatorCandidates } from '../src/app/matter-return.ts'
+import { recordActivity, following, observeTurn, returnEvidence, operatorCandidates } from '../src/app/matter-return.ts'
 import { reminderState } from '../src/app/ticket-reminders.ts'
 import { mateSnapshot } from '../src/app/mate.ts'
 import type { Ticket } from '../src/core/index.ts'
@@ -21,13 +21,16 @@ let dir:string, store:Store, id:string
 const at = (minute:number) => new Date(Date.UTC(2026,11,19,3,minute)).toISOString()
 const title = '混剪上传后自动切片卡住'
 const request = '排查混剪上传'
-const make = (name:string):Ticket => ({
+const make = (name:string):Ticket => {
+  store.db.prepare("INSERT OR IGNORE INTO matter_decision VALUES(?,?,?,'open',?,?)").run('decision-'+name,id,name,JSON.stringify({ticket:name}),at(0))
+  return ({
   id:name, title, matterId:id, createdAt:at(0),updatedAt:at(53),decisionId:'decision-'+name,
   executionTarget:'codex',origin:{triggerId:name,triggerIds:[name]},channels:[],inputs:[],undelivered:[],
-  mandate:{actor:{source:'dingtalk',id:'requester'},scope:request,strength:'explicit',policyVersion:'1',basis:{via:'addressed',addressed:'mention'}},
+  brief:{goal:title,request,doneWhen:['复核上传'],evidence:[name]},
+  mandate:{grant:{source:name,workspace:dir,version:'1',dedicated:false},actor:{source:'dingtalk',id:'requester'},scope:request,strength:'explicit',policyVersion:'1',basis:{via:'addressed',addressed:'mention'}},
   attention:{id:'question-'+name,question:'请提供商户编号'},
   assignments:[{id:'run-'+name,state:'running',createdAt:at(0),report:{state:'waiting',summary:'等待编号',at:at(53)}}]
-})
+})}
 const turn = (minute:number,text:string,final=''):ThreadTurn => ({
   id:'turn-'+minute,by:'operator',startedAt:Date.parse(at(minute)),status:'completed',text,final,items:[]
 })
@@ -60,20 +63,24 @@ it('keeps a stable owner and rolls back a duplicate decision or mismatched actio
 it('requires task evidence after the current dispatch, even in the bound thread',()=>{
   const ticket=make('t-mix')
   const yes=turn(57,'继续检查混剪上传卡住的原因')
-  for(const text of ['另外一个项目的头像上传有问题，先检查一下','可以先改一下商户列表颜色吗','上传有问题','商户列表颜色']) {
-    expect(related(turn(58,text),ticket,request)).toBe(false)
+  // Identical wording and topic changes are both candidates. Only reviewed turns can mutate state.
+  for(const text of [request,'另外一个项目的头像上传有问题','上传有问题']){
+    const candidate=turn(58,text)
+    expect(operatorCandidates([candidate],'dispatch',0)).toEqual([candidate])
+    observeTurn(store,ticket,'bound',candidate)
+    expect(store.db.prepare('SELECT * FROM matter_turn').all()).toEqual([])
   }
-  expect(related(yes,ticket,request)).toBe(true)
   expect(operatorCandidates([{...yes,startedAt:1},yes],'dispatch',Date.parse(at(53)))).toEqual([yes])
 })
 
 it('keeps the question while following partial progress, ignores replays and raises renewed blockers',()=>{
   const ticket=make('t-mix')
   store.tickets.save(ticket)
-  new MatterMemory(store).syncTicket(ticket)
   expect(reminderState(store,ticket)).toBeDefined()
   const partial=turn(58,'继续检查混剪上传卡住的原因','已定位异常，可以先等商户提供原片')
-  observeTurn(store,ticket,'bound',partial)
+  observeTurn(store,ticket,'bound',partial,true)
+  expect(following(store,ticket)).toBe(false)
+  returnEvidence(store,ticket,at(58),partial.final!,partial.final!,'Codex · bound · turn-58',true)
   expect(following(store,ticket)).toBe(true)
   expect(reminderState(store,ticket)).toBeUndefined()
   expect(mateSnapshot(store).tickets[0]?.stage).toBe('idle')
@@ -96,34 +103,18 @@ it('keeps the question while following partial progress, ignores replays and rai
   expect(store.tickets.get(ticket.id)?.attention?.question).toBe('请提供商户编号')
   store.close()
   store=new Store(join(dir,'test.db'),undefined,true)
-  observeTurn(store,ticket,'bound',partial)
+  observeTurn(store,ticket,'bound',partial,true)
   expect(store.db.prepare('SELECT turn FROM matter_turn').all()).toHaveLength(1)
-  observeTurn(store,ticket,'bound',turn(70,'混剪上传原片无法取得','编号成为唯一阻塞'))
+  returnEvidence(store,ticket,at(70),'编号成为唯一阻塞','','问题仍有效',false)
   observeTurn(store,ticket,'bound',turn(57,'混剪上传可以先等原片'))
   expect(reminderState(store,ticket)).toBeDefined()
   expect(new MatterMemory(store).list()[0]?.progress).toBe('编号成为唯一阻塞')
   expect(mateSnapshot(store).tickets[0]?.stage).toBe('person')
 })
 
-it('requires a verified tool result for an independent test goal and never backfills a ticket',()=>{
-  const memory=new MatterMemory(store)
-  const goal='运行 `pnpm test`'
-  const testId=memory.applyFollowup(undefined,{title:goal,progress:'待验证',next:goal,action:'wait'},
-    [{evidenceId:'check',source:'DingTalk',group:'chat',reference:'test',at:at(0),content:goal}])!
-  const snapshot=memory.list().find(m=>m.id===testId)!
-  const operator=turn(10,goal,'我跑完了')
-  returnIndependent(store,snapshot,'bound',operator)
-  expect(memory.list().some(m=>m.id===testId)).toBe(true)
-  returnIndependent(store,snapshot,'bound',{...operator,items:[
-    {type:'CommandExecution',id:'command',command:'pnpm test',status:'completed',exit_code:0,aggregated_output:'Tests passed'}
-  ]})
-  expect(memory.list(true).find(m=>m.id===testId)?.closed?.reference).toBe(operator.id)
-  expect(store.tickets.list()).toEqual([])
-})
-
 it('keeps necessary approvals visible and refuses stale edits',()=>{
   const ticket=make('t-permission')
-  ticket.attention={id:'approval',question:'是否批准发布？'}
+  ticket.attention={id:'approval',requiresApproval:true,question:'是否批准发布？'}
   store.tickets.save(ticket)
   const memory=new MatterMemory(store)
   const revision=Number(store.db.prepare('SELECT max(revision) AS r FROM matter_change WHERE matter=?').get(id)?.r)
@@ -179,7 +170,11 @@ it('shares one live source cursor through zero, overlapping and ended deliveries
     const binding=store.db.prepare('SELECT * FROM follow_binding').all()
     expect(binding).toMatchObject([{work_id:id,group_id:'chat'}])
     const shared=add('shared',id)
-    const tickets=['a','b'].map(name=>({...make(name),origin:{triggerId:shared,triggerIds:[shared]}}))
+    const tickets=['a','b'].map(name=>{
+      const ticket=make(name)
+      ticket.mandate.grant!.source=shared
+      return {...ticket,origin:{triggerId:shared,triggerIds:[shared]}}
+    })
     tickets.forEach(t=>store.tickets.save(t))
     system.follow.refresh()
     const ambiguous=add('overlap')
@@ -247,7 +242,7 @@ it('searches evidence across groups, excludes denied matters and distinguishes c
   expect(list('stopped').total).toBe(0)
 })
 
-it('never dispatches a reminder or pending approval on timeout, and refuses release steps',async()=>{
+it('refuses every legacy matter proposal without a dispatch decision',async()=>{
   const {Effects}=await import('../src/app/effects.ts')
   const {HealthBoard}=await import('../src/infra/health.ts')
   const {initiative,workSteps,currentStep,holdStep,STEP_COUNTDOWN_MS}=await import('../src/app/work-steps.ts')
@@ -262,12 +257,12 @@ it('never dispatches a reminder or pending approval on timeout, and refuses rele
     expect(propose({...proposal,id:'release',step:'合并并发布'})).toBe(false)
     for(const level of ['remind','ask'] as const){
       store.set(initiative,level)
-      expect(propose({...proposal,id:level,step:'核对上传进度'})).toBe(true)
+      expect(propose({...proposal,id:level,step:'核对上传进度'})).toBe(false)
       now+=STEP_COUNTDOWN_MS+1
       await effects.idle()
-      expect(currentStep(store,ticket.id)?.preference).toBe(level)
+      expect(currentStep(store,ticket.id)).toBeUndefined()
       expect(note).not.toHaveBeenCalled()
-      expect(holdStep(store,ticket.id,level,'Mate')?.state).toBe('held')
+      expect(holdStep(store,ticket.id,level,'Mate')).toBeUndefined()
     }
   } finally { await effects.drain() }
 })
@@ -362,6 +357,7 @@ it('offers all human replies after dispatch without classifying their subject',(
 
 it('does not treat a single scope match as acceptance of sibling work, even after both tickets ended',()=>{
   const first=make('first')
+  first.mandate.scope=title
   const second=make('second')
   const done: Ticket = {...first,mandate:{...first.mandate,scope:title},attention:undefined,
     ended:{at:at(80),outcome:'completed',by:'executor'}}
@@ -369,11 +365,7 @@ it('does not treat a single scope match as acceptance of sibling work, even afte
   store.tickets.save(second)
   store.tickets.save(done)
   const memory=new MatterMemory(store)
-  const attempt=()=>reconcileOperator(store,done,'thread','verified',{outcome:'pass',reason:'已验证',checks:[],
-    reassessment:{kind:'goal_met',evidenceId:'check',quote:'处理成功',next:''}})
-  attempt()
   expect(memory.list(true)[0]?.closed).toBeUndefined()
   store.tickets.save({...second,attention:undefined,ended:done.ended})
-  attempt()
   expect(memory.list(true)[0]?.closed).toBeUndefined()
 })

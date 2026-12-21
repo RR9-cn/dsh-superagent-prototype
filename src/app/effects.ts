@@ -18,7 +18,7 @@ export interface EffectPayloads {
   'review-session-archive': Record<string, never>
   /** Ask Codex Desktop through its relay whether it answers, so the overview can say when it does not. */
   'codex-relay-check': Record<string, never>
-  /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
+  'main-card': Record<string,never>
   assessment: { triggerId: string }
   /** Legacy queue kind read during upgrades. The key is the Assignment ID. */
   launch: { ticketId: string; assignmentId: string }
@@ -31,9 +31,6 @@ export interface EffectPayloads {
   'codex-memory-pull': Record<string, never>
   /** Send and verify the current assignment in the bound Codex Desktop chat. */
   'codex-executor': { ticketId: string }
-  'codex-acceptance': { ticketId: string; turnId: string; operatorTurn?: string }
-  /** Look at the Codex chats of open tickets for the operator's own turns. */
-  'codex-operator-watch': Record<string, never>
   'codex-consumption': { thread?: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
@@ -45,7 +42,6 @@ export interface EffectPayloads {
   /** Sends a ticket creation, review request, reminder or completion to the operator's Gmail account. Older queued completions use endedAt. */
   'gmail-delivery': { ticketId: string; recipient: string } & ({ createdAt: string } | { reviewAt: string } | { reminderKey: string } | { endedAt: string })
   /** Checks open Codex tickets for one that has waited for a person too long, and reminds once per waiting state. */
-  'ticket-reminders': Record<string, never>
   /** Looks for open work, Codex tickets and matters, whose DingTalk conversations have new, settled messages. */
   'work-followup-scan': Record<string, never>
   /** Judges a piece of work's new messages once: record, advance one step or done; the key is the work ID. */
@@ -57,7 +53,6 @@ export interface EffectPayloads {
   /** Sends one message about a piece of work to the operator's self-chat; the key is the message ID. */
   'dingtalk-say': { text: string; workId: string }
   /** Checks open Codex tickets for a new person stage that has no notice yet. */
-  'dingtalk-notify-scan': Record<string, never>
 }
 export type EffectKind = keyof EffectPayloads
 interface Handler<K extends EffectKind> {

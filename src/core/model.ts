@@ -118,6 +118,7 @@ interface Received { source?: string; scope?: Record<string, unknown>; row?: str
  * `sender` names the allowed sender at acceptance time, and `rules` the rules an assessment matched.
  */
 export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
+  | { via: 'scope';addressed?:never }
   | { via: 'addressed'; addressed: 'mention' | 'direct' }
   | { via: 'followup'; authority?: string }
   | { via: 'admission'; cell: AdmissionCell; addressed?: 'mention' | 'direct'; observation?: { mode: AcceptMode } }
@@ -128,6 +129,8 @@ export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
 
 /** Immutable authorization produced by an accept decision; execution is bounded by it and it never changes. */
 export interface Mandate {
+  authorization?:import('./scope.ts').Authorization
+  grant?: { source: string; version: string; workspace: string; dedicated: boolean }
   strength: Strength
   policyVersion: string
   /** How the gate admitted it, for re-validation and audit. */
@@ -219,14 +222,21 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  */
 export type ReportState = 'progress' | 'waiting' | 'review' | 'ready' | 'blocked' | 'failed' | 'dropped'
 /** Binding between a ticket and one executor instance. */
+export interface ExecutionTarget {
+  provider:string
+  workspace:string
+  threadId?:string
+  operatorTurn?:{id:string;version:string}
+}
 export interface Assignment {
+  target?:ExecutionTarget
   id: string
   state: AssignmentState
   createdAt: string
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string; origin?: 'acceptance' }
+  report?: { answers?:string; state: ReportState; summary: string; at: string; origin?: 'acceptance' }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -280,9 +290,10 @@ export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
-export interface Attention { id: string; question: string; triggerId?: string }
+export interface Attention { requiresApproval?:boolean; id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
+  brief?: { goal: string; doneWhen: string[]; evidence: string[]; request: string }
   matterId?: string
   id: string
   title: string
@@ -314,9 +325,9 @@ export interface Ticket {
   origin: { triggerId: string; triggerIds: string[] }
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
-  /** Accepted executor route. Absent on historical tickets whose executor was retired. */
+  /** Read projections of the current assignment. Never persisted on a matter ticket. */
   executionTarget?: 'codex'
-  codexTarget?: { workspace: string; threadId?: string }
+  codexTarget?: { workspace: string; threadId?: string; operatorTurn?: {id:string; version:string} }
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
 }

@@ -19,10 +19,11 @@ export interface CaseRun {
   /** Each message scored against the case's labels as they are when the run is read. */
   score?: CaseScore
   /** Further replays of the same case in the same run, to tell steady results from ones that vary. */
-  attempts?: { calls: number; events: ReplayEvent[]; works: WorkSnapshot[]; error?: string }[]
+  attempts?: { diagnostics?:ReplayOutcome['diagnostics']; calls: number; events: ReplayEvent[]; works: WorkSnapshot[]; error?: string }[]
   events: ReplayEvent[]
   works: WorkSnapshot[]
-  recordedDecisions?: ReplayOutcome['recordedDecisions']
+  diagnostics?:ReplayOutcome['diagnostics']
+  receipts?: ReplayOutcome['receipts']
 }
 export interface EvalRun {
   id: string
@@ -101,11 +102,11 @@ export class EvalRunner {
           save(this.host.directory, run)
           const outcome = await this.host.replay(kase, signal)
           Object.assign(entry, { status: outcome.error ? 'failed' : 'done', endedAt: new Date().toISOString(), calls: outcome.calls,
-            events: outcome.events, works: outcome.works, recordedDecisions:outcome.recordedDecisions, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
+            events: outcome.events, works: outcome.works, diagnostics:outcome.diagnostics,receipts:outcome.receipts, judged: judgeCase({ ...kase, expect: kase.checks }, outcome), ...(outcome.error ? { error: outcome.error } : {}) })
           save(this.host.directory, run)
           for (let attempt = 1; attempt < repeat && !signal.aborted && !outcome.error; attempt++) {
             const again = await this.host.replay(kase, signal)
-            entry.attempts = [...entry.attempts ?? [], { calls: again.calls, events: again.events, works: again.works, ...(again.error ? { error: again.error } : {}) }]
+            entry.attempts = [...entry.attempts ?? [], { diagnostics:again.diagnostics,calls: again.calls, events: again.events, works: again.works, ...(again.error ? { error: again.error } : {}) }]
             entry.calls += again.calls
             if (again.error) Object.assign(entry, { status: 'failed', error: again.error })
             save(this.host.directory, run)

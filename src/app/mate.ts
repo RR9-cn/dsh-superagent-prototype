@@ -35,8 +35,8 @@ function mateTicket(ticket: Ticket, codexThreadId?: string, remindedAt?: string,
   const stage = ticketStage(ticket)
   const summary = ticket.attention?.question ?? ticket.delivery?.error ?? report?.summary ?? ''
   return { id: ticket.id, title: ticket.title, ...stage, executionTarget: ticket.executionTarget,
-    source: ticket.mandate.actor.source, strength: ticket.mandate.strength,
-    ...(ticket.mandate.scope ? { scope: preview(ticket.mandate.scope, 160) } : {}), updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
+    source: (ticket.mandate.authorization?.facts[0] as {source?:string}|undefined)?.source??ticket.mandate.actor.source, strength: ticket.mandate.strength,
+    ...(ticket.mandate.scope ? { scope:ticket.mandate.authorization?[ticket.mandate.authorization.workspace,ticket.mandate.authorization.environment,'委托 Codex','v'+ticket.mandate.authorization.version].join(' · '):preview(ticket.mandate.scope,160) } : {}), updatedAt: ticket.updatedAt, reportAt: report?.at, endedAt: ticket.ended?.at,
     summary: preview(stage.stage === 'person' && stage.action === 'acceptance_failed'
       ? summary.replace(/^自动验收未通过\n/, '') : summary, 220),
     ...(codexThreadId ? { codexThreadId } : {}), ...(remindedAt ? { remindedAt } : {}),
@@ -61,7 +61,7 @@ function waitingOf(store: Store, ticket: Ticket): MateWaiting | undefined {
  * Ones not updated for three days are listed apart, so they can be cleared up without crowding the current ones.
  */
 function watchedMatters(store: Store, matters: readonly Matter[], now: number) {
-  const open = matters.filter(matter => !matter.ticketId && (matter.action === 'act' || matter.action === 'wait'))
+  const open = matters.filter(matter => (matter.action === 'act' || matter.action === 'wait'))
     .sort((a, b) => (a.action === b.action ? 0 : a.action === 'act' ? -1 : 1) || b.at.localeCompare(a.at))
   const since = new Date(now - STALE_AFTER_MS).toISOString()
   const fresh = open.filter(matter => matter.at >= since)
@@ -70,7 +70,7 @@ function watchedMatters(store: Store, matters: readonly Matter[], now: number) {
     const open = (type: 'decision' | 'question') => (matter.entries ?? []).filter(entry => entry.type === type && !entry.versions[0].resolution).length
     const question = matter.entries?.find(entry => entry.type === 'question' && !entry.versions[0].resolution)?.versions[0]
     return { id: matter.id, title: matter.title, judgement: matter.action === 'act' ? 'ready' as const : 'waiting' as const,
-      next: preview(matter.next || matter.progress, 160), at: matter.at,
+      next: preview(nextForMatter(store,matter) || matter.progress, 160), at: matter.at,
       ...(question?.waitingFor ? { waitingFor: preview(question.waitingFor, 60) } : {}),
       ...(matter.sources[0] ? { source: matter.sources[0].source } : {}),
       decisions: open('decision'), questions: open('question'), messages: matter.sources.length,
@@ -120,15 +120,15 @@ export function mateSnapshot(store: Store, now = Date.now(), denied=new Set<stri
       notes.get(ticket.id)?.next, waitingOf(store, ticket), currentStep(store, ticket.id))
     const owner=ticket.matterId && index.get(ticket.matterId)
     return { ...card,...(store.matterMode?{policyVersion:ticket.mandate.policyVersion,
-      ruleNames:(ticket.mandate.basis.rules??[]).map(id=>rules.get(id)??id),initiative:store.get(initiative)??'announce'}:{}), ...(owner ? {matterId:owner.id,matterTitle:owner.title,matterProgress:owner.progress,paused:!!owner.paused} : {}),
-      ...(!primary ? {} : following(store,ticket) && owner ? {summary:owner.progress,next:nextForMatter(store,owner,ticket)} : {}),
+      ruleNames:(ticket.mandate.basis.rules??[]).map(id=>rules.get(id)??id),initiative:ticket.mandate.authorization?.level??store.get(initiative)??'announce'}:{}), ...(owner ? {matterId:owner.id,matterTitle:owner.title,matterProgress:owner.progress,paused:!!owner.paused} : {}),
+      ...(!primary || !owner ? {} : {next:nextForMatter(store,owner,ticket),...(following(store,ticket)?{summary:owner.progress}:{})}),
       ...(primary && following(store,ticket) ? {stage:'idle' as const,action:undefined,mine:operatorWorking(store,ticket)} : {}) }
   }
   return {
-    ...(store.matterMode ? {version:matterProtocol,quiet:store.get(quietMode),initiative:store.get(initiative)??'announce',linkedTickets:all.filter(t=>t.matterId && index.has(t.matterId)).map(t=>present(t,false))} : {}),
+    ...(store.matterMode ? {version:matterProtocol,quiet:store.get(quietMode),initiative:store.get(initiative)??'scope',linkedTickets:all.filter(t=>t.matterId && index.has(t.matterId)).map(t=>present(t,false))} : {}),
     tickets: primaryTickets(store,open).sort(newestFirst).map(t=>present(t)),
     results: primaryTickets(store,store.tickets.recentCompleted(8).filter(t=>!t.matterId || !denied.has(t.matterId)&&!index.has(t.matterId))).map(t=>present(t)),
-    ...watchedMatters(store, matters.filter(m=>!active.has(m.id)).map(m => store.matterMode ? {...m,ticketId:undefined} : m), now),
+    ...watchedMatters(store, matters.filter(m=>!active.has(m.id)), now),
     proposals: proposals(store, now),
   }
 }

@@ -28,14 +28,19 @@ export class Engine {
   private readonly replies: Replies
   private readonly tickets: Tickets
   private readonly assignments: Assignments
-  private readonly evals: Evals
+  private readonly standalone?: Evals
+  private get evals() {
+    if (!this.standalone) throw new Error('Standalone assessment disabled')
+    return this.standalone
+  }
   private readonly intake: Intake
   constructor(private readonly options: EngineOptions) {
     this.repo = options.repo
     this.replies = new Replies(options)
     this.tickets = new Tickets(options, this.replies)
     this.assignments = new Assignments(options, this.tickets, this.replies)
-    this.evals = new Evals(options, this.tickets)
+    if (this.repo.matterMode && !options.command) throw new Error('Matter command handler required')
+    if (!this.repo.matterMode && options.assessor) this.standalone = new Evals(options, this.tickets)
     this.intake = new Intake(options, this.tickets)
   }
 
@@ -77,6 +82,7 @@ export class Engine {
    * moves forward by the pause's length once processing resumes. Each Eval and each ticket update takes one transaction.
    */
   evaluateDue(): void {
+    if (this.repo.matterMode) return
     const policy = this.options.policy()
     for (const thread of this.repo.threads.active()) if (thread.evaluating) this.repo.atomic(() => { this.evals.due(thread, policy) })
     if (policy.paused) return
@@ -205,6 +211,7 @@ export class Engine {
       delete answered.attention
       this.repo.tickets.save(answered)
       if (question) this.replies.withdrawAttention(question.id)
+      this.options.command?.(answered,'answer',question?.id)
       this.tickets.wake(ticketId)
       return 'answered'
     })
@@ -243,11 +250,14 @@ export class Engine {
       const ticket = this.repo.tickets.get(ticketId)
       const policy = this.options.policy()
       if (policy.paused) return 'paused'
-      if (!ticket || ticket.executionTarget !== 'codex' || (ticket.ended && ticket.ended.outcome !== 'completed')
+      if (!ticket || ticket.executionTarget !== 'codex' || (ticket.ended && (this.repo.matterMode || ticket.ended.outcome !== 'completed'))
         || !trigger.human || !policy.revalidate(ticket.mandate) || trigger.at < ticket.createdAt) return 'ineligible'
       this.repo.triggers.save(trigger)
       this.tickets.attach(ticketId, trigger, undefined, false, true)
-      this.tickets.wake(ticketId, true)
+      if(this.repo.matterMode) {
+        if(ticket.ended) throw new UserError('questionChanged')
+        this.options.command!(this.repo.tickets.get(ticketId)!,'note')
+      } else this.tickets.wake(ticketId, true)
       return 'continued'
     })
   }
@@ -255,6 +265,7 @@ export class Engine {
   /** Apply a reviewed source message to exactly one open ticket, without routing it as a new request. */
   applyReviewedEvidence(ticketId: string, trigger: Trigger, action: 'continue' | 'close'): 'continued' | 'closed' | 'already_received' | 'ineligible' {
     return this.repo.atomic(() => {
+      if(this.repo.matterMode) return 'ineligible'
       if (this.repo.triggers.get(trigger.id)) return 'already_received'
       const ticket = this.repo.tickets.get(ticketId)
       const policy = this.options.policy()
@@ -286,7 +297,7 @@ export class Engine {
    * Assignment ends and a new one starts under the same Mandate.
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
-  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => { const t=this.tickets.retry(ticketId); this.options.command?.(t,'retry'); return t }) }
 
   // The Executor
 
@@ -341,7 +352,7 @@ export class Engine {
    * A fact the main Session gives an open ticket's Executor: see `Tickets.note`.
    * @throws UserError when the ticket is unknown or has ended.
    */
-  note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
+  note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => { const t=this.tickets.note(ticketId,text); this.options.command?.(t,'note'); return t }) }
   /**
    * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
    * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
@@ -376,7 +387,7 @@ export class Engine {
    * under the new version.
    */
   policyChanged(from: string, to: string, effects: ReadonlyMap<string, PolicyEffect> = new Map()): void {
-    this.repo.atomic(() => { this.tickets.policyChanged(from, to, effects); this.evals.policyChanged(from, to) })
+    this.repo.atomic(() => { this.tickets.policyChanged(from, to, effects); this.standalone?.policyChanged(from, to) })
   }
 }
 

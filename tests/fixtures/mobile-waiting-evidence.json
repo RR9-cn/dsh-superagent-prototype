@@ -43,7 +43,7 @@
       "turnId": "question",
       "status": "completed",
       "tools": 1,
-      "final": "DSH_QUESTION {\"question\":\"请补充卡住时的录屏、手机型号、应用版本和时间，点「知道了」之后是否仍显示切片中？\"}"
+      "final": "DSH_QUESTION {\"requiresApproval\":false,\"question\":\"请补充卡住时的录屏、手机型号、应用版本和时间，点「知道了」之后是否仍显示切片中？\"}"
     },
     {
       "kind": "dingtalk",

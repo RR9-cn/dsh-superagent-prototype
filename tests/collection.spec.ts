@@ -269,7 +269,13 @@ describe('collection', () => {
     unauthorized = true
     const service = new Collection(journal, { jenkins, codex: new CodexCollection(journal, [], f.signal),
       superagent: new SuperAgentCollection(journal) }, f.signal, () => ({ state: 'unavailable' }))
+    const build='https://ci.invalid/ci/job/allowed/2/'
+    expect(service.completedDependencies(build,build,now)).toHaveLength(1)
+    expect(service.completedDependencies(build,build,now+minute)).toEqual([])
+    expect(service.completedDependencies(build,'https://ci.invalid/ci/job/allowed/1/',now)).toEqual([])
+    expect(service.completedDependencies(build,'#2',now)).toEqual([])
     await service.run('pull', 'jenkins')
+    expect(service.completedDependencies(build,build,now)).toEqual([])
     expect(service.records(query).items).toHaveLength(0)
     expect(service.view().sources.find(s => s.source === 'jenkins')).toMatchObject({ state: 'attention', blocked: true })
   })
@@ -801,20 +807,7 @@ describe('Codex delegation evidence', () => {
       const mobile = '移动端 Mate'
       const assessment = '统一事项评估'
       // Script only the model output. Both ingestion paths, candidate recall, storage and views run unchanged.
-      const judge = vi.fn(async (batch: object) => {
-        const { inputs, candidates } = batch as { inputs: { id: string; text: string }[]; candidates: { id: string; title: string }[] }
-        return { fragments: inputs.map(({ id, text }) => {
-          const title = text.includes('统一评估') ? assessment : mobile
-          const prior = candidates.find(m => m.title === title)
-          const base = { input: id, start: 0, end: text.length, references: [] as string[] }
-          if (text === '远端提醒放哪里？' && !inputs.some(m => m.text.includes('主会话')) && !prior)
-            return { ...base, outcome: 'defer' as const, waitingFor: '移动端的目标', reason: '缺少范围' }
-          return { ...base, outcome: prior ? 'existing' as const : 'new' as const, target: prior?.id ?? title,
-            title, progress: text, reason: '明确了工作目标', ...(text.startsWith('我来') ?
-              { commitment: text, action: 'act' as const, next: '验证桌面组件' } : {}) }
-        }) }
-      })
-      const consumer = new MessageAssessmentConsumer(f.journal.store, service, () => false, judge, () => time)
+      const consumer = new MessageAssessmentConsumer(f.journal.store, service, () => false, () => time)
       await codex.pull(time)
       await consumer.tick()
       const drain = async () => { await consumer.tick(); time += 61_000; await consumer.tick() }
@@ -827,20 +820,45 @@ describe('Codex delegation evidence', () => {
           f.line('event_msg', { type: 'user_message', turn_id: turn, item_id: id }))
         await codex.pull(time)
         await drain()
-        if (index === 1) expect((await consumer.view()).counts.defer).toBe(1)
       }
       const memory = new MatterMemory(f.journal.store)
-      expect(memory.list()).toHaveLength(2)
-      expect(memory.list().find(m => m.title === mobile)).toMatchObject({ tracking: 'record', action: 'none' })
       f.journal.put('dingtalk', ding.account, { id: key('direct', 'msg'), group: 'direct', kind: 'message', at: time,
         text: '我来验证桌面组件', direction: 'out', detail: { message: 'msg', sender: 'me', direct: true } })
       await drain()
       const view = await consumer.view()
       expect(view.items).toHaveLength(6)
-      expect(view.matters).toBe(2)
-      expect(memory.list().find(m => m.title === mobile)).toMatchObject({ action: 'act', next: '验证桌面组件' })
-      expect(memory.list().find(m => m.title === assessment)?.tracking).toBe('record')
-      expect(view.items.every(m => m.results.filter(r => r.effective).length === 1)).toBe(true)
+      expect(view.matters).toBe(0)
+      expect(view.items.every(m=>!m.results.length)).toBe(true)
+    } finally { f.index.close() }
+  })
+
+  it('anchors only the original opening operator input across replies and turn revisions', async () => {
+    const f = nativeFixture(true)
+    try {
+      const thread = uid(641), source = f.add(thread, f.sender)
+      const { codex, service } = f.start()
+      const message = (role: string, id: string, text: string) =>
+        f.line('response_item', { type: 'message', role, id, content: [{ text }] })
+      source.append(...source.turn(uid(642)), message('user','a','暂停采购'), message('assistant','b','已记录'),
+        message('user','c','你觉得怎么样'), source.terminal(uid(642)),
+        ...source.turn(uid(643),'tool'), message('user','d','改用备用方案'))
+      await codex.pull(now)
+      const read = async () => {
+        const access = (await service.assessmentAccess('codex'))!
+        return (await service.normalizedChanges('codex', access, 0, access.waterline)).items
+      }
+      const rows = await read()
+      expect(rows.map(m => m.firstOperatorInput)).toEqual([true, undefined, undefined, undefined])
+      expect(rows[0]).toMatchObject({role:'user', self:null})
+      const db = f.journal.store.db
+      db.prepare('INSERT INTO codex_ticket_binding VALUES(?,?)').run('managed',JSON.stringify({threadId:thread,workspace:f.sender}))
+      expect((await read())[0]?.firstOperatorInput).toBeUndefined()
+      db.prepare('DELETE FROM codex_ticket_binding WHERE ticket=?').run('managed')
+      const start = db.prepare("SELECT * FROM collection_record WHERE value ->> '$.kind'='turn-started' ORDER BY seq LIMIT 1").get()!
+      const original = JSON.parse(String(start.value))
+      f.journal.put('codex',String(start.account),{...original,detail:{...original.detail,identityConflict:true}},f.sender)
+      f.journal.put('codex',String(start.account),original,f.sender)
+      expect((await read())[0]?.firstOperatorInput).toBeUndefined()
     } finally { f.index.close() }
   })
 
@@ -1869,7 +1887,7 @@ it('isolates a slow or failed ordinary-group batch from explicit Intake, and rec
     confirmMention:()=>false,
   },message))
   let rejectFirst!: (reason: Error)=>void
-  const first=new Promise<import('../src/app/intake-review.ts').DiscoveryReview>((_resolve,reject)=>{rejectFirst=reject})
+  const first=new Promise<import('../src/app/discovery-review.ts').DiscoveryReview>((_resolve,reject)=>{rejectFirst=reject})
   const judge=vi.fn(async (input:object)=>{
     const messages=(input as {messages:{message_id:string;text:string}[]}).messages
     if (messages.some(item=>item.message_id==='bad')) return first

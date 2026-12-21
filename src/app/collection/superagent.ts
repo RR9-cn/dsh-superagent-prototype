@@ -26,7 +26,7 @@ const projections: Projection[] = [
     group: "r.value ->> '$.chat.threadId'", at: "coalesce(r.value ->> '$.settledAt',r.value ->> '$.proposedAt')",
     where: "r.key GLOB 'work-step:*'", detail: { state: "r.value ->> '$.state'", due: "r.value ->> '$.dueAt'" } },
   { table: 'ticket', kind: 'ticket', id: 'r.id', work: 'r.id', at: "r.value ->> '$.updatedAt'",
-    detail: { trigger: "r.value ->> '$.origin.triggerId'", outcome: "r.value ->> '$.ended.outcome'", executor: "r.value ->> '$.executionTarget'" } },
+    detail: { trigger: "r.value ->> '$.origin.triggerId'", outcome: "r.value ->> '$.ended.outcome'", executor: "r.value ->> '$.assignments[#-1].target.provider'" } },
   { table: 'ticket', kind: 'assignment', id: "json_array(r.id,j.value ->> '$.id')", work: 'r.id',
     at: "coalesce(j.value ->> '$.endedAt',j.value ->> '$.startedAt',j.value ->> '$.createdAt')", each: '$.assignments',
     detail: { state: "j.value ->> '$.state'", assignment: "j.value ->> '$.id'", deliveredAt: "j.value ->> '$.deliveredAt'" } },

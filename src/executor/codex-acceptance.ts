@@ -5,6 +5,7 @@ const limit = 850
 
 export interface AcceptanceEvidence { id: string; command?: string; exitCode?: number; tool?: string; output: string }
 export interface AcceptanceRequest {
+  delivery?:{ticket:string;assignment:string;version:string}
   requests: { id: string; text: string }[]
   result: string
   context?: { goal: string; background: string; progress?: string; question?: string; supplements?: string[]; notes?: string[] }

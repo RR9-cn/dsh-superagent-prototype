@@ -24,7 +24,7 @@ export function messageList(host: ViewHost, result: MessageResult, offset: numbe
   const matters = new Map(new MatterMemory(store).list(true).map(matter => [matter.id, matter]))
   const ticketWork = (id: string): MessageWork | undefined => (ticket => ticket ? { kind: 'ticket', id, title: ticket.title } : undefined)(store.tickets.get(id))
   const matterWork = (matter: Matter | undefined): MessageWork | undefined => matter
-    ? matter.ticketId ? ticketWork(matter.ticketId) ?? { kind: 'matter', id: matter.id, title: matter.title } : { kind: 'matter', id: matter.id, title: matter.title }
+    ? { kind: 'matter', id: matter.id, title: matter.title }
     : undefined
   /** A matter this message began: its earliest source is this message. */
   const began = (matter: Matter | undefined, trigger: Trigger) => !!matter && [...matter.sources].sort((a, b) => a.at.localeCompare(b.at))[0]?.triggerId === trigger.id

@@ -643,6 +643,13 @@ function UnifiedMessages() {
                   </Tag>
                 ))}
               </div>
+              {selected.delivery && <section className="dt-hint">
+                <h3>主会话处理记录</h3>
+                <p>事件 {selected.id} · 卡片 {String(selected.delivery.request)} · 第 {Number(selected.delivery.attempt)} 次</p>
+                <p>{selected.delivery.progress?'已提交决定':selected.delivery.started?'处理中':selected.delivery.persisted?'已保存，等待处理':selected.delivery.accepted?'已接收':'排队中'}
+                  {selected.delivery.error==='retry_limit'?' · 仍有未处理片段，可重新排队':selected.delivery.error==='queue_delay'?' · 排队时间较长':selected.delivery.error?' · 送达待核对':''}</p>
+                {selected.operations.map(op=><p key={String(op.id)}>投递 {String(op.id)} · {String(op.state)} {String(op.reason??op.turn??'')}</p>)}
+              </section>}
               <h3>归属依据</h3>
               {(linkedMessage ? page?.items ?? [] : view.items)
                 .filter((item) => selected.results.some((r) => r.effective && r.fragment.references.includes(item.id)))
@@ -691,7 +698,7 @@ function UnifiedMessages() {
                   </section>
                 ))}
               {selected.reason && <p className="dt-hint">{selected.reason}</p>}
-              {['defer', 'failed'].includes(selected.status) && (
+              {(['defer', 'failed'].includes(selected.status)||selected.delivery?.error==='retry_limit') && (
                 <Button variant="outline" disabled={retry.busy} onClick={() => void retry.run(selected.id)}>
                   重试评估
                 </Button>

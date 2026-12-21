@@ -107,6 +107,7 @@ export type DomainEvent = { [K in keyof DomainEvents]: { type: K; at: string; da
 
 /** Durable state. Every method is synchronous so `atomic` can wrap a unit of work. */
 export interface Repositories {
+  readonly matterMode?: boolean
   atomic<T>(work: () => T): T
   triggers: {
     get(id: string): Trigger | undefined
@@ -134,4 +135,11 @@ export interface Repositories {
     save(decision: Decision): void
     byThread(key: string): Decision[]
   }
+}
+
+/** Provider evidence is local to the adapter. A new target needs its own disclosure check. */
+export interface AssignmentProvider {
+  readonly provider:string
+  capabilities(target:import('./model.ts').ExecutionTarget):Promise<{canResume:boolean}>
+  reconcile(operation:string):Promise<'unknown'|'running'|'stopped'|'completed'>
 }

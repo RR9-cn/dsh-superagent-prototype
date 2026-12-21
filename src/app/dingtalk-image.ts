@@ -62,9 +62,9 @@ export function imageReader(config: DingTalkCli, signal: AbortSignal, run: Pilot
       return text ? { status:'uncertain', text:redactSecrets(safeBody(text)) } : unavailable
     } finally { await rm(cwd,{recursive:true,force:true}) }
   }
-  return (origin: DingTalkOrigin) => {
+  return (origin: DingTalkOrigin, version?: string) => {
     if (signal.aborted || !/^[\w:@.+=/-]{1,160}$/.test(origin.messageId)) return Promise.resolve(unavailable)
-    const id = JSON.stringify([origin.conversationId,origin.messageId,origin.senderId])
+    const id = JSON.stringify([origin.conversationId,origin.messageId,origin.senderId,version])
     if (!cache.has(id)) {
       if (cache.size >= 128) cache.delete(cache.keys().next().value!)
       cache.set(id,read(origin).catch(()=>unavailable))

@@ -7,7 +7,7 @@ import type { CollectionStore, CollectedRecord } from './collection/store.ts'
 import { isOwnNotice, operatorChat, stopRequest } from './dingtalk-notify.ts'
 import { imageMarker, safeBody } from './dingtalk-image.ts'
 import { shortAddition, memorySignal, routineAcknowledgement } from './dingtalk-memory-signal.ts'
-import type { DiscoveryReview } from './intake-review.ts'
+import type { DiscoveryReview } from './discovery-review.ts'
 import { MatterMemory } from './matter-memory.ts'
 import { holdRequest } from './work-steps.ts'
 

@@ -110,6 +110,8 @@ export class CollectionStore {
         seq INTEGER PRIMARY KEY, source TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL,
         kind TEXT NOT NULL, detail TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS collection_codex_turn ON collection_record(account, (value ->> '$.group'), (value ->> '$.detail.turn'), seq)
+        WHERE source='codex';
       CREATE INDEX IF NOT EXISTS collection_log_source ON collection_log(source, account, seq DESC);
       CREATE TABLE IF NOT EXISTS collection_coverage (
         seq INTEGER PRIMARY KEY, source TEXT NOT NULL, account TEXT NOT NULL, start INTEGER NOT NULL,
@@ -241,6 +243,36 @@ export class CollectionStore {
       .all(JSON.stringify(seqs), ...args, ...(source === 'codex' ? [principal] : []))
     return rows.map(row => ({ seq: Number(row.seq), scope: String(row.scope), added: Number(row.added),
       record: JSON.parse(String(row.value)) as CollectedRecord }))
+  }
+  /** Turn origin may support its opening input, never subsequent replies or a later clean revision alone. */
+  firstOperatorInput(account: string, scope: string, record: CollectedRecord) {
+    const { turn, nativeId, rolloutIdentity, principal } = record.detail ?? {}
+    if (!record.group || !turn || !nativeId || !rolloutIdentity || !principal || record.work) return false
+    const db = this.store.db
+    if (db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE value ->> '$.threadId'=? AND value ->> '$.workspace'=?`)
+      .get(record.group, scope)) return false
+    const rows = db.prepare(`SELECT value FROM collection_record WHERE source='codex' AND account=?
+      AND value ->> '$.group'=? AND value ->> '$.detail.turn'=? AND scope=? ORDER BY seq`)
+      .all(account, record.group, String(turn), scope)
+    let start: string | undefined
+    let found = false
+    for (const row of rows) {
+      const item = JSON.parse(String(row.value)) as CollectedRecord
+      const d = item.detail
+      if (item.work || d?.rolloutIdentity !== rolloutIdentity || d.principal !== principal) return false
+      if (item.kind === 'turn-started' || item.id === record.id) {
+        if (item.partial || d.origin !== 'operator' || d.initiatedBy !== 'operator' || d.identityConflict ||
+          d.conflict || d.quoteConflict || d.sentBy || item.at > record.at) return false
+        if (item.kind === 'turn-started') {
+          if (start && start !== item.id) return false
+          start = item.id
+        } else {
+          if (!start || d.nativeId !== nativeId || item.text !== record.text || item.at !== record.at) return false
+          found = true
+        }
+      } else if (!found || (item.kind === 'user-message' && (item.at <= record.at || d.nativeId === nativeId))) return false
+    }
+    return found
   }
   /** task_complete can repeat a response_item. Match only inside the same verified rollout and turn. */
   hasAssistantBody(account: string, record: CollectedRecord, seq: number) {
