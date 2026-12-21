@@ -1,6 +1,7 @@
 import {ReviewAgent} from './review-agent.ts'
 import {randomUUID} from 'node:crypto'
 import { MainInbox } from './main-inbox.ts'
+import { startPersonal } from './personal-feishu/index.ts'
 import { MessageAssessmentConsumer } from './message-assessment.ts'
 
 import type { DingTalkMessage } from '../sources/dingtalk.ts'
@@ -122,6 +123,15 @@ export class Runtime extends Service implements SourceHost {
   private readonly reviewAgent:ReviewAgent
   private evals?: EvalApi
   private readonly inbox:MainInbox
+  private personalScope?:AbortController
+  private bindPersonal(){
+    this.personalScope?.abort()
+    this.personal=undefined
+    const scope=this.personalScope=new AbortController()
+    const signal=AbortSignal.any([scope.signal,this.stopped.signal])
+    void startPersonal(this.ctx,this.httpHost(),signal).then(bot=>{if(!signal.aborted)this.personal=bot})
+  }
+  private personal?:Awaited<ReturnType<typeof startPersonal>>
   readonly sources: SourceRegistry
   readonly commands: Commands
   readonly sessions: Sessions
@@ -452,6 +462,11 @@ export class Runtime extends Service implements SourceHost {
         inbox.bind(assessment,planner,{denied:()=>inaccessibleWorks(this.httpHost(),true),
           quiet:()=>!!store.get(quietMode),
           notify:notify&&direct?.dingTalkProfile.split(':')[1]?(id,text,mid)=>notify!.say(id,text,mid):undefined,
+          ownerNotice:(mid,text)=>this.personal?.ownerNotice(mid,text),
+          feishu:async(mid,text,id,current)=>{
+            if(!this.personal)throw Error('Personal Feishu unavailable')
+            return this.personal.notify(mid,text,id,current)
+          },
           fingerprint:async()=>key('main-v5','dsh-superagent-router',database,machine.stateDir,
             machine.repositoryPath??'',direct?.dingTalkProfile??'',JSON.stringify([...(machine.codexProjectPaths??[])].sort()),
             JSON.stringify([...(direct?.workspaces??[])].sort()),await assessment.fingerprint()),
@@ -461,6 +476,7 @@ export class Runtime extends Service implements SourceHost {
             this.masterId=id
             store.set(KV.runtime.masterId,id)
             await sessions.ensure(id,machine.stateDir,'dsh-superagent orchestrator',()=>inbox.sessionReady(true))
+            this.bindPersonal()
             this.recoveryNotice()
           },
           inspect:async(ref,mid)=>{
@@ -633,6 +649,7 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
+    this.bindPersonal()
     this.startListener()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }

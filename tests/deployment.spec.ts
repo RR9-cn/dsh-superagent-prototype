@@ -45,6 +45,10 @@ describe('configuration schema', () => {
     expect(machineOf(Config(minimal({ repositoryPath: '/srv/widgets' }))).repositoryPath).toBe('/srv/widgets')
     expect(() => Config(minimal({ repositoryPath: 'widgets' }))).toThrow()
   })
+  it('persists a profile-specific personal Feishu path and rejects relative paths', () => {
+    expect(machineOf(Config(minimal({ personalFeishuConfig: '/private/owner.json' }))).personalFeishuConfig).toBe('/private/owner.json')
+    expect(() => Config(minimal({ personalFeishuConfig: 'owner.json' }))).toThrow()
+  })
   it('leaves the test Jenkins instance disabled unless explicitly enabled', () => {
     const instance = { id: 'acktest', environment: 'test', discovery: 'local-repositories',
       url: 'http://ci-acktest.fshows.com:8888/jenkins/' }

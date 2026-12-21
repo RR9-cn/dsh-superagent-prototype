@@ -28,6 +28,7 @@ const JenkinsConfigSchema: s<{ instances?: JenkinsInstance[] }> = s.object({ ins
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  personalFeishuConfig: absolute('Private owner-only Feishu configuration file.'),
   repositoryPath: absolute('Optional local Git worktree for read-only assessment context.'),
   memoryVaultPath: absolute('Dedicated Obsidian vault for SuperAgent short- and long-term memory.'),
   dingTalkMemoryPull: s.boolean().default(true).description('Periodically read DingTalk for short-term memory when the Vault is configured.'),
@@ -84,6 +85,7 @@ export const Config = s.object({
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   stateDir: string
+  personalFeishuConfig?: string
   repositoryPath?: string
   memoryVaultPath?: string
   dingTalkMemoryPull?: boolean
@@ -125,7 +127,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   if (codexBridgeLauncher && (!codexBridgeNode || !codexProjectPaths?.length || !dingTalkProfile)) {
     throw new Error('Direct Codex requires codexBridgeNode, codexProjectPaths, and dingTalkProfile')
   }
-  return { stateDir, ...(codexConsumptionMode && codexConsumptionMode !== 'live' && { codexConsumptionMode }), ...(codexDiscoveryEnabled && { codexDiscoveryEnabled }), ...(codexDiscoveryApply && { codexDiscoveryApply }), ...(discoveryMode !== 'legacy' && { discoveryMode }), ...(discoveryMatterEnabled && { discoveryMatterEnabled }),
+  return { stateDir, ...(config.personalFeishuConfig && { personalFeishuConfig: config.personalFeishuConfig }), ...(codexConsumptionMode && codexConsumptionMode !== 'live' && { codexConsumptionMode }), ...(codexDiscoveryEnabled && { codexDiscoveryEnabled }), ...(codexDiscoveryApply && { codexDiscoveryApply }), ...(discoveryMode !== 'legacy' && { discoveryMode }), ...(discoveryMatterEnabled && { discoveryMatterEnabled }),
     ...(discoveryLiveConversations?.length && { discoveryLiveConversations }), ...(followMode !== 'legacy' && { followMode }),
     ...(followLiveWorkIds?.length && { followLiveWorkIds }), ...(followConsumerEnabled ? { followConsumerEnabled } : {}), ...(followConsumerPush === false ? { followConsumerPush } : {}), ...(collectionEnabled === false ? { collectionEnabled } : {}),
     ...(jenkins?.instances?.length ? { jenkins } : jenkinsCollection?.enabled === true ? { jenkinsCollection } : {}), ...(dingTalkMemoryPull === false ? { dingTalkMemoryPull } : {}), ...(repositoryPath ? { repositoryPath } : {}),
