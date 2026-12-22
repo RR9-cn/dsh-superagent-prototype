@@ -1,3 +1,4 @@
+import { indexInput, observeInputs, reconcileCopies, routeMessage } from './codex-routing.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { turnVersion } from './matter-return.ts'
 import {workerHistory} from './worker-inbox.ts'
@@ -64,6 +65,10 @@ export class MessageAssessmentConsumer {
       );
       CREATE INDEX IF NOT EXISTS assessment_due ON assessment_input(scope,status,due);
       CREATE INDEX IF NOT EXISTS assessment_reference ON assessment_input(scope,ref,seq DESC);
+      CREATE INDEX IF NOT EXISTS codex_copy_candidates ON assessment_input(status,added)
+        WHERE source='codex' AND status IN ('pending','worker','receipt');
+      CREATE INDEX IF NOT EXISTS codex_copy_turn ON assessment_input(conversation,turn_id) WHERE source='codex';
+      CREATE INDEX IF NOT EXISTS assessment_turn ON assessment_input(scope,conversation,turn_id);
       CREATE INDEX IF NOT EXISTS assessment_conversation ON assessment_input(scope,conversation,seq DESC);
       CREATE TABLE IF NOT EXISTS assessment_admission (
         scope TEXT NOT NULL, ref TEXT NOT NULL, digest TEXT NOT NULL, value TEXT NOT NULL, control INTEGER NOT NULL DEFAULT 0,
@@ -74,6 +79,7 @@ export class MessageAssessmentConsumer {
         at INTEGER NOT NULL, policy TEXT NOT NULL, value TEXT NOT NULL, effective INTEGER NOT NULL DEFAULT 1, supersedes TEXT
       );
       CREATE TABLE IF NOT EXISTS matter_citation(matter TEXT,input TEXT,PRIMARY KEY(matter,input));
+      CREATE INDEX IF NOT EXISTS active_matter_fragments ON assessment_result(value->>'$.target') WHERE effective=1;
       CREATE INDEX IF NOT EXISTS assessment_by_input ON assessment_result(input,effective,at);
     `)
     store.db.exec("UPDATE assessment_input SET status='pending',lease_until=NULL WHERE status='running'")
@@ -132,7 +138,7 @@ export class MessageAssessmentConsumer {
         "SELECT id,status,historical FROM assessment_input WHERE scope=? AND conversation=? AND turn_id=? AND status<>'superseded'",
       )
       .all(scope, thread, turn)
-    if (!inputs.length || inputs.some((i) => ['pending', 'running', 'defer', 'blocked', 'failed'].includes(String(i.status))))
+    if (!inputs.length || inputs.some((i) => ['pending', 'running', 'defer', 'blocked', 'failed','worker','receipt'].includes(String(i.status))))
       return 'assessment_pending'
     const results = inputs.flatMap((i) =>
       db.prepare('SELECT policy,value FROM assessment_result WHERE input=? AND effective=1').all(String(i.id)),
@@ -421,7 +427,9 @@ export class MessageAssessmentConsumer {
         FROM main_member m JOIN main_delivery d USING(request) WHERE m.event=? ORDER BY d.rowid DESC LIMIT 1`).get(row.id):undefined
       const operations=this.publish?db.prepare(`SELECT DISTINCT d.id,d.state,d.turn,d.reason FROM matter_dispatch d JOIN ticket t ON t.id=d.ticket
         JOIN json_each(t.value,'$.brief.evidence') e JOIN assessment_result r ON e.value=r.id WHERE r.input=?`).all(row.id):[]
-      return { ...row, message, text: messageText(message), results, delivery,operations }
+      const destination=row.status==='ignore'?'回声或回执覆盖':row.status==='receipt'?'执行器':row.status==='worker'||
+        results.some(r=>r.effective && r.id===key('candidate',row.id))?'事项 Worker':'Main 归属'
+      return { ...row,destination, message, text: messageText(message), results, delivery,operations }
     })
     outcomes.ignore = (outcomes.ignore ?? 0) + (counts.ignore ?? 0)
     const metrics = {
@@ -716,17 +724,59 @@ export class MessageAssessmentConsumer {
     this.hint()
     return { scanned, queued }
   }
+  // Restore pre-upgrade and unresolved references without replaying messages or granting a subscription.
+  private restoredScopes=new Set<string>()
+  private async restoreTurns(access:Access,scope:string){
+    if(!this.publish || access.source!=='codex' || !this.collection.normalizedAtMany || this.restoredScopes.has(scope))return
+    const db=this.store.db
+    const rows=db.prepare(`SELECT i.id,i.version,i.seq FROM assessment_input i LEFT JOIN codex_observation o ON o.input=i.id
+      WHERE i.scope=? AND i.historical=0 AND i.status NOT IN ('ignore','superseded')
+        AND coalesce(o.value->>'$.status','unknown') NOT IN ('completed','interrupted')
+        AND (i.status='worker' OR EXISTS(SELECT 1 FROM assessment_result r WHERE r.input=i.id AND r.effective=1 AND r.value->>'$.target' IS NOT NULL))`).all(scope)
+    const threads=new Map<string,{workspace:string;thread:string;turns:Set<string>}>()
+    for(let i=0;i<rows.length;i+=100){
+      const batch=rows.slice(i,i+100)
+      const messages=await this.collection.normalizedAtMany('codex',access,batch.map(r=>Number(r.seq)))
+      for(const r of batch){
+        const m=messages.get(Number(r.seq))
+        if(!m?.workspace || messageVersion(m)!==r.version)continue
+        indexInput(db,String(r.id),m)
+        if(!m.turnId)continue
+        const ref=key(m.workspace,m.conversationId)
+        const group=threads.get(ref)??{workspace:m.workspace,thread:m.conversationId,turns:new Set<string>()}
+        group.turns.add(m.turnId)
+        threads.set(ref,group)
+      }
+    }
+    let complete=true
+    for(const group of threads.values()){
+      const {workspace,thread}=group,affected=[...group.turns]
+      const turns=await this.collection.readCodexTurns(access,workspace,thread,access.waterline,affected).catch(()=>{complete=false;return []})
+      this.store.atomic(()=>observeInputs(db,scope,thread,workspace,turns,this.now(),affected))
+    }
+    if(complete)this.restoredScopes.add(scope)
+  }
   private async reconcile(access: Access) {
     const db = this.store.db,
       scope = scopeOf(access)
+    await this.restoreTurns(access,scope)
     const prior = db.prepare('SELECT seq,activated FROM assessment_cursor WHERE scope=?').get(scope)
     if (!prior) {
       db.prepare('INSERT INTO assessment_cursor VALUES(?,?,?)').run(scope, access.waterline, this.now())
       return
     }
     let after = Number(prior.seq)
+    const snapshots=new Map<string,import('./collection/codex-turns.ts').CodexTurn[]>()
     while (after < access.waterline) {
       const page = await this.collection.normalizedChanges(access.source, access, after, access.waterline)
+      const changes: {workspace:string;thread:string;affected:string[];turns:import('./collection/codex-turns.ts').CodexTurn[]}[] = []
+      if(this.publish && access.source==='codex')for(const group of page.changed??[]){
+        const {workspace,thread}=group,affected=[...group.turns]
+        const ref=key(workspace,thread,...affected)
+        const turns=snapshots.get(ref)??await this.collection.readCodexTurns(access,workspace,thread,access.waterline,affected).catch(()=>{this.restoredScopes.delete(scope);return []})
+        snapshots.set(ref,turns)
+        changes.push({workspace,thread,turns,affected})
+      }
       this.store.atomic(() => {
         for (const m of page.items) {
           const version = messageVersion(m)
@@ -739,11 +789,7 @@ export class MessageAssessmentConsumer {
           const handledControl = !!db
             .prepare('SELECT 1 FROM assessment_admission WHERE scope=? AND ref=? AND control=1')
             .get(scope, m.ref.id)
-          const covered=access.source==='codex'&&m.role==='assistant'&&m.turnId&&!m.partial&&!m.deleted&&
-            m.parts.length===1&&m.parts[0]?.type==='text'&&db.prepare(`SELECT r.operation FROM codex_result r JOIN matter_dispatch d
-              ON d.id=r.operation AND d.ticket=r.ticket AND d.assignment=r.assignment AND d.turn=r.turn AND d.matter=r.matter
-              WHERE r.thread=? AND r.turn=? AND r.digest=? AND d.state='completed'`).get(m.conversationId,m.turnId,key(m.parts[0].text))
-          const echo = m.sentBy === 'superagent'||!!covered
+          const echo = m.sentBy === 'superagent' && !m.partial && m.parts.every(p=>p.type==='text')
           db.prepare(
             'INSERT OR IGNORE INTO assessment_input(id,source,scope,seq,historical,ref,version,conversation,turn_id,added,status,due,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
           ).run(
@@ -759,8 +805,9 @@ export class MessageAssessmentConsumer {
             m.observedAt,
             echo ? 'ignore' : 'pending',
             this.now(),
-            covered?'已由执行回执覆盖 '+covered.operation:conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
+            conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
           )
+          if(this.publish && access.source==='codex')indexInput(db,id,m)
           // Fence old evidence and its pending operations in the same transaction as the new version.
           if(this.publish){
             const previous=db.prepare(`SELECT r.id,r.value->>'$.target' matter,i.historical FROM assessment_input i
@@ -779,6 +826,11 @@ export class MessageAssessmentConsumer {
           db.prepare(
             "UPDATE assessment_input SET status='superseded' WHERE scope=? AND ref=? AND seq<? AND status NOT IN ('superseded')",
           ).run(scope, m.ref.id, m.seq)
+        }
+        if(this.publish && access.source==='codex'){
+          for(const {thread,workspace,turns,affected} of changes)observeInputs(db,scope,thread,workspace,turns,this.now(),affected)
+          reconcileCopies(db,this.now())
+          for(const m of page.items)routeMessage(db,scope,key(scope,m.ref.id,String(m.seq)),m,messageText(m),this.now())
         }
         db.prepare('INSERT INTO assessment_cursor VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET seq=excluded.seq').run(
           scope,

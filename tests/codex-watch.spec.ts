@@ -166,7 +166,7 @@ it('upgrades existing V6 inflight constraints on reopen', () => {
     file = join(dir, 'db')
   let store = new Store(file, undefined, true)
   try {
-    store.db.exec(`DROP INDEX inflight;DROP INDEX inflight_append;DROP TRIGGER release_inputs;
+    store.db.exec(`DROP INDEX dispatch_subscription;DROP TRIGGER retire_subscription;ALTER TABLE matter_dispatch DROP COLUMN execution_version;DROP INDEX inflight;DROP INDEX inflight_append;DROP TRIGGER release_inputs;
       ALTER TABLE matter_dispatch DROP COLUMN parent_dispatch;
       ALTER TABLE matter_dispatch DROP COLUMN receipt;
       CREATE UNIQUE INDEX inflight ON matter_dispatch(ticket) WHERE state IN ('pending','running','unknown');`)

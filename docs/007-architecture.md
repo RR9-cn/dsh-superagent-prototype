@@ -4,6 +4,8 @@
 
 Main 通过 changes_list、messages_search、matters_search 和 evidence_read 查找线索。只用 route_commit 处理归属、忽略、澄清和订正。按 UTF-16 区间拆分消息。截断时先补读。保留空缺和同段多目标，归属结果、事项绑定和待处理事实在同一事务落库。历史回填不发起执行。
 
+确认派工后的 Codex 会话按来源范围、工作区、线程和生效位置选择唯一事项。Worker 对直达候选只可整条 confirm 或 handback。退回时 Main 按最终有效归属集合决定是否维持原订阅。缺少核实位置、多事项冲突、绑定失效均回 Main。
+
 每个事项独立绑定 DSH Agent、目录、工具和代次。复用 Sessions.ensure、队列投递和原会话恢复。Worker 只读取本事项的事实与回执，按需用 matter_read 和 fragment_read 补读。误归通过独立 handback 说明理由，Main 用 correct 或 confirm 解决争议。订正和来源替换使旧会话失效。压缩保留本轮已读区间。
 
 Worker 以 matter_commit 提交进展、等待、提醒、派工、补充、续办、验收与结案。无需动作也记录原因。请求绑定当前租约，提交复核事件版本、事项版本、授权和目标。commandId 复用仅允许原命令。决定、工单和消费回执同事务提交。最多并行三个事项，每批至多十六个事实。失败退避三十秒，三次后手动重试。未决事实独立于 Main 保留。
@@ -94,6 +96,7 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Reads the main Session's model, which every DSH judgment uses, and seeds it onto a new review session |
+| `src/app/codex-routing.ts` | Verified subscriptions, candidate handback, turn observations and receipt matching |
 | `src/app/message-assessment.ts` | Durable normalized intake, context, results and correction |
 | `src/app/personal-feishu/bot.ts` | Owner DM binding, request correlation, card lifecycle and retry queue |
 | `src/app/personal-feishu/config.ts` | Private file validation and explicit disclosure settings |

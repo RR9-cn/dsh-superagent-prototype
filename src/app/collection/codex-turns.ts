@@ -18,6 +18,7 @@ export interface CodexTurn {
   origin: 'operator' | 'superagent' | 'tool' | 'unknown'
   inputs: { id: string; text?: string; sentBy?: string; untrusted?: boolean }[]
   final?: string
+  finalRef?: string
   gaps: string[]
   evidence: string[]
   source: number[]
@@ -57,8 +58,12 @@ export function foldCodexTurns(changes: CodexChange[]): CodexTurn[] {
       ...(status === 'completed' && !end?.text ? ['missing-final'] : [])]
     const evidence = rows.filter(row => row.record.kind === 'turn-evidence').flatMap(row =>
       typeof row.record.detail?.evidenceFingerprint === 'string' ? [row.record.detail.evidenceFingerprint] : [])
+    // A repeated phrase earlier in the same turn is not the terminal item.
+    const lastMessage=rows.findLast(({record})=>record.kind==='assistant-message' || record.kind==='user-message')?.record
+    const finalRef=end?.text && end.kind==='turn-completed' ?
+      (lastMessage?.kind==='assistant-message' && lastMessage.text===end.text ? lastMessage.id : end.id) : undefined
     const facts = { id, evidence, startedAt: start?.at, endedAt: end?.at, status, origin, inputs, final: end?.text, gaps }
-    return { ...facts, revision: key(JSON.stringify(facts)), source: rows.map(row => row.seq) }
+    return { ...facts, finalRef, revision: key(JSON.stringify(facts)), source: rows.map(row => row.seq) }
   }).sort((a,b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id))
 }
 

@@ -284,6 +284,15 @@ export class CollectionStore {
       AND value ->> '$.detail.principal'=? AND trim(value ->> '$.text')=? LIMIT 1`)
       .get(account, record.group, seq, String(turn), String(rolloutIdentity), String(principal), record.text?.trim() ?? '')
   }
+  // Fetch the complete revision chain of just the affected turns at the same verified waterline.
+  codexTurnChanges(account:string,principal:string,roots:string[],workspace:string,thread:string,turns:string[],through:number) {
+    const {filter,args}=this.access({codex:account},roots,'codex')
+    return this.store.db.prepare(`SELECT seq,scope,added,recovered,value FROM collection_record INDEXED BY collection_codex_turn
+      WHERE source='codex' AND ${filter} AND scope=? AND value->>'$.detail.principal'=? AND value->>'$.group'=?
+        AND value->>'$.detail.turn' IN (SELECT value FROM json_each(?)) AND seq<=? ORDER BY seq`)
+      .all(...args,workspace,principal,thread,JSON.stringify(turns),through)
+      .map(row=>({seq:Number(row.seq),scope:String(row.scope),added:Number(row.added),recovered:!!row.recovered,record:JSON.parse(String(row.value)) as CollectedRecord}))
+  }
   codexChanges(account: string, principal: string, roots: string[], after: number, through: number, limit: number, thread?: string) {
     const { filter, args } = this.access({ codex: account }, roots, 'codex')
     const rows = this.store.db.prepare(`SELECT seq,scope,added,recovered,value FROM collection_record

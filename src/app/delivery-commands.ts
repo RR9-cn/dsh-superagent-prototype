@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { family } from '../kv.ts'
 import { key, type Policy, type Ticket, type Trigger } from '../core/index.ts'
 import { evaluateScope, type Action, type Authorization } from '../core/scope.ts'
-import { queueDispatch, enqueueFact } from '../core/matter-decisions.ts'
+import { queueDispatch, enqueueFact, executionCurrent } from '../core/matter-decisions.ts'
 import type { Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
 
@@ -117,7 +117,10 @@ export function holdDispatch(store: Pick<Store, 'db'>, id: string, reason: strin
       "UPDATE matter_dispatch SET state='held',reason=? WHERE id=? AND state IN ('pending','queued') RETURNING matter",
     )
     .get(reason, id)
-  if (row) enqueueFact(store.db, String(row.matter), key('held', id), { operation: id, reason }, 0)
+  if (row) {
+    const ticket=store.db.prepare('SELECT ticket FROM matter_dispatch WHERE id=?').get(id)?.ticket
+    enqueueFact(store.db, String(row.matter), key('held', id), { kind:'held',ticket,operation:id,reason }, 0)
+  }
 }
 type Revision = Pick<Ticket, 'title' | 'mandate' | 'brief' | 'codexTarget'>
 function revise(store: Store, t: Ticket, patch: Revision, at: string, id: string) {
@@ -200,7 +203,8 @@ export class DeliveryCommands {
             (t) =>
               !t.ended &&
               t.title === goal &&
-              t.codexTarget?.workspace === target.workspace &&
+              hash(t.codexTarget) === hash(target) &&
+              hash(t.brief?.doneWhen) === hash(doneWhen) &&
               hash(t.brief?.evidence) === hash(plan.evidence),
           )
         )
@@ -350,6 +354,11 @@ export function activateSupplement(store: Store, ticketId: string, now = Date.no
     return
   const ticket = store.tickets.get(ticketId)
   if (!ticket || ticket.ended) return
+  if(!executionCurrent(db,String(next.id))){
+    for(const row of db.prepare("SELECT id FROM matter_dispatch WHERE ticket=? AND state='queued'").all(ticketId))
+      if(!executionCurrent(db,String(row.id)))holdDispatch(store,String(row.id),'相关执行已变化，请核对接管和结果')
+    return
+  }
   const { deferred, plan, revision, authorization } = JSON.parse(String(next.value))
   if (!authorization || !scopeCurrent(store, ticket, authorization))
     return holdDispatch(store, String(next.id), '授权、计划或证据已变化')

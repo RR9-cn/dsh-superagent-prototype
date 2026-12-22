@@ -14,7 +14,7 @@ export function checkMatterDatabase(db: DatabaseSync, path: string) {
 
 export function createMatterDatabase(db: DatabaseSync) {
   const columns=db.prepare("PRAGMA table_info(matter_dispatch)").all()
-  if(columns.length) for(const name of ['parent_dispatch','receipt'])
+  if(columns.length) for(const name of ['parent_dispatch','receipt','execution_version'])
     if(!columns.some(c=>c.name===name)) db.exec(`ALTER TABLE matter_dispatch ADD COLUMN ${name} TEXT`)
   db.exec(`
     PRAGMA application_id=${application};
@@ -69,7 +69,7 @@ export function createMatterDatabase(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS matter_dispatch (
       id TEXT PRIMARY KEY, matter TEXT NOT NULL, ticket TEXT NOT NULL, assignment TEXT NOT NULL,
       state TEXT NOT NULL, at TEXT NOT NULL, turn TEXT, decision TEXT NOT NULL,
-      kind TEXT NOT NULL, batch TEXT NOT NULL, target TEXT NOT NULL, reason TEXT, reselected INTEGER DEFAULT 0, parent_dispatch TEXT, receipt TEXT,
+      kind TEXT NOT NULL, batch TEXT NOT NULL, target TEXT NOT NULL, reason TEXT, reselected INTEGER DEFAULT 0, parent_dispatch TEXT, receipt TEXT, execution_version TEXT,
       FOREIGN KEY(matter,decision) REFERENCES matter_decision(matter,id),
       UNIQUE(decision,assignment,kind,batch), FOREIGN KEY(matter,ticket) REFERENCES ticket(matter,id),
       FOREIGN KEY(matter,ticket,assignment) REFERENCES matter_action(matter,ticket,assignment)
@@ -111,10 +111,32 @@ export function createMatterDatabase(db: DatabaseSync) {
       matter TEXT NOT NULL REFERENCES matter(id), source TEXT NOT NULL, version TEXT NOT NULL,
       reason TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(matter,source,version)
     );
+    CREATE INDEX IF NOT EXISTS dispatch_subscription ON matter_dispatch(
+      receipt->>'$.subscription.scope',receipt->>'$.subscription.thread',target->>'$.workspace',turn
+    ) WHERE parent_dispatch IS NULL;
+    CREATE TRIGGER IF NOT EXISTS retire_subscription AFTER UPDATE OF value ON matter
+      WHEN new.value->'$.closed' IS NOT NULL OR new.value->>'$.dismissed'=1 BEGIN
+        UPDATE matter_dispatch SET receipt=json_set(receipt,'$.subscription.retired',1)
+          WHERE matter=new.id AND receipt->'$.subscription' IS NOT NULL;
+      END;
+    CREATE TABLE IF NOT EXISTS codex_observation (
+      input TEXT PRIMARY KEY, workspace TEXT NOT NULL, role TEXT, trusted INTEGER, digest TEXT, value TEXT
+    );
+    CREATE TABLE IF NOT EXISTS result_decision (
+      ticket TEXT, assignment TEXT, version TEXT, decision TEXT, reason TEXT, outcome TEXT, at TEXT,
+      PRIMARY KEY(ticket,assignment,version)
+    );
     CREATE TABLE IF NOT EXISTS codex_result (
       operation TEXT PRIMARY KEY, matter TEXT NOT NULL,ticket TEXT NOT NULL,assignment TEXT NOT NULL,
       thread TEXT NOT NULL,turn TEXT NOT NULL,digest TEXT NOT NULL, UNIQUE(thread,turn)
     );
+    CREATE TABLE IF NOT EXISTS codex_result_check(thread TEXT,turn TEXT,PRIMARY KEY(thread,turn));
+    CREATE TRIGGER IF NOT EXISTS check_result_insert AFTER INSERT ON codex_result BEGIN
+      INSERT OR IGNORE INTO codex_result_check VALUES(new.thread,new.turn);
+    END;
+    CREATE TRIGGER IF NOT EXISTS check_result_revision AFTER UPDATE OF digest ON codex_result BEGIN
+      INSERT OR IGNORE INTO codex_result_check VALUES(new.thread,new.turn);
+    END;
     CREATE TABLE IF NOT EXISTS external_result (
       ticket TEXT,assignment TEXT,thread TEXT,turn TEXT,version TEXT,proof TEXT,decision TEXT,
       PRIMARY KEY(thread,turn,version)

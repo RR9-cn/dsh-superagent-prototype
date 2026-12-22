@@ -766,7 +766,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
             </div>
           </div>
           <div className="subtabs">
-            {['动态时间线', '认知与记忆', '工单 ' + record.tickets.length, '关联信息'].map((title, i) => (
+            {['动态时间线', '认知与记忆', '执行与工单 ' + record.tickets.length, '关联信息'].map((title, i) => (
               <button key={i} className={tab === i ? 'selected' : ''} aria-pressed={tab === i} onClick={() => select(i)}>
                 {title}
               </button>
@@ -891,6 +891,32 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
     </div>
   )
 }
+const executionLabels:Record<string,string>={
+  ready:'已就绪',dropped:'无需处理',running:'执行中',waiting:'等待中',completed:'已结束',interrupted:'已中断',aborted:'已中断',unknown:'待核对',
+  conflict:'来源冲突',pending:'待发送',queued:'排队中',held:'已挂起',delivered:'已送达',failed:'失败',cancelled:'已取消',
+  stopped:'已停止',accept:'验收通过',reject:'验收未通过',review:'待验收',blocked:'受阻',progress:'有进展'
+}
+function ExecutionTimeline({record}:{record:Aggregate}){
+  const groups=new Map<string,Aggregate['execution']>()
+  for(const entry of record.execution??[]){
+    if(!groups.has(entry.thread))groups.set(entry.thread,[])
+    groups.get(entry.thread)!.push(entry)
+  }
+  return <Section title="执行进展">
+    {!groups.size && <Hint>还没有关联的 Codex 执行记录。</Hint>}
+    {[...groups].map(([thread,entries])=><div key={thread} className="stream">
+      <div className="meta"><b>{record.sources.find(s=>s.group===thread)?.conversationName || (thread?'Codex 会话':'等待会话回执')}</b>
+        {thread && <Codex id={thread}/>}</div>
+      {entries.map(e=><div className="event" key={e.id}>
+        <div className="grow">
+          <div className="meta"><b>{e.kind}</b><Tag tone="quiet">{executionLabels[e.state]??'待核对'}</Tag><When at={e.at}/></div>
+          <p>{e.text}</p>{e.reason && <p>{e.reason}</p>}
+          <details><summary>查看依据</summary><p className="dt-mono">{e.turn} {e.proof}</p></details>
+        </div>
+      </div>)}
+    </div>)}
+  </Section>
+}
 function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () => Promise<unknown>; tab: number }) {
   const { navigate, call } = usePanel()
   return (
@@ -919,6 +945,7 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
           </Section>
         </>
       )}
+      {tab === 2 && <ExecutionTimeline record={record}/>}
       {tab === 2 && (
         <Section title="关联工单" count={record.tickets.length}>
           {!record.tickets.length && <Hint>{record.recordOnly ? '仅记录，未派工。' : '我在跟进这件事，还没有派工。'}</Hint>}

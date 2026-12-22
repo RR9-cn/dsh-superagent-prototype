@@ -204,7 +204,13 @@ it('opens one matter from home with two linked tickets and readable evidence',as
   server.works.mix={kind:'matter',id:'mix',title:'混剪排查',group:'you',events:[{kind:'message',id:'m',at,actor:{source:'dingtalk',id:'li'},operator:false,
       origin:{conversationId:'c',messageId:'m',senderId:'li'},senderName:'小李',conversationName:'产品讨论',direct:false,text:'1.1.13'}],chats:[],
     matter:{at,action:'wait',progress:'正在查',next:'等原片',background:'',reason:''},
-    aggregate:{workers:[{id:'failed-1',state:'处理失败',at,attempts:3,actions:[],reason:'等待恢复会话',next:undefined}],mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
+    aggregate:{execution:[
+      {id:'ready',thread:'session',turn:'inspect',at,kind:'工单报告',state:'ready',text:'就绪'},
+      {id:'drop',thread:'session',turn:'other',at,kind:'工单报告',state:'dropped',text:'结束跟踪'},
+      {id:'direct',thread:'session',turn:'repair',at,kind:'你在 Codex 推进',state:'running',text:'修复切片'},
+      {id:'delegated',thread:'session',turn:'inspect',at,kind:'已委托 Codex',state:'completed',text:'核对原片'},
+      {id:'accept',thread:'session',turn:'inspect',at,kind:'工单验收',state:'accept',text:'复现依据已核对',proof:'proof-v1'}
+    ],workers:[{id:'failed-1',state:'处理失败',at,attempts:3,actions:[],reason:'等待恢复会话',next:undefined}],mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
       {source:'Codex',group:'session',reference:'session',at,conversationName:'下载检查'}],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
       tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,scope:i?undefined:{actions:['dispatch'],workspace:'/fixture',environment:'local',level:'ask',version:3,reason:'等待确认',evidence:['上传记录'],doneWhen:['提交排查报告']},summary:'已开始',question:undefined})),
       entries:[{id:'fact1',type:'fact',latest:{id:'v1',text:'机型已核实',at,sources:[]}}],
@@ -222,10 +228,25 @@ it('opens one matter from home with two linked tickets and readable evidence',as
   expect(text()).toContain('Codex · 下载检查')
   await click('认知与记忆')
   expect(text()).toContain('机型已核实')
-  await click('工单 2')
+  await click('执行与工单 2')
+  for(const label of ['你在 Codex 推进','已委托 Codex','复现依据已核对','验收通过','已就绪','无需处理'])expect(text()).toContain(label)
+  expect(document.querySelectorAll('.detailContent a[href="codex://threads/session"]')).toHaveLength(1)
   for(const label of ['排查上传','复核切片','暂停跟进','上传记录','提交排查报告','规则 v3','等待确认']) expect(text()).toContain(label)
   await click(find('暂停跟进'))
   expect(server.requests.find(r=>r.path==='matters/mix/change')?.body).toMatchObject({revision:1,action:'pause'})
+})
+
+it('shows an empty execution timeline without suggesting a ticket exists',async()=>{
+  const at='2026-12-19T03:00:00Z'
+  server.matters=[{kind:'matter',id:'empty',title:'待核对资料',group:'waiting',at,action:'wait',next:'等资料',ticketCount:0,people:0,messages:0,chats:[]}]
+  server.works.empty={kind:'matter',id:'empty',title:'待核对资料',group:'waiting',events:[],chats:[],
+    matter:{at,action:'wait',progress:'',next:'等资料',background:'',reason:''},
+    aggregate:{execution:[],workers:[],mine:false,sources:[],primary:undefined,version:2,id:'empty',title:'待核对资料',revision:1,
+      progress:'',next:'等资料',paused:false,closed:false,tickets:[],entries:[],changes:[],evidence:[],actions:[],turns:[],decisions:[]}}
+  await mount()
+  await click(find('待核对资料'))
+  await click('执行与工单 0')
+  expect(text()).toContain('还没有关联的 Codex 执行记录')
 })
 
 it('answers the exact pending ticket, reviews a different ticket and focuses matter search',async()=>{

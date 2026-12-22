@@ -1214,7 +1214,7 @@ describe('native Main delegation', () => {
     expect(rows()).toMatchObject([{state:'cancelled'},{state:'cancelled'}])
     schedule.mockRestore()
   })
-  it.each(['running','unknown'])('queues supplements across restart until %s resolves, then sends each once',async state=>{
+  it.each(['running','unknown'])('returns queued supplements for review after %s reaches terminal across restart',async state=>{
     const calls=join(directory,'codex-direct-calls.jsonl')
     if(state==='unknown') writeFileSync(calls+'.unknown','')
     const c=await plan(await startDirect({},undefined,true))
@@ -1236,13 +1236,9 @@ describe('native Main delegation', () => {
     writeFileSync(calls+'.result','已完成')
     runtime['executor'].start(t,t.assignments.at(-1)!)
     await runtime.idle()
-    expect(rows()).toMatchObject([{state:'completed'},{state:'completed'},{state:'completed'}])
-    const sent=readFileSync(calls,'utf8').trim().split('\n').map(s=>JSON.parse(s))
-    expect(sent.map(s=>s.name)).toEqual(['start_codex_thread','send_to_codex_thread','send_to_codex_thread'])
-    expect(sent[1].prompt).toContain('材料甲')
-    expect(sent[1].prompt).not.toContain('材料乙')
-    expect(sent[2].prompt).toContain('材料乙')
-    expect(sent[2].prompt).not.toContain('"requesterFollowup":true')
+    expect(rows()).toMatchObject([{state:'completed'},{state:'held'},{state:'held'}])
+    expect(readFileSync(calls,'utf8').trim().split('\n')).toHaveLength(1)
+    expect(runtime.store.db.prepare("SELECT count(*) n FROM matter_event WHERE value->>'$.reason' LIKE '相关执行%'").get()?.n).toBe(2)
   })
   it.each([
     {existing:true,goal:'排查异常'}, {existing:false,goal:'编写操作文档'}, {existing:true,goal:'修复异常并验证'},
@@ -1484,7 +1480,22 @@ describe('native Main delegation', () => {
     expect(receipt).toMatchObject({operation:root,state:'completed',report:'review',summary:'已交付'})
     expect((await invoke('route_commit',{commandId:'accept-original',reason:'核对原执行与未发材料',expected:receipt.expected,
       changes:[{op:'accept',ticket:t.id,matter,assignment:receipt.assignment}]})).result.state).toBe('applied')
+    const duplicate=await editWork('duplicate-accept',matter,[{op:'accept',ticket:t.id,assignment:receipt.assignment}])
+    expect(duplicate.operations).toMatchObject([{state:'already_decided'}])
+    expect(runtime.store.db.prepare('SELECT count(*) n FROM result_decision').get()?.n).toBe(1)
     expect(runtime.store.db.prepare("SELECT state FROM matter_dispatch WHERE id='late-op'").get()?.state).toBe('held')
+  })
+  it('rejects acceptance of a conflicting terminal result without recording a verdict',async()=>{
+    const {result}=await invoke('route_commit',await plan(await startDirect({},'分析结论与依据',true)))
+    await runtime.idle()
+    const t=runtime.store.tickets.list()[0]!
+    const db=runtime.store.db
+    db.prepare("UPDATE matter_dispatch SET receipt=json_set(coalesce(receipt,'{}'),'$.resultConflict',1) WHERE id=?")
+      .run(result.operations[0].operation)
+    const decision=await editWork('accept-conflict',t.matterId!,[{op:'accept',ticket:t.id,assignment:t.assignments.at(-1)!.id}])
+    expect(decision).toMatchObject({state:'rejected',reason:expect.stringContaining('结果版本冲突')})
+    expect(runtime.store.tickets.get(t.id)!.ended).toBeUndefined()
+    expect(db.prepare('SELECT 1 FROM result_decision WHERE ticket=?').get(t.id)).toBeUndefined()
   })
   it('lets the matter Worker accept a completed deliverable without a second model',async()=>{
     const workspace=await startDirect({},'分析结论与依据',true)
@@ -1507,7 +1518,7 @@ describe('native Main delegation', () => {
     expect(runtime.store.tickets.get(t.id)!.ended?.outcome).toBe('completed')
     expect(runtime.store.db.prepare('SELECT * FROM main_review').all()).toHaveLength(0)
   })
-  it('verifies a later operator result separately from the original dispatch',async()=>{
+  it.each([false,true])('verifies an exact operator result after topic change, cross-thread=%s',async cross=>{
     const accessFor=Collection.prototype.assessmentAccess
     vi.spyOn(Collection.prototype,'assessmentAccess').mockImplementation(async function(this:Collection,source){
       return source==='codex'?{source,connection:'local',generation:'a',principal:'me',waterline:1000}:accessFor.call(this,source)
@@ -1517,23 +1528,43 @@ describe('native Main delegation', () => {
     await runtime.idle()
     const ticket=runtime.store.tickets.list()[0]!,matter=ticket.matterId!
     const end=Date.now()
-    vi.spyOn(runtime['collection'],'codexBusinessTurns').mockResolvedValue([
-      {id:'turn-0',by:'dsh',status:'completed',startedAt:end-100,endedAt:end-80,items:[]},
-      {id:'turn-1',by:'operator',status:'completed',revision:'v1',startedAt:end-70,endedAt:end,items:[],final:'报告及测试证据'}
-    ])
-    const action={op:'accept',ticket:ticket.id,assignment:ticket.assignments.at(-1)!.id,external:{thread:DIRECT_THREAD,turn:'turn-1',version:'v1'}}
+    const thread=cross?'another':DIRECT_THREAD
+    const checks:unknown[]=[]
+    const provider=vi.spyOn(runtime['collection'],'codexBusinessTurns').mockImplementation(async(_,ref,_since,authorizedTicket)=>{
+      if(authorizedTicket!==(ref===DIRECT_THREAD?ticket.id:'sibling'))return
+      return [
+      {id:'turn-0',by:'dsh' as const,status:'completed' as const,startedAt:end-100,endedAt:end-80,items:[]},
+      {id:'turn-1',by:'operator' as const,status:'completed' as const,revision:'v1',startedAt:end-70,endedAt:end,items:checks,final:'报告及测试证据'},
+      {id:'turn-2',by:'operator' as const,status:'completed' as const,revision:'v2',startedAt:end+1,endedAt:end+3,items:[],final:'另一个问题'}
+    ].filter(x=>ref===thread||x.id==='turn-0') as any})
+    const action={op:'accept',ticket:ticket.id,assignment:ticket.assignments.at(-1)!.id,external:{thread,turn:'turn-1',version:'v1'}}
     expect((await editWork('unbound',matter,[action])).state).toBe('rejected')
     const assessment=runtime['collection'].assessment!
     const access=await runtime['collection'].assessmentAccess('codex')
     expect(access).toBeTruthy()
     const db=runtime.store.db
-    db.prepare("INSERT INTO assessment_input(id,source,scope,seq,ref,version,conversation,turn_id,added,status,due) VALUES('operator','codex',?,1000,'ref','v1',?,'turn-1',0,'done',0)").run(key('codex',access!.connection,access!.principal,access!.generation),DIRECT_THREAD)
-    db.prepare("INSERT INTO assessment_result VALUES('operator-result','operator','batch',0,'main-v5',?,1,NULL)").run(JSON.stringify({outcome:'existing',target:matter,start:0,end:8}))
-    expect(await assessment.ownsTurn(DIRECT_THREAD,'turn-1',matter)).toBe(true)
+    const workspace=ticket.codexTarget!.workspace
+    for(const [i,role] of ['user','assistant'].entries()){
+      db.prepare("INSERT INTO assessment_input(id,source,scope,seq,ref,version,conversation,turn_id,added,status,due) VALUES(?,'codex',?,?,?,'v1',?,'turn-1',0,'done',0)")
+        .run(role,key('codex',access!.connection,access!.principal,access!.generation),999+i,role,thread)
+      db.prepare("INSERT INTO assessment_result VALUES(?,?,'batch',0,'main-v5',?,1,NULL)").run('result-'+role,role,JSON.stringify({outcome:'existing',target:matter,start:0,end:7}))
+      db.prepare("INSERT INTO codex_observation VALUES(?,?,?,?,?,?)").run(role,workspace,role,+(role==='user'),key('报告及测试证据'),JSON.stringify({status:'completed',final:key('报告及测试证据')}))
+    }
+    expect(await assessment.ownsTurn(thread,'turn-1',matter)).toBe(true)
+    if(cross){
+      expect((await editWork('missing-binding',matter,[action])).state).toBe('rejected')
+      db.prepare("INSERT INTO matter_decision VALUES('sibling',?,'sibling','open',?,?)").run(matter,JSON.stringify({ticket:'sibling'}),ticket.updatedAt)
+      runtime.store.tickets.save({...ticket,id:'sibling',decisionId:'sibling',assignments:ticket.assignments.map(a=>({...a,id:'other-'+a.id}))})
+      db.prepare("INSERT INTO codex_ticket_binding VALUES('sibling',?)").run(JSON.stringify({workspace,threadId:thread}))
+    }
+    expect((await editWork('missing-checks',matter,[action])).state).toBe('rejected')
+    checks.push({type:'CommandExecution',id:'check',command:'npm test',status:'completed',exitCode:0,aggregatedOutput:'passed'})
     expect((await editWork('stale',matter,[{...action,external:{...action.external,version:'old'}}])).state).toBe('rejected')
     const accepted=await editWork('verified',matter,[action])
     expect(accepted,accepted.reason).toMatchObject({state:'applied'})
-    expect(db.prepare('SELECT turn FROM external_result').get()?.turn).toBe('turn-1')
+    expect(provider).toHaveBeenCalledWith(workspace,thread,undefined,cross?'sibling':ticket.id)
+    expect(db.prepare('SELECT thread,turn FROM external_result').get()).toEqual({thread,turn:'turn-1'})
+    expect(db.prepare('SELECT outcome FROM result_decision').all()).toEqual([{outcome:'accept'}])
     expect(db.prepare('SELECT turn FROM matter_dispatch').get()?.turn).toBe('turn-0')
   })
   it('rejects missing provider, changed original and untrusted inputs',async()=>{

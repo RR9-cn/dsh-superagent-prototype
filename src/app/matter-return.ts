@@ -1,5 +1,5 @@
 import {workerStatus} from './worker-inbox.ts'
-import { enqueueFact } from '../core/matter-decisions.ts'
+import { enqueueFact, ticketExecution } from '../core/matter-decisions.ts'
 import { key, ticketStage, type Ticket } from '../core/index.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 
@@ -38,8 +38,8 @@ export function operatorWorking(store: Pick<Store,'get'>,ticket?:Ticket) {
 // An operator may have answered in Codex before a stored matter summary was refreshed.
 export function nextForMatter(store: Pick<Store,'get'> & Partial<Pick<Store,'db'|'matterMode'>>, matter:Matter, ticket?:Ticket) {
   if(!ticket?.attention){
-    const row=ticket && store.matterMode && store.db?.prepare(
-      "SELECT state,reason FROM matter_dispatch WHERE ticket=? AND (state!='delivered' OR parent_dispatch IN (SELECT id FROM matter_dispatch WHERE state='running')) ORDER BY state='unknown' DESC, (state='pending' AND reason IS NOT NULL) DESC, rowid DESC LIMIT 1").get(ticket.id)
+    const execution=ticket && store.matterMode && store.db ? ticketExecution(store.db,ticket.id,ticket.assignments.at(-1)?.id??''):undefined
+    const row=execution?.additions.findLast(r=>['queued','pending','unknown','held'].includes(String(r.state)) && r.assignment===ticket?.assignments.at(-1)?.id)??execution?.primary
     if(row && row.state==='queued')return '补充材料已排队，我会核对原执行和投递回执。'
     if(row && (row.state==='delivered'||row.state==='running')&&row.reason)return String(row.reason)
     if(row && row.state==='unknown')return '投递结果未知，我会核对原回执。'

@@ -51,6 +51,7 @@ function MessageLine({ item }: { item: Item }) {
 type UnifiedView = NonNullable<ApiResponse<'GET assessment'>>
 type AssessmentItem = UnifiedView['items'][number]
 const outcomeLabels: Record<string, string> = {
+  worker:'直达事项',receipt:'核对回执',
   pending: '待评估',
   running: '评估中',
   defer: '待补上下文',
@@ -704,6 +705,7 @@ function UnifiedMessages() {
                     )}
                   </section>
                 ))}
+              {selected.source==='codex' && <p>消费去向 · {selected.destination}</p>}
               {selected.reason && <p className="dt-hint">{selected.reason}</p>}
               {(['defer', 'failed'].includes(selected.status)||selected.delivery?.error==='retry_limit') && (
                 <Button variant="outline" disabled={retry.busy} onClick={() => void retry.run(selected.id)}>

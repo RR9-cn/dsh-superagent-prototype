@@ -59,7 +59,7 @@ it('uses one message center, drills down by target across sources and opens corr
     metrics: { calls: 1, submissions: 1, corrected: 0, conflicts: 0, oldestDeferred: undefined, callsPerHundred: 100, meanDelayMs: 15000 },
     counts: { done: 1 }, outcomes: { new: 1 }, oldestPending: undefined, lastSuccess: at, next: undefined,
     matters: 1, items: [{
-      id: 'input', seq: 1, source: 'codex', scope: 'local',delivery:{request:'candidate-42',attempt:1,progress:at},operations:[{id:'dispatch-42',state:'unknown'}], conversation: 'thread', added: at,
+      id: 'input', destination:'事项 Worker', seq: 1, source: 'codex', scope: 'local',delivery:{request:'candidate-42',attempt:1,progress:at},operations:[{id:'dispatch-42',state:'unknown'}], conversation: 'thread', added: at,
       status: 'done', attempts: 0, due: at, text: '手机只看主会话',
       message: { kind: 'message', ref: { source: 'codex', connection: 'local', id: 'source' }, seq: 1, self: true,
         occurredAt: at, observedAt: at, partial: false, conversationId: 'thread', sender: { type: 'person' },
@@ -73,6 +73,7 @@ it('uses one message center, drills down by target across sources and opens corr
   await click(tab('消息中心'))
   expect(all('.dt-message-pages .dt-subtab').map(el => el.textContent)).toEqual(['消息', '事项', '来源', '评估', '执行'])
   expect(all('#dt-tab-collection')).toHaveLength(0)
+  expect(text()).toContain('消费去向 · 事项 Worker')
   expect(text()).toContain('明确展示范围')
   expect(text()).toContain('事项处理 · 更新事项')
   expect(text()).toContain('投递 dispatch-42 · 待对账')

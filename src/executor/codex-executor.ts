@@ -1,7 +1,8 @@
 import {CodexWatch} from './codex-watch.ts'
 import {position, appended,hiddenAnswerProof,terminalAnswerPrecedesInput,type Snapshot} from './codex-position.ts'
 import {propose,scopeCurrent,holdDispatch,evidenceCurrent} from '../app/delivery-commands.ts'
-import { enqueueFact, recordReceipt } from '../core/matter-decisions.ts'
+import { reconcileCopies } from '../app/codex-routing.ts'
+import { enqueueFact, recordReceipt, executionCurrent } from '../core/matter-decisions.ts'
 import { workStep, vetoReason } from '../app/work-steps.ts'
 
 
@@ -493,6 +494,7 @@ export class CodexExecutor implements Executor {
         hold('原执行已结束或授权变化，请核对新结果')
       })
     }
+    if(!executionCurrent(db,id))return hold('相关执行已变化，请核对接管和结果')
     if (h.turns.at(-1)?.id !== turn.id) return hold('会话已切换轮次，请核对本人接管')
     if (
       h.thread.status.type !== 'active' ||
@@ -602,7 +604,11 @@ export class CodexExecutor implements Executor {
         evidence: facts.map((f: { id: string; text: string }) => ({ id: f.id, text: f.text })),
       }),
     ].join('\n\n')
-    const guard = (source?: string, watermark?: unknown, locked?: Snapshot['turns'][number]) =>
+    const guard = (source?: string, watermark?: unknown, locked?: Snapshot['turns'][number]) => {
+      if(!executionCurrent(db,id)){
+        hold('相关执行已变化，请核对接管和结果')
+        throw new PollAgain('追加已挂起',checkAfter)
+      }
       this.store.atomic(() => {
         if (
           locked &&
@@ -643,6 +649,7 @@ export class CodexExecutor implements Executor {
         const step = this.store.get(workStep(ticket.id))
         if (step?.id === id) this.store.set(workStep(ticket.id), { ...step, state: 'sent', settledAt: new Date().toISOString() })
       })
+    }
     const delivery = await bridge.append({ threadId, operationId: id, observedTurnId: turn.id, prompt, guard })
     if (delivery.threadId !== threadId) throw Error('追加回执目标不符')
     db.prepare("UPDATE matter_dispatch SET receipt=json_set(receipt,'$.delivery',json(?)) WHERE id=?").run(
@@ -700,6 +707,7 @@ export class CodexExecutor implements Executor {
       if(auth.workspace!==target.workspace)
         return holdDispatch(this.store,String(pending.id),'工作区与授权不一致，请重新提议')
 
+      if(!executionCurrent(db,String(pending.id)))return this.store.atomic(()=>holdDispatch(this.store,String(pending.id),'相关执行已变化，请核对接管和结果'))
       const held = binding.threadId ? await this.inputHold(ticket, binding) : undefined
       if (held) throw new PollAgain(held.reason, held.after)
       // A ticket continuing a chat the operator already uses does not interrupt them: its first turn waits until they stop.
@@ -717,6 +725,8 @@ export class CodexExecutor implements Executor {
         if (other) throw new PollAgain('This Codex thread is already bound to an unresolved dispatch', checkAfter)
         const history = await bridge.read(binding.threadId)
         if (history.thread.id !== binding.threadId || realpathSync(history.thread.cwd) !== target.workspace) throw new Error('Codex thread workspace changed')
+        if(binding.turnId && history.turns.at(-1)?.id!==binding.turnId)
+          return this.store.atomic(()=>holdDispatch(this.store,String(pending.id),'会话已切换轮次，请核对接管和结果'))
         if (history.thread.status.type !== 'idle') throw new PollAgain('Waiting for the original Codex turn', checkAfter)
         // The initial send may have waited for operator activity. A later topic needs fresh review.
         if (!binding.turnId && target.operatorTurn) {
@@ -740,10 +750,8 @@ export class CodexExecutor implements Executor {
       if (this.paused() || !this.open(ticketId, assignment.id)) return
       if(this.paused()||!scopeCurrent(this.store,ticket)||JSON.stringify(this.open(ticketId))!==JSON.stringify(ticket))
         return holdDispatch(this.store,String(pending.id),'事项有变化或已暂停')
-      if(this.store.tickets.open().some(t=>t.id!==ticketId && t.codexTarget?.workspace===target.workspace &&
-        db.prepare("SELECT 1 FROM matter_dispatch WHERE ticket=? AND state IN ('unknown','running')").get(t.id)))
-        return hold('工作区仍有互斥派工')
       const id = String(pending.id)
+      if(!executionCurrent(db,id))return this.store.atomic(()=>holdDispatch(this.store,id,'相关执行已变化，请核对接管和结果'))
       operation = { id, assignment: assignment.id, prompt: this.prompt(ticket, id, this.activity.get(ticketId)),
         inputs: ticket.undelivered.slice(0, 20), creating: !binding.threadId }
       binding = { ...binding, current: operation, sentAt: Date.now(), state: 'running' }
@@ -796,6 +804,8 @@ export class CodexExecutor implements Executor {
       (receipt.delivery.threadId !== threadId || (receipt.delivery.turnId && receipt.delivery.turnId !== turn.id))
     )
       throw new PollAgain('回执不一致', checkAfter)
+    const access = ticket.matterId && !receipt.subscription && this.collection?.assessmentAccess
+      ? await this.collection.assessmentAccess('codex').catch(()=>undefined) : undefined
     const observe = () => {
       if (this.cursors.has(ticketId)) receipt.cursor = this.cursors.get(ticketId)
       receipt.observedStatus = history.thread.status
@@ -803,6 +813,7 @@ export class CodexExecutor implements Executor {
       if ('version' in history) receipt.version = history.version
       db.prepare(`UPDATE matter_dispatch SET receipt=json_patch(coalesce(receipt,'{}'),json(?)) WHERE id=?`).run(
         JSON.stringify({
+          subscription:access && {scope:key('codex',access.connection,access.principal,access.generation),thread:threadId,after:access.waterline,at:Date.now()},
           cursor: receipt.cursor ?? null,
           observedStatus: receipt.observedStatus,
           turnStatus: receipt.turnStatus,
@@ -922,8 +933,15 @@ export class CodexExecutor implements Executor {
       if (unverified) db.prepare('UPDATE matter_dispatch SET reason=? WHERE id=?').run(unverified, operation.id)
       engine.report(ticketId, { ...observedReport(turn), ...(unverified ? { summary: unverified } : {}), question: null })
       if(ticket.matterId&&turn.status==='completed'&&turn.final&&threadId){
-        db.prepare('INSERT OR IGNORE INTO codex_result VALUES(?,?,?,?,?,?,?)')
-          .run(operation.id,ticket.matterId,ticketId,operation.assignment,threadId,turn.id,key(turn.final))
+        const digest=key(turn.final)
+        const prior=db.prepare('SELECT * FROM codex_result WHERE operation=? OR (thread=? AND turn=?)').get(operation.id,threadId,turn.id)
+        if(!prior)db.prepare('INSERT INTO codex_result VALUES(?,?,?,?,?,?,?)')
+          .run(operation.id,ticket.matterId,ticketId,operation.assignment,threadId,turn.id,digest)
+        else if(prior.digest!==digest || prior.operation!==operation.id || prior.thread!==threadId || prior.turn!==turn.id){
+          db.prepare("UPDATE matter_dispatch SET receipt=json_set(coalesce(receipt,'{}'),'$.resultConflict',1),reason='结果版本冲突，请核对原会话' WHERE id=?").run(operation.id)
+          enqueueFact(db,ticket.matterId,key(operation.id,digest),{kind:'conflict',operation:operation.id,digest},0)
+        }
+        if(this.collection?.assessment?.publish)reconcileCopies(db,Date.now())
       }
     })
   }

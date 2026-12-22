@@ -4,7 +4,7 @@ const decisions: Record<string, string> = {
   supply: '追加证据', continue: '继续原工单', stop: '停止工单', accept: '验收通过',
   reject: '验收未通过', pause: '暂停跟进', resume: '恢复跟进', close: '结束事项',
   reopen: '重开事项', watch: '跟进变化', remind: '安排提醒', ask: '发起提问',
-  cancel: '取消安排', handback: '提请订正归属',
+  cancel: '取消安排', handback: '退回 Main 核对', confirm:'确认延续本事项',
 }
 
 export function workerLabel(worker: { state: string; actions: string[] }) {

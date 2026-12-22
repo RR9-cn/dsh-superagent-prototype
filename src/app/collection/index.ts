@@ -116,14 +116,15 @@ export class Collection {
     }
     return false
   }
-  async readCodexTurns(access: { connection: string; principal: string; generation: string }, workspace: string, threadId: string, through: number) {
+  async readCodexTurns(access: { connection: string; principal: string; generation: string }, workspace: string, threadId: string, through: number, affected?:string[]) {
     if (!Number.isSafeInteger(through) || through<0) throw new Error('Invalid Codex waterline')
     await this.checkCodexAccess(access, through)
     const thread = await this.adapters.codex.verifiedThread(workspace, threadId, access.principal)
     if (!thread) throw new Error('Codex thread unavailable')
-    const changes = []
+    const changes = affected ? this.journal.codexTurnChanges(this.accounts(true).codex!,access.principal,this.adapters.codex.roots(),
+      workspace,threadId,affected,through).filter(item=>item.record.detail?.rolloutIdentity===thread.file) : []
     let after = 0
-    while (after < through) {
+    while (!affected && after < through) {
       const page = this.journal.codexChanges(this.accounts(true).codex!, access.principal, this.adapters.codex.roots(), after, through, 100, threadId)
       changes.push(...page.items.filter(item => item.scope === workspace && item.record.detail?.rolloutIdentity === thread.file))
       after = page.next
@@ -355,7 +356,18 @@ export class Collection {
     if (!account) throw new Error('Collection scope unavailable')
     const page = source === 'codex' ? await this.readCodexChangesPage(access, after, through) :
       this.readDingTalkChangesPage(access, after, through)
-    return { next: 'next' in page ? page.next : page.through, items: this.assessmentMessages(source, account, page.items) }
+    const changed = new Map<string,{workspace:string;thread:string;turns:Set<string>}>()
+    if(source==='codex')for(const row of page.items){
+      if(!('scope' in row))continue
+      const {scope,record}=row
+      if(scope && record.group && typeof record.detail?.turn==='string' && record.kind!=='turn-evidence'){
+        const ref=key(scope,record.group)
+        const group=changed.get(ref)??{workspace:scope,thread:record.group,turns:new Set<string>()}
+        group.turns.add(record.detail.turn)
+        changed.set(ref,group)
+      }
+    }
+    return { changed:[...changed.values()], next: 'next' in page ? page.next : page.through, items: this.assessmentMessages(source, account, page.items) }
   }
   async normalizedContext(source: 'dingtalk' | 'codex', access: AssessmentAccess, conversation: string, before: number) {
     const account = this.accounts(true)[source]

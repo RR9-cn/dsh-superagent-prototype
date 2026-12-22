@@ -792,6 +792,68 @@ describe('Codex delegation evidence', () => {
     return { journal, sender, receiver, add, start, line, index, auth, home }
   }
 
+  it('follows a composer turn without a ticket and reads only the attributed result after a later topic', async()=>{
+    const f=nativeFixture(true)
+    try{
+      const {MainInbox}=await import('../src/app/main-inbox.ts')
+      const {directExecution,executionVersion}=await import('../src/core/matter-decisions.ts')
+      const {workDetail}=await import('../src/app/views/works.ts')
+      const store=f.journal.store,thread=uid(991),turn=uid(992),file=f.add(thread,f.sender)
+      const {service,codex}=f.start()
+      const consumer=new MessageAssessmentConsumer(store,service,()=>false,()=>old)
+      const signal=new AbortController().signal
+      const inbox=new MainInbox(store,'main',async()=>{},signal,()=> 'policy',()=>false,async()=>[])
+      inbox.bind(consumer,{} as import('../src/app/delivery-commands.ts').DeliveryCommands,{now:()=>old})
+      const call=async(name:string,args:object={})=>(await inbox.tools('main').find(t=>t.name===name)!.execute(args,signal) as any).result
+      const pull=async()=>{await codex.pull(now);await consumer.tick()}
+      await pull()
+      const input=(id:string,text:string)=>file.append(...file.turn(id),
+        f.line('response_item',{type:'message',role:'user',id,content:[{text}]}),
+        f.line('event_msg',{type:'user_message',turn_id:id,item_id:id}))
+      input(turn,'修复导出')
+      await pull()
+      const [event]=(await call('changes_list')).items
+      const routed=await call('route_commit',{commandId:'a',reason:'export',expected:{policy:'policy',events:{[event.id]:event.version}},
+        changes:[{op:'create',local:'a',title:'export'},{op:'attach',event:event.id,matter:'a'}]})
+      const mid=routed.locals.a
+      expect(directExecution(store.db,mid)).toMatchObject([{thread,turn,status:'running'}])
+      const affected=vi.spyOn(f.journal,'codexTurnChanges')
+      const before=executionVersion(store.db,mid)
+      await pull()
+      expect(executionVersion(store.db,mid)).toBe(before)
+      file.append(f.line('event_msg',{type:'task_complete',turn_id:turn,last_agent_message:'已补验证'}))
+      input(uid(993),'另一个登录问题')
+      await pull()
+      expect(executionVersion(store.db,mid)).not.toBe(before)
+      expect(affected.mock.calls.map(args=>args[5])).toEqual([[turn,uid(993)]])
+      affected.mockClear()
+      file.append(file.terminal(uid(993),'turn_aborted'))
+      await pull()
+      expect(affected.mock.calls.map(args=>args[5])).toEqual([[uid(993)]])
+      expect(affected.mock.results[0]?.value.every((row:{record:{detail?:Record<string,unknown>}})=>row.record.detail?.turn===uid(993))).toBe(true)
+      const reply=(await call('changes_list')).items.find((e:any)=>e.turn===turn || JSON.stringify(e).includes('已补验证'))
+      const outcome=await call('route_commit',{commandId:'b',reason:'verified',expected:{policy:'policy',events:{[reply.id]:reply.version},
+        matters:{[mid]:inbox['revision'](mid)}},changes:[{op:'attach',event:reply.id,matter:mid}]})
+      expect(outcome).toMatchObject({state:'applied'})
+      const observed:any[]=[]
+      inbox.workers.send=async(b,n)=>{
+        const {direct,request,expected}=JSON.parse(n)
+        const {fragment,version}=direct.find((x:any)=>x.role==='assistant')
+        const tool=(name:string)=>inbox.tools(b.session).find(t=>t.name===name)!
+        observed.push(n,await tool('operator_result').execute({thread,turn,fragment,version},signal),
+          await tool('matter_commit').execute({request,expected,reason:'已核验',commandId:'done',changes:[{op:'update',matter:mid,progress:'已补验证'}]},signal))
+      }
+      await inbox.drainWorkers()
+      expect(observed).toHaveLength(3)
+      expect(observed[0]).not.toContain('另一个登录问题')
+      expect(observed[1]).toMatchObject({final:'已补验证',turn})
+      expect(observed[2]).toMatchObject({state:'applied'})
+      expect(store.tickets.list()).toHaveLength(0)
+      const detail=workDetail({store} as Parameters<typeof workDetail>[0],mid)?.aggregate
+      expect(detail?.execution.map(e=>e.text)).toEqual(['修复导出','已补验证'])
+    }finally{f.index.close()}
+  })
+
   it('collects Codex and DingTalk messages before turn completion without deciding matter attribution', async () => {
     const f = nativeFixture(true)
     try {
@@ -1602,4 +1664,14 @@ describe('formal DingTalk consumers', () => {
     enabled = true
     expect(() => collection.readDingTalkChangesPage(access,0,access.waterline)).toThrow()
   })
+})
+
+it('does not cover an earlier identical reply when the user added another input in the same turn',async()=>{
+  const {foldCodexTurns}=await import('../src/app/collection/codex-turns.ts')
+  const records=['turn-started','assistant-message','user-message','assistant-message','turn-completed'].map((kind,i)=>({
+    seq:i+1,scope:'workspace',added:i,recovered:false,
+    record:{id:'item'+i,kind,at:i,text:kind==='user-message'?'additional detail':'same',detail:{turn:'turn-a'}}
+  }))
+  expect(foldCodexTurns(records)).toMatchObject([{status:'completed',finalRef:'item3'}])
+  expect(foldCodexTurns(records.filter(r=>r.seq!==4))).toMatchObject([{finalRef:'item4'}])
 })

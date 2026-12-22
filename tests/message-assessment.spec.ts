@@ -1020,3 +1020,157 @@ it('wakes a newly eligible matter while another Worker is waiting on its transpo
     await Promise.all([drain, second])
   }
 })
+
+async function subscribed(){
+  const f=await routed(true)
+  const {key}=await import('../src/core/ids.ts')
+  const scope=key('codex','codex','codex','a')
+  const bind=(mid:string,name:string)=>{
+    const at=new Date(f.clock()).toISOString()
+    f.db.prepare("INSERT INTO matter_decision VALUES(?,?,?,'open',?,?)").run(name,mid,name,JSON.stringify({ticket:name}),at)
+    const target={provider:'codex' as const,workspace:f.root,threadId:'room'}
+    f.store.tickets.save({id:name,title:name,matterId:mid,createdAt:at,updatedAt:at,decisionId:name,executionTarget:'codex',
+      origin:{triggerId:name,triggerIds:[name]},channels:[],inputs:[],undelivered:[],brief:{goal:name,request:name,doneWhen:['verify'],evidence:[]},
+      mandate:{grant:{source:name,workspace:f.root,version:'1',dedicated:false},actor:{source:'matter',id:mid},scope:name,
+        strength:'explicit',policyVersion:'1',basis:{via:'addressed',addressed:'mention'}},
+      assignments:[{id:name,state:'running',createdAt:at,target}]})
+    f.db.prepare('INSERT INTO codex_ticket_binding VALUES(?,?)').run(name,JSON.stringify({...target,turnId:name}))
+    f.db.prepare(`INSERT INTO matter_dispatch(id,matter,ticket,assignment,state,at,turn,decision,kind,batch,target,receipt)
+      VALUES(?,?,?,?,'completed',?,?,?,'open','[]',?,?)`).run(name,mid,name,name,at,name,name,JSON.stringify(target),
+        JSON.stringify({subscription:{scope,thread:'room',at:f.clock(),after:1}}))
+  }
+  bind(f.mid,'first')
+  const add=async(ref:string)=>{
+    f.advance()
+    const m=f.add('codex',ref,ref,'turn-'+ref)
+    Object.assign(m,{workspace:f.root,role:'user',sentBy:'operator'})
+    await f.source.tick()
+    return f.db.prepare('SELECT id,status FROM assessment_input WHERE ref=?').get(ref)!
+  }
+  f.db.exec("UPDATE matter_event SET handled='initial'")
+  return {...f,addCodex:add,bind}
+}
+it('routes by distinct current matter, keeping pre-binding inputs, conflicts and closure on Main',async()=>{
+  const f=await subscribed()
+  const prior=f.add('codex','history','history','t0')
+  Object.assign(prior,{workspace:f.root,role:'user',sentBy:'operator'})
+  await f.source.tick()
+  expect(f.db.prepare("SELECT status FROM assessment_input WHERE ref='history'").get()?.status).toBe('pending')
+  f.bind(f.mid,'second')
+  expect((await f.addCodex('same')).status).toBe('worker')
+  expect(f.db.prepare('SELECT id FROM matter_event WHERE handled IS NULL').all()).toHaveLength(1)
+  f.bind(String(f.rows.find(x=>x.matter!==f.mid)!.matter),'third')
+  expect((await f.addCodex('ambiguous')).status).toBe('pending')
+  expect(f.db.prepare("SELECT status FROM assessment_input WHERE ref='same'").get()?.status).toBe('pending')
+  f.db.exec("DELETE FROM codex_ticket_binding WHERE ticket='third'")
+  f.db.prepare("UPDATE matter SET value=json_set(value,'$.closed',json('{}')) WHERE id=?").run(f.mid)
+  expect((await f.addCodex('closed')).status).toBe('pending')
+})
+it('retains paused candidates across restart, rejects revoked confirmation and falls back once',async()=>{
+  const f=await subscribed()
+  f.db.prepare("UPDATE matter SET value=json_set(value,'$.paused',1) WHERE id=?").run(f.mid)
+  const pending=await f.addCodex('paused')
+  expect(pending.status).toBe('worker')
+  const restored=f.start()
+  const results:any[]=[]
+  restored.workers.send=async(b,n)=>{
+    const {request,expected,delta}=JSON.parse(n)
+    f.db.exec('DELETE FROM codex_ticket_binding')
+    results.push(await restored.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
+      request,expected,commandId:'stale',reason:'continued',changes:[{op:'confirm',matter:f.mid,event:delta[0].event,fragment:delta[0].fragment}]},
+      new AbortController().signal))
+  }
+  await f.source.tick()
+  expect(results).toHaveLength(0)
+  f.db.prepare("UPDATE matter SET value=json_remove(value,'$.paused') WHERE id=?").run(f.mid)
+  await restored.drainWorkers()
+  expect(results).toMatchObject([{state:'rejected'}])
+  await f.source.tick()
+  expect(f.db.prepare('SELECT status FROM assessment_input WHERE id=?').get(pending.id!)?.status).toBe('pending')
+  expect(f.db.prepare('SELECT * FROM assessment_result WHERE input=?').all(pending.id!)).toHaveLength(0)
+})
+it.each(['split','original-first','other-first','original-only'])('decides subscription after all returned dispositions (%s)',async mode=>{
+  const f=await subscribed()
+  const results:any[]=[]
+  f.inbox.workers.send=async(b,n)=>{
+    const {request,expected,delta}=JSON.parse(n)
+    if(!delta[0]?.event)return
+    results.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
+      request,expected,commandId:'return',reason:'mixed',changes:[{op:'handback',matter:f.mid,event:delta[0].event,fragment:delta[0].fragment}]},
+      new AbortController().signal))
+  }
+  await f.addCodex('A-B')
+  expect(results).toMatchObject([{state:'applied'}])
+  f.inbox.workers.send=undefined
+  const [e]=(await f.call('changes_list')).items
+  const original={op:'attach',matter:f.mid,event:e.id,...mode==='split'?{end:1}:{}}
+  const other={op:'attach',matter:'new',event:e.id,...mode==='split'?{start:1}:{}}
+  const changes=mode==='original-only'?[original]:[{op:'create',local:'new',title:'separate'},
+    ...mode==='other-first'?[other,original]:[original,other]]
+  const result=await f.call('route_commit',{commandId:'mixed',reason:'two goals',expected:{policy:'policy',
+    events:{[e.id]:e.version},matters:{[f.mid]:f.inbox['revision'](f.mid)}},changes})
+  expect(result).toMatchObject({state:'applied'})
+  expect(f.db.prepare('SELECT status FROM assessment_input WHERE id=?').get(e.id)?.status).toBe('done')
+  expect(f.db.prepare('SELECT count(*) n FROM assessment_result WHERE input=? AND effective=1').get(e.id)?.n).toBe(mode==='original-only'?1:2)
+  expect((await f.addCodex('next')).status).toBe(mode==='original-only'?'worker':'pending')
+  expect(f.db.prepare('SELECT resolved FROM route_dispute').all()).toEqual([{resolved:'two goals'}])
+})
+
+it('keeps unread changes separate, trims stable cards and restores full context after session rotation',async()=>{
+  const f=await routed()
+  const enqueue=(n:number)=>f.db.prepare("INSERT INTO matter_event(id,matter,value,due) VALUES(?,?,?,0)")
+    .run('notice'+n,f.mid,JSON.stringify({kind:'timer',n}))
+  for(let i=0;i<16;i++)enqueue(i)
+  const notices:any[]=[],commits:any[]=[]
+  f.inbox.workers.send=async(b,n)=>{
+    const card=JSON.parse(n)
+    notices.push(card)
+    if(notices.length===1)enqueue(16)
+    commits.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
+      request:b.request,expected:card.expected,commandId:b.request,changes:[],reason:'等待'},new AbortController().signal))
+  }
+  await f.inbox.drainWorkers()
+  expect(notices.map(n=>[n.incremental,n.delta.length,n.unread,n.fragments.length])).toEqual([[false,16,1,1],[true,2,0,0]])
+  f.inbox.workers.rotate(f.mid)
+  enqueue(17)
+  await f.inbox.drainWorkers()
+  expect(notices[2].incremental).toBe(false)
+  expect(notices[2].fragments).toHaveLength(1)
+  expect(commits.map(c=>c.state)).toEqual(['applied','applied','applied'])
+})
+
+it.each(['handback','confirmed'])('reconciles a late receipt after candidate %s without losing the decision',async mode=>{
+  const f=await subscribed()
+  const {key}=await import('../src/core/ids.ts')
+  const {executionVersion}=await import('../src/core/matter-decisions.ts')
+  const {reconcileCopies}=await import('../src/app/codex-routing.ts')
+  const decisions:any[]=[]
+  f.inbox.workers.send=async(b,n)=>{
+    const {request,expected,delta}=JSON.parse(n)
+    const candidate=delta.find((x:any)=>x.kind==='candidate')
+    decisions.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
+      request,expected,commandId:'candidate',reason:'核对',changes:[{op:mode==='handback'?'handback':'confirm',
+        matter:f.mid,event:candidate.event,fragment:candidate.fragment}]},new AbortController().signal))
+  }
+  f.advance()
+  const m=f.add('codex','collected','late','first')
+  Object.assign(m,{workspace:f.root,role:'assistant'})
+  await f.source.tick()
+  expect(decisions[0]).toMatchObject({state:'applied'})
+  const input=f.db.prepare("SELECT id FROM assessment_input WHERE ref='late'").get()!.id!
+  f.db.prepare("UPDATE codex_observation SET value=? WHERE input=?").run(JSON.stringify({status:'completed',final:key('collected')}),input)
+  f.db.prepare("INSERT INTO codex_result VALUES('first',?,'first','first','room','first',?)")
+    .run(f.mid,key(mode==='handback'?'collected':'different'))
+  const version=executionVersion(f.db,f.mid,'first')
+  for(let i=0;i<2;i++)f.store.atomic(()=>reconcileCopies(f.db,f.clock()))
+  if(mode==='handback'){
+    expect(f.db.prepare('SELECT status FROM change_event WHERE id=?').get(input)?.status).toBe('pending')
+    expect(f.db.prepare('SELECT status FROM assessment_input WHERE id=?').get(input)?.status).toBe('pending')
+    expect(f.db.prepare('SELECT resolved FROM route_dispute WHERE event=?').get(input)?.resolved).toBeNull()
+  }else{
+    expect(f.db.prepare('SELECT status FROM assessment_input WHERE id=?').get(input)?.status).toBe('done')
+    expect(f.db.prepare("SELECT receipt->>'$.resultConflict' conflict FROM matter_dispatch WHERE id='first'").get()?.conflict).toBe(1)
+    expect(f.db.prepare("SELECT id FROM matter_event WHERE value->>'$.kind'='conflict'").all()).toHaveLength(1)
+    expect(executionVersion(f.db,f.mid,'first')).not.toBe(version)
+  }
+})

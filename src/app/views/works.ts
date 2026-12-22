@@ -1,3 +1,4 @@
+import {directExecution,ticketExecution} from '../../core/matter-decisions.ts'
 import {workerHistory} from '../worker-inbox.ts'
 /**
  * Work views: every Ticket and every matter not started as a Ticket in one list, grouped by whom it waits on, and one piece
@@ -170,6 +171,41 @@ export function chatsOf(store: Store, workId: string): { threadId: string; works
   return [...new Map([...bound,...picked,...linked].map(chat=>[chat.threadId,chat])).values()]
 }
 
+function executionTimeline(store:Store,matter:Matter,children:Ticket[]){
+  type Entry={id:string;at:string;thread:string;turn:string;kind:string;state:string;text:string;proof?:string;reason?:string}
+  const rows:Entry[]=[]
+  for(const x of directExecution(store.db,matter.id)){
+    if(x.candidate)continue
+    const source=matter.sources.find(s=>s.evidence===x.fragment)
+    rows.push({id:x.fragment,thread:x.thread,turn:x.turn,at:source?.at??new Date(x.at).toISOString(),
+      kind:x.role==='assistant'?'Codex 回复':x.trusted?'你在 Codex 推进':'Codex 输入待核对',
+      state:x.status,text:preview(source?.content??'',300),proof:x.fragment,
+      reason:x.gaps?.length?'记录不完整，请核对原会话':undefined})
+  }
+  for(const t of children){
+    const {history,decisions}=ticketExecution(store.db,t.id,t.assignments.at(-1)?.id??'')
+    const binding=store.db.prepare("SELECT value->>'$.threadId' thread FROM codex_ticket_binding WHERE ticket=?").get(t.id)
+    for(const op of history){
+      const assignment=t.assignments.find(a=>a.id===op.assignment)
+      const report=assignment?.report
+      const latest=history.findLast(r=>r.assignment===op.assignment && !r.parent && r.turn)===op
+      rows.push({id:String(op.id),thread:String(op.thread??(assignment===t.assignments.at(-1)?binding?.thread:'')??''),turn:String(op.turn??''),
+        at:String(op.at),kind:op.parent||op.kind==='supply'?'追加材料':op.turn && !['unknown','pending','queued','held'].includes(String(op.state))?'已委托 Codex':'派工请求',state:String(op.state),
+        text:t.title,proof:String(op.result??op.id),reason:op.reason?.toString()})
+      if(latest && report)rows.push({id:'report'+op.id,thread:rows.at(-1)!.thread,turn:String(op.turn),at:report.at,kind:'工单报告',
+        state:report.state,text:preview(report.summary,400),proof:String(op.result??op.id)})
+    }
+    for(const d of decisions){
+      const external=store.db.prepare("SELECT * FROM external_result WHERE ticket=? AND decision=?").get(t.id,d.decision!)
+      const origin=history.findLast(r=>r.assignment===d.assignment && r.turn && !r.parent)
+      rows.push({id:String(d.decision)+t.id,at:String(d.at),thread:String(external?.thread??origin?.thread??binding?.thread??''),
+        turn:String(external?.turn??origin?.turn??''),kind:external?'本人接管后验收':'工单验收',state:String(d.outcome),
+        text:String(d.reason),proof:String(external?.version??origin?.result??d.version)})
+    }
+  }
+  return rows.sort((a,b)=>a.at.localeCompare(b.at))
+}
+
 /** One piece of work with its course, newest last; `turns` are the latest turns of each of its Codex chats. */
 export function workDetail(host: ViewHost, id: string, turns: Record<string, readonly ThreadTurn[]> = {}) {
   const view = snapshot(host)
@@ -223,7 +259,7 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
     if (assignment.report) events.push({ kind: 'report', at: assignment.report.at, state: assignment.report.state, summary: preview(assignment.report.summary, 600) })
   }
   const chats = chatsOf(store, id)
-  for (const chat of chats) {
+  for (const chat of store.matterMode && matter ? [] : chats) {
     for (const turn of (turns[chat.threadId] ?? []).slice(-TURNS_SHOWN)) {
       events.push({ kind: 'turn', at: new Date(turn.startedAt).toISOString(), chat: chat.title, by: turn.by, status: turn.status,
         ...(turn.text ? { asked: preview(turn.text, 400) } : {}), ...(turn.final ? { replied: preview(turn.final, 600) } : {}) })
@@ -270,7 +306,7 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   }
   const main=primaryTickets(store,children.filter(t=>!t.ended))[0]
   return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:[...linked.values()],
-    workers:workerHistory(store,aggregate.id),primary:main?.id,mine:operatorWorking(store,main),
+    execution:executionTimeline(store,aggregate,children),workers:workerHistory(store,aggregate.id),primary:main?.id,mine:operatorWorking(store,main),
     revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
     progress:aggregate.progress, ...(!main && !aggregate.closed && aggregate.tracking==='record' ? { recordOnly: true } : {}), next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
     entries:(aggregate.entries??[]).map(e=>({id:e.id,type:e.type,...{latest:e.versions[0]}})),

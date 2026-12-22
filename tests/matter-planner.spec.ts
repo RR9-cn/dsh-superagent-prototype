@@ -179,7 +179,7 @@ it('intersects actions and reports permissions, unsupported capabilities and tea
   expect(evaluateScope(config,{...req,actions:['dispatch']},{},{dispatch:'ask'}).level).toBe('ask')
 })
 
-it.each([true,false])('queues only the latest revision, preserving the in-flight receipt and checking revocation=%s',async revoke=>{
+it.each(['new-result','revoked','unchanged'])('rechecks the queued revision after reconciliation (%s)',async mode=>{
   const {activateSupplement}=await import('../src/app/delivery-commands.ts')
   fact('a',request);await tick()
   const t=store.tickets.list()[0]!
@@ -190,13 +190,15 @@ it.each([true,false])('queues only the latest revision, preserving the in-flight
   }
   expect(rows().map(r=>r.state)).toEqual(['unknown','cancelled','queued'])
   expect(store.tickets.get(t.id)?.title).toBe(request)
-  store.db.exec("UPDATE matter_dispatch SET state='completed',turn='first' WHERE state='unknown'")
-  if(revoke)store.saveSettings({})
+  store.db.exec(mode==='new-result'?"UPDATE matter_dispatch SET state='completed',turn='first' WHERE state='unknown'":
+    "UPDATE matter_dispatch SET state='stopped' WHERE state='unknown'")
+  if(mode==='revoked')store.saveSettings({})
   store.atomic(()=>activateSupplement(store,t.id,clock))
-  expect(rows()[0]).toMatchObject({turn:'first',state:'completed'})
-  expect(rows()[2]?.state).toBe(revoke?'held':'pending')
-  expect(store.tickets.get(t.id)?.title).toBe(revoke?request:'最新计划')
-  expect(store.tickets.get(t.id)?.assignments.length).toBe(revoke?1:2)
+  if(mode==='new-result')expect(rows()[0]).toMatchObject({turn:'first',state:'completed'})
+  if(mode==='unchanged')expect(rows()[2]?.state).toBe('pending')
+  else expect(rows()[2]).toMatchObject({state:'held',reason:expect.stringContaining(mode==='revoked'?'授权':'相关执行')})
+  expect(store.tickets.get(t.id)?.title).toBe(mode==='unchanged'?'最新计划':request)
+  expect(store.tickets.get(t.id)?.assignments.length).toBe(mode==='unchanged'?2:1)
 })
 
 it.each([
@@ -218,7 +220,7 @@ it.each([
   'malformed',
   'collect-late',
   'takeover',
-  'twice-stale',
+  'twice-stale','receipt-first','journal-first','receipt-timeout','subscription',
 ])('collects the real in-flight rollout through the journal and executor (%s)', async (mode) => {
   const { mkdirSync, writeFileSync, appendFileSync } = await import('node:fs')
   const { DatabaseSync } = await import('node:sqlite')
@@ -292,6 +294,18 @@ it.each([
           id,
         ),
       )
+    const {MessageAssessmentConsumer}=await import('../src/app/message-assessment.ts')
+    const {MainInbox}=await import('../src/app/main-inbox.ts')
+    const consumer=new MessageAssessmentConsumer(store,collection,()=>false)
+    const wake=vi.fn(async()=>{})
+    const inbox=new MainInbox(store,'main',wake,signal,()=> 'policy',()=>false,async()=>[])
+    const collecting = ['receipt-first','journal-first','receipt-timeout','subscription'].includes(mode)
+    if(collecting){
+      collection.assessment=consumer
+      inbox.bind(consumer,commands,{})
+      await codex.pull(Date.now())
+      await consumer.tick()
+    }
     const ticketId = issue({ kind: 'open', goal: request, doneWhen: ['check'] }, 'open').ticket
     let final = '',
       sends = 0
@@ -451,6 +465,71 @@ it.each([
       expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toBeUndefined()
       expect(store.db.prepare('SELECT 1 FROM codex_result WHERE ticket=?').get(ticketId)).toBeUndefined()
     }
+    if(collecting){
+      const sql=store.db
+      await consumer.tick()
+      expect(rows()[0]?.state).toBe('running')
+      expect(JSON.parse(String(rows()[0]?.receipt)).subscription.thread).toBe(threadId)
+      final='new'
+      answer(final)
+      write('event_msg',{type:'task_complete',turn_id:turnId,last_agent_message:final})
+      await codex.pull(Date.now())
+      if(mode==='journal-first' || mode==='receipt-timeout'){
+        await consumer.tick()
+        expect(sql.prepare("SELECT status FROM assessment_input WHERE turn_id=?").get(turnId)?.status).toBe('receipt')
+        if(mode==='receipt-timeout'){
+          const {reconcileCopies}=await import('../src/app/codex-routing.ts')
+          const input=sql.prepare('SELECT added FROM assessment_input WHERE turn_id=?').get(turnId)!
+          store.atomic(()=>reconcileCopies(sql,Number(input.added)+60_001))
+          expect(sql.prepare('SELECT status FROM assessment_input WHERE turn_id=?').get(turnId)?.status).toBe('pending')
+          await consumer.tick()
+        }
+      }
+      await advance()
+      await consumer.tick()
+      expect(sql.prepare("SELECT status,reason FROM assessment_input WHERE turn_id=?").all(turnId)).toMatchObject([{status:'ignore',reason:expect.stringContaining(ticketId)}])
+      expect(wake).not.toHaveBeenCalled()
+      expect(sql.prepare("SELECT id FROM matter_event WHERE value->>'$.kind'='report'").all()).toHaveLength(1)
+      if(mode!=='subscription')return
+      const add=async(text:string)=>{
+        const turn_id=randomUUID(),id=randomUUID(),turn_trigger='composer'
+        write('event_msg',{type:'task_started',turn_id,turn_trigger})
+        write('turn_context',{turn_id,turn_trigger,cwd:root})
+        write('response_item',{type:'message',role:'user',id,content:[{text}]})
+        write('event_msg',{type:'user_message',turn_id,item_id:id})
+        await codex.pull(Date.now())
+        await consumer.tick()
+        return turn_id
+      }
+      const repair=await add('请继续修复')
+      expect(sql.prepare("SELECT status FROM assessment_input WHERE turn_id=?").get(repair)?.status).toBe('worker')
+      const decisions:any[]=[]
+      let handback=false
+      inbox.workers.send=async (b,n)=>{
+        const {expected,request,delta}=JSON.parse(n)
+        const candidate=delta.find((d:any)=>d.kind==='candidate')
+        const changes=candidate?[{op:handback?'handback':'confirm',event:candidate.event,fragment:candidate.fragment,matter}]:[]
+        decisions.push(await inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
+          request,expected,changes,commandId:randomUUID(),reason:'核对原文'},signal))
+      }
+      await inbox.drainWorkers()
+      expect(decisions).toMatchObject([{state:'applied'}])
+      expect(sql.prepare(`SELECT r.value->>'$.target' owner,e.handled FROM assessment_input i
+        JOIN assessment_result r ON r.input=i.id AND r.effective=1 JOIN matter_event e ON e.id=r.id WHERE i.turn_id=?`).all(repair))
+        .toEqual([{owner:matter,handled:decisions[0].decisionId}])
+      expect(wake).not.toHaveBeenCalled()
+      expect(store.tickets.list()).toHaveLength(1)
+      handback=true
+      const next=await add('另一个登录问题')
+      await inbox.drainWorkers()
+      expect(decisions.at(-1)).toMatchObject({state:'applied'})
+      expect(sql.prepare("SELECT status FROM assessment_input WHERE turn_id=?").get(next)?.status).toBe('pending')
+      const later=await add('补充登录截图')
+      expect(sql.prepare("SELECT status FROM assessment_input WHERE turn_id=?").get(later)?.status).toBe('pending')
+      expect(sql.prepare('SELECT * FROM route_dispute').all()).toHaveLength(1)
+      expect(sends).toBe(1)
+      return
+    }
     if (mode === 'foreign-alone') {
       await expectUnconfirmed()
       return
@@ -536,4 +615,47 @@ it.each([
     controller.abort()
     vi.unstubAllEnvs()
   }
+})
+
+it('holds a new-thread operation exactly once when a related operator input arrives during countdown',async()=>{
+  const {MessageAssessmentConsumer}=await import('../src/app/message-assessment.ts')
+  const {workStep}=await import('../src/app/work-steps.ts')
+  const {executionCurrent}=await import('../src/core/matter-decisions.ts')
+  new MessageAssessmentConsumer(store,{} as Collection,()=>false)
+  fact('a',request)
+  host.target=async()=>({workspace:root})
+  await tick()
+  const id=String(rows()[0]!.id),t=store.tickets.list()[0]!
+  const step=store.get(workStep(t.id))!
+  store.set(workStep(t.id),{...step,visibleAt:step.proposedAt})
+  clock=Date.parse(step.dueAt)+1
+  vi.spyOn(Date,'now').mockImplementation(()=>clock)
+  const input=(n:number,mid:string)=>{
+    store.db.prepare(`INSERT INTO assessment_input(id,source,scope,seq,ref,version,conversation,turn_id,added,status,due)
+      VALUES(?,'codex','s',?,?,'v',?,'turn',0,'done',0)`).run(String(n),n,String(n),'chat'+n)
+    store.db.prepare("INSERT INTO assessment_result VALUES(?,?,'batch',0,'main-v5',?,1,NULL)").run('f'+n,String(n),JSON.stringify({target:mid}))
+  }
+  input(1,'another')
+  expect(executionCurrent(store.db,id)).toBe(true)
+  input(2,matter)
+  expect(executionCurrent(store.db,id)).toBe(false)
+  const create=vi.fn()
+  const executor=new CodexExecutor(store,new Effects(store,new HealthBoard(),()=>clock),
+    {workspaces:[root],dingTalkCli:'none',dingTalkProfile:'none'},()=>{throw Error('unexpected')},()=>true,()=>false,
+    new AbortController().signal,()=>({create,send:vi.fn(),read:vi.fn(),projects:vi.fn(),creationTurns:vi.fn()}))
+  await executor['advance'](t.id)
+  await executor['advance'](t.id)
+  expect(create).not.toHaveBeenCalled()
+  expect(rows()[0]).toMatchObject({state:'held',reason:expect.stringContaining('相关执行')})
+  expect(store.db.prepare("SELECT * FROM matter_event WHERE value->>'$.operation'=?").all(id)).toHaveLength(1)
+})
+
+it.each(['pending','held','unknown','running'])('labels dispatch only after confirmed receipt (%s)',async state=>{
+  const {workDetail}=await import('../src/app/views/works.ts')
+  const {SourceRegistry}=await import('../src/sources/registry.ts')
+  fact('a',request)
+  await tick()
+  store.db.prepare('UPDATE matter_dispatch SET state=?,turn=?').run(state,state==='pending'?null:'observed')
+  const host={store,sources:new SourceRegistry(()=>store.settings())} as Parameters<typeof workDetail>[0]
+  expect(workDetail(host,matter)?.aggregate?.execution[0]?.kind).toBe(state==='running'?'已委托 Codex':'派工请求')
 })

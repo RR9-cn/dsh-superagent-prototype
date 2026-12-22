@@ -1,4 +1,6 @@
-import {evidenceCurrent} from '../delivery-commands.ts'
+import { foldCodexTurns,type CodexChange } from '../collection/codex-turns.ts'
+import { executionCurrent } from '../../core/matter-decisions.ts'
+import {holdDispatch,evidenceCurrent} from '../delivery-commands.ts'
 import {MainInbox} from '../main-inbox.ts'
 import type { Matter } from '../matter-memory.ts'
 /**
@@ -154,12 +156,14 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     effects.start()
     const journal=new CollectionStore(store)
     const native=new Map<number,NormalizedMessage>()
+    const observations:CodexChange[]=[]
     let sequence=0
     const sourceAccess=(source:'codex'|'dingtalk')=>({source,connection:connectionId(source,'replay'),generation:'replay',
       principal:source==='codex'?'replay':'',waterline:sequence})
     const archive=(source:'codex'|'dingtalk',record:CollectedRecord,workspace?:string)=>{
       journal!.put(source,'replay',record,workspace??'',false,clock)
       sequence=journal!.waterline()
+      if(source==='codex' && workspace)observations.push({seq:sequence,record,scope:workspace,added:clock,recovered:false})
       const item=normalize({...record,source,seq:sequence,added:clock},'replay')
       if(item?.kind==='message') native.set(sequence,{...item,workspace})
     }
@@ -167,7 +171,9 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       assessmentAccess:async(source:'dingtalk'|'codex')=>sourceAccess(source),
       dingTalkAccess:()=>sourceAccess('dingtalk'),canReadDingTalkConversation:()=>true,
       normalizedChanges:async(source:'dingtalk'|'codex',_access:unknown,after:number,through:number)=>({next:through,
+        changed:observations.filter(r=>r.seq>after&&r.seq<=through).map(r=>({workspace:r.scope,thread:r.record.group,turns:[r.record.detail?.turn]})),
         items:[...native.values()].filter(m=>m.ref.source===source&&m.seq>after&&m.seq<=through)}),
+      readCodexTurns:async(_:unknown,workspace:string,thread:string,through:number)=>foldCodexTurns(observations.filter(r=>r.seq<=through&&r.scope===workspace&&r.record.group===thread)),
       normalizedAtMany:async(source:'dingtalk'|'codex',_access:unknown,seqs:number[])=>new Map([...native].filter(([seq,m])=>seqs.includes(seq)&&m.ref.source===source)),
       normalizedAt:async(_source:unknown,_access:unknown,seq:number)=>native.get(seq),
       normalizedContext:async(source:'dingtalk'|'codex',_access:unknown,conversation:string,before:number)=>[...native.values()].filter(m=>m.ref.source===source&&m.conversationId===conversation&&m.seq<before).slice(-30),
@@ -222,11 +228,14 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const announced = new Map<string, string>()
     const settle = async () => {
       if(assessment) {
-        for(const turn of codex.filter(t=>t.endedAt&&Date.parse(t.endedAt)<=clock&&t.final)) {
+        for(const turn of codex.filter(t=>t.endedAt&&Date.parse(t.endedAt)<=clock)) {
 
           const id=key(turn.threadId,turn.turnId,'final')
           if(recordedFinals.has(id)) continue
           recordedFinals.add(id)
+          archive('codex',{id:key(id,'end'),kind:turn.status==='completed'?'turn-completed':'turn-interrupted',group:turn.threadId,
+            at:Date.parse(turn.endedAt!),text:turn.final,detail:{turn:turn.turnId}},turn.workspace)
+          if(!turn.final)continue
           archive('codex',{id,kind:'assistant-message',group:turn.threadId,at:Date.parse(turn.endedAt!),text:turn.final,detail:{turn:turn.turnId}},turn.workspace)
           if(native.get(sequence)?.role==='assistant'&&native.get(sequence)?.turnId===turn.turnId)finals.push(turn.turnId)
         }
@@ -239,6 +248,10 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           store.atomic(()=>activateSupplement(store,String(row.ticket),clock))
         for(const row of store.db.prepare("SELECT * FROM matter_dispatch WHERE parent_dispatch IS NULL AND state='pending'").all()){
           if(!inbox.current())continue
+          if(!executionCurrent(store.db,String(row.id))){
+            holdDispatch(store,String(row.id),'相关执行已变化，请核对接管和结果')
+            continue
+          }
           const t=store.tickets.get(String(row.ticket))!
           const target=t.codexTarget!
           const latest=target.threadId ? turnsOf(target.threadId).at(-1):undefined
@@ -283,7 +296,10 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           if (reported.has(turn.turnId) || store.tickets.get(ticketId)?.ended) continue
           const operation=store.db.prepare("SELECT id,assignment FROM matter_dispatch WHERE ticket=? AND parent_dispatch IS NULL AND state='delivered' ORDER BY rowid LIMIT 1").get(ticketId)
           if(!operation)continue
-          store.db.prepare("UPDATE matter_dispatch SET state='completed',turn=? WHERE id=?").run(turn.turnId,operation.id!)
+          const access=sourceAccess('codex')
+          const subscription={scope:key('codex',access.connection,access.principal,access.generation),thread:threadId,after:access.waterline,at:clock}
+          store.db.prepare("UPDATE matter_dispatch SET state='completed',turn=?,receipt=? WHERE id=?")
+            .run(turn.turnId,JSON.stringify({subscription}),operation.id!)
           store.db.prepare('INSERT OR REPLACE INTO codex_ticket_binding VALUES(?,?)').run(ticketId,JSON.stringify({workspace:turn.workspace,threadId,turnId:turn.turnId}))
           reported.add(turn.turnId)
           const asked=parseQuestion(turn.final)
@@ -324,6 +340,8 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     for (const item of kase.signals) {
       await advance(Date.parse(item.at))
       if (item.kind==='codex') {
+        archive('codex',{id:key(item.threadId,item.turnId,'start'),kind:'turn-started',group:item.threadId,at:Date.parse(item.at),
+          detail:{turn:item.turnId,origin:item.by==='operator'?'operator':item.by==='dsh'?'superagent':'unknown'}},item.workspace)
         if(assessment&&item.text) archive('codex',{id:key(item.threadId,item.turnId,'user',item.text),kind:'user-message',group:item.threadId,
           at:Date.parse(item.at),text:item.text,detail:{turn:item.turnId,sentBy:item.by==='operator'?'operator':'superagent'}},item.workspace)
         continue
