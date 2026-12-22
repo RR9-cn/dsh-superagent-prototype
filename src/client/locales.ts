@@ -1039,6 +1039,7 @@ const TEXT = {
   'promptPartHint.delivery': ['PR 证据、自动合并条件、提交作者', 'PR evidence, the auto-merge condition, the commit author'],
   'promptReadBy.both': ['主 Session 和执行器 Session 都会读到。', 'The main Session and Executor Sessions read it.'],
   'promptReadBy.skill': ['Session 需要时按名字加载。', 'Sessions load it by name when they need it.'],
+  'promptReadBy.retired': ['仅保留旧版配置。当前会话不会读取此模板。', 'Kept for older configurations. Current sessions do not read this template.'],
   'promptReadBy.orchestrator': ['只有主 Session 会读到。', 'Only the main Session reads it.'],
   'promptReadBy.worker': ['只有执行器 Session 会读到。', 'Only Executor Sessions read it.'],
   promptBuiltInGroup: ['内置段落', 'Built-in parts'],

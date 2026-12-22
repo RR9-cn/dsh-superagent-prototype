@@ -1,8 +1,7 @@
 /** One reminder for a Codex ticket that waited for a person too long, or whose awaited reply is overdue, without any change. */
-import { following, primaryTickets } from './matter-return.ts'
+import { following } from './matter-return.ts'
 import { ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
-import { PollAgain, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { currentWaiting, waitingDue } from './ticket-waiting.ts'
 

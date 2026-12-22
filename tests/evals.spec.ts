@@ -1,18 +1,15 @@
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { key } from '../src/core/index.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { dingTalkKind } from '../src/sources/dingtalk.ts'
 import { beijingSecond, listCases, type DingTalkSignal, type EvalCase, type Signal } from '../src/app/evals/cases.ts'
 import { scoreCase } from '../src/app/evals/score.ts'
-import { judgeCase, summarize } from '../src/app/evals/judge.ts'
 import { replayCase, type ReplayHost } from '../src/app/evals/replay.ts'
 import { EvalRunner, listRuns, runSummary } from '../src/app/evals/runs.ts'
 import { evalApi } from '../src/app/evals/api.ts'
-import type { FollowInput } from '../src/app/work-followup.ts'
 
 const MINUTE = 60_000
 /** 10:56 Beijing time. */
@@ -56,13 +53,15 @@ function host(overrides: Partial<ReplayHost> = {}): ReplayHost {
   return {sandboxRoot:directory,sources,settings,signal:new AbortController().signal,projects:async()=>[],
     transport:async(notice,tools,signal)=>{
       const call=async(name:string,args:object)=>(await tools.find(t=>t.name===name)!.execute(args,signal) as any).result
+      const {request,expected}=JSON.parse(notice)
+      if(request){await call('matter_commit',{request,expected,commandId:'track',reason:'no action',changes:[]});return}
       const changes=await call('changes_list',{})
       const existing=(await call('matters_search',{})).items[0]
       const matter=existing?.id??'local'
       const event=changes.items[0]
       if(!event)return
       await call('evidence_read',{event:event.id})
-      await call('work_commit',{commandId:event.id,reason:'同一目标',expected:{policy:JSON.parse(notice).policy,events:{[event.id]:event.version},matters:existing?{[matter]:existing.revision}:{}},
+      await call('route_commit',{commandId:event.id,reason:'同一目标',expected:{policy:JSON.parse(notice).policy,events:{[event.id]:event.version},matters:existing?{[matter]:existing.revision}:{}},
         changes:[...existing?[]:[{op:'create',local:matter,title:'中转站接入流水线'}],{op:'attach',matter,event:event.id}]})
     },...overrides}
 }
@@ -147,17 +146,23 @@ it.each(['historical','quoted','unaddressed','wrong-target','authorized','defaul
  const d=kase.signals.find((s):s is DingTalkSignal=>s.kind==='dingtalk')!
  const message={...d,seenLive:mode!=='historical',quotedMessageId:mode==='quoted'?'other':undefined,addressed:mode==='unaddressed'?undefined:d.addressed}
  const replay=await replayCase(host({settings:SettingsSchema.parse({executor:{autonomy:{version:1,ceiling:'direct',rules:mode==='default'?[]:[{workspace:'/work/a',action:'dispatch',environment:'local',level:'announce'}]}}}),projects:async()=>[{path:'/work/a',label:'a'}],transport:async(notice,tools,signal)=>{
- const {policy,events:[e]}=JSON.parse(notice)
- const commit=tools.find(t=>t.name==='work_commit')!
- const expected={policy,events:{[e.id]:e.version}}
- const command={commandId:'request',reason:'independent request',expected,changes:[
- {op:'create',local:'x',title:'task'},{op:'attach',event:e.id,matter:'x'},
- {op:'open',matter:'x',evidence:[{event:e.id}],targetRef:mode==='wrong-target'?'/other':'/work/a',goal:'inspect',doneWhen:['report']}]}
- const {result}=await commit.execute(command,signal) as any
- if(result.state==='rejected')await commit.execute({commandId:'ignore',reason:'refused',expected,changes:[{op:'ignore',event:e.id}]},signal)
+ const card=JSON.parse(notice)
+ if(card.request){
+   const {request,expected,matter,delta}=card
+   const commit=tools.find(t=>t.name==='matter_commit')!
+   const changes=delta[0].event?[{op:'open',matter,evidence:[{event:delta[0].event}],targetRef:mode==='wrong-target'?'/other':'/work/a',goal:'inspect',doneWhen:['report']}]:[]
+   const result=await commit.execute({request,expected,commandId:'plan',reason:'independent request',changes},signal) as any
+   if(result.state==='rejected')await commit.execute({request,expected,commandId:'record',reason:'refused',changes:[]},signal)
+   return
+ }
+ const {policy,events:[e]}=card
+ await tools.find(t=>t.name==='route_commit')!.execute({commandId:'request',reason:'independent request',expected:{policy,events:{[e.id]:e.version}},changes:[
+ {op:'create',local:'x',title:'task'},{op:'attach',event:e.id,matter:'x'}]},signal)
  } }),{...kase,signals:[message]})
  expect(replay.error).toBeUndefined()
- expect(replay.receipts?.[0]).toMatchObject({state:['authorized','quoted','unaddressed','default'].includes(mode)?'applied':'rejected'})
- expect(replay.works).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?2:0)
+ expect(replay.receipts?.[0]).toMatchObject({state:'applied'})
+ if(mode==='historical')expect(replay.receipts).toHaveLength(1)
+ else expect(replay.receipts?.[1]).toMatchObject({state:mode==='wrong-target'?'rejected':'applied'})
+ expect(replay.works).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?2:1)
  expect(replay.events.filter(e=>e.type==='codex_start')).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?1:0)
 })

@@ -13,7 +13,7 @@ export const attribution = family<Attribution>('attribution:')
 export const workChats = family<{ role?:'ended'|'reference'|'execution'|'waiting';conversationRef?:string;evidence?:string;threadId: string; workspace: string; title?: string; by: string; at: string }[]>('work-chats:')
 
 /** Validate the specific conversation chosen by Main, including at send time. */
-export function selectedMatterChat(store: Store, matterId: string, at: string, ref?: string, ownTicket?: string) {
+export function selectedMatterChat(store: Store, matterId: string, ref?: string, ownTicket?: string) {
   if (!ref) return
   const links = (store.get(workChats(matterId)) ?? []).filter(l => l.threadId === ref && l.role !== 'ended')
   const link = links[0]

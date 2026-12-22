@@ -56,8 +56,9 @@ export interface Api {
   'GET assessment/matters': {response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['matters']>>}
   'GET assessment': { query?: {source?: 'dingtalk'|'codex'; status?: string; before?: number; from?:number;q?:string;target?:string}; response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['view']>> | null }
   'POST assessment/correct': {body: {inputId:string;resultId:string;target?:string;undo?:boolean;reason:string}; response: {corrected:boolean}}
-  'POST assessment/retry': {body: {id:string}; response: {retried:boolean}}
+  'POST assessment/retry': {body: {id:string;fragment?:string}; response: {retried:boolean}}
   'GET messages': { query?: Paged & { result?: MessageResult }; response: import('./views/messages.ts').MessageListView }
+  'POST matters/:id/retry-worker': {body:{event:string};response:{retried:boolean}}
   'POST matters/:id/change': {body:{revision:number;action:'pause'|'resume'|'supplement'|'complete';text:string;type:'fact'|'hypothesis'|'decision'|'question'};response:{changed:boolean}}
   'GET works': { query?: Paged & { group?: WorkGroup; q?:string; today?:string; tracking?:string; feed?:string }; response: import('./views/works.ts').WorkListView }
   'GET works/:id': { response: import('./views/works.ts').WorkDetailView }

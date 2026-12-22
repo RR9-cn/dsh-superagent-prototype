@@ -162,7 +162,7 @@ export class PersonalBot {
       this.state.bound = true
       this.save()
       this.enqueue(async () => {
-        if (first) await this.sync(true)
+        if (first) await this.sync()
         if (this.stopped) return
         if (parent) {
           const ids = this.ref(parent)?.ids
@@ -186,14 +186,14 @@ export class PersonalBot {
       this.enqueue(async () => {
         this.syncing = true
         try {
-          await this.sync(false)
+          await this.sync()
         } finally {
           this.syncing = false
         }
       })
     }, 500)
   }
-  private async sync(baseline: boolean) {
+  private async sync() {
     const works = this.read()
     const refs = Object.entries(this.state.refs)
     for (const [k, r] of refs) if (Date.now() - r.at >= ttl) delete this.state.refs[k]

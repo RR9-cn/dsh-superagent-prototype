@@ -162,13 +162,13 @@ function BuiltInEditor({ config, view, part, onEdit }: {
   const base = config.overrides?.[part.key]?.base
   const previous = view.defaultChanged.find(item => item.part === part.key && item.base === base)?.previous
   const readBy = part.key.startsWith('skill/') ? 'promptReadBy.skill' : part.roles.length > 1 ? 'promptReadBy.both'
-    : `promptReadBy.${part.roles[0]!}` as const
+    : part.roles.length ? `promptReadBy.${part.roles[0]!}` as const : 'promptReadBy.retired'
   return <div className="dt-prompt-main">
     <div className="dt-subhead"><h3 className="dt-section-title">{sectionLabel(t, view, name)}</h3>
       <span className="dt-actions"><Button variant="outline" size="sm" icon={<Icon name="refresh" />} disabled={!config.overrides?.[part.key]}
         onClick={reset}>{t('promptResetSection')}</Button></span></div>
     <Hint>{t(readBy)}</Hint>
-    {part.placeholders && <Hint>{t('promptTemplateHint', { placeholders: part.placeholders.join(t('listSeparator')) })}</Hint>}
+    {part.roles.length > 0 && part.placeholders && <Hint>{t('promptTemplateHint', { placeholders: part.placeholders.join(t('listSeparator')) })}</Hint>}
     {updated(config, part) && <section className="dt-default-updated" aria-label={t('promptDefaultUpdated')}>
       <b>{t('promptDefaultUpdated')}</b>
       <Hint>{t('promptDefaultUpdatedHint')}</Hint>

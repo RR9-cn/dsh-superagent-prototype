@@ -358,8 +358,8 @@ function routes(runtime: HttpHost): Routes {
       return {corrected:await collection().assessment?.correct(value.inputId,value.resultId,value.target,value.reason,value.undo)??false}
     },
     'POST assessment/retry': async ({body}) => {
-      const {id}=z.object({id:z.string().min(1)}).strict().parse(await body())
-      return {retried:await collection().assessment?.retry(id) ?? false}
+      const {id,fragment}=z.object({id:z.string().min(1),fragment:z.string().min(1).optional()}).strict().parse(await body())
+      return {retried:await collection().assessment?.retry(id,fragment) ?? false}
     },
     'GET messages': async ({ query }) => {
       const { result, offset, limit } = MessagesQuery.parse(query)
@@ -370,6 +370,14 @@ function routes(runtime: HttpHost): Routes {
         const senderName = item.origin && senders.names.get(item.origin.senderId)
         return senderName ? { ...item, senderName } : item
       }) }
+    },
+    'POST matters/:id/retry-worker':async({params,body})=>{
+      const {event}=z.object({event:z.string().min(1)}).strict().parse(await body())
+      if(inaccessible().has(params.id))throw new RouteError(403,'来源读取权限已变化')
+      const retried=!!store.db.prepare(`DELETE FROM worker_retry WHERE event=? AND EXISTS
+        (SELECT 1 FROM matter_event e JOIN matter_worker w ON e.matter=w.matter WHERE e.id=? AND e.matter=? AND e.handled IS NULL AND w.lease IS NULL)`).run(event,event,params.id).changes
+      if(retried)collection().assessment?.hint()
+      return {retried}
     },
     'POST matters/:id/change': async ({params,body})=>{
       const input=z.object({revision:z.number().int().positive(),action:z.enum(['pause','resume','supplement','complete']),

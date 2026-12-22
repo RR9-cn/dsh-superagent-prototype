@@ -1,34 +1,20 @@
 # 007 Architecture
 
-## Main 驱动的工作循环
+## Main 归属与事项 Worker
 
-本节记录工作区实现。模块表也收录测试和历史辅助代码，生产入口以 `src/app/runtime.ts` 的实际注册为准。
+Main 通过 changes_list、messages_search、matters_search 和 evidence_read 查找线索。只用 route_commit 处理归属、忽略、澄清和订正。按 UTF-16 区间拆分消息。截断时先补读。保留空缺和同段多目标，归属结果、事项绑定和待处理事实在同一事务落库。历史回填不发起执行。
 
-- P0 使用[脱敏对照组](../tests/fixtures/attribution-1404.ts)固定输入、目标范围和到达顺序。既有基线与当前回放分库。无 Main 时只积累事实，不能产生新的业务判断。
-- P1 归一化输入和到期事实汇入 SQLite 的 change_event。主实例通过有序的 main-card 效果合并唤醒，卡片带水位、待处理数、原文预览、话题引用和直接关联。订阅匹配只提供线索。授权变化时更新范围并隔离旧会话。重启后从未处理事实、持久化订阅和操作回执恢复。
-- P2 Main 自选读取、搜索、检查目标或提交。原来的消息研判、事项排工和主动跟进不再各自调用模型。面板和 Mate 读取同一事项与工单记录。用户暂停、接管、撤权与执行结果由宿主核实。
-- P3 Main 决定是否开单、补充、验收、提醒、继续或结案。报告和实际变更都由 Main 对照目标、本人追加要求及执行证据核对。证据不足或过期时保留不确定性。验收通过与事项结案分别提交。合并和发布只提醒。
-- P4 `src/app/evals/replay.ts` 的 `replayCase(host, kase)` 在隔离库调用注册工具。通过 `host.transport(notice, tools, signal)` 接入模型。外部执行和展示回执使用隔离适配器。核对 error、diagnostics 中的尝试次数、失败、未完成输入和末轮缺失，以及最终事项、关联会话和工单。脚本化工具回归只检验协议和状态变化。
+每个事项独立绑定 DSH Agent、目录、工具和代次。复用 Sessions.ensure、队列投递和原会话恢复。Worker 只读取本事项的事实与回执，按需用 matter_read 和 fragment_read 补读。误归通过独立 handback 说明理由，Main 用 correct 或 confirm 解决争议。订正和来源替换使旧会话失效。压缩保留本轮已读区间。
 
-## 主会话复用与投递
+Worker 以 matter_commit 提交进展、等待、提醒、派工、补充、续办、验收与结案。无需动作也记录原因。请求绑定当前租约，提交复核事件版本、事项版本、授权和目标。commandId 复用仅允许原命令。决定、工单和消费回执同事务提交。最多并行三个事项，每批至多十六个事实。失败退避三十秒，三次后手动重试。未决事实独立于 Main 保留。
 
-部署目录、数据库实例、路由预设、会话协议、策略、项目范围及来源身份和权限代次共同限定恢复范围。每次启动重取写租约。同域由 Sessions.ensure 先解析原会话，只有明确缺失才创建。隔离历史时撤销旧工具和未发通知，挂起未送操作。恢复卡只提供目标、承诺、问题、证据及操作状态。个人飞书按新主会话重新绑定只读投影。
+Codex 执行。原会话续办前核验 targetRef、工作区、最新轮次和授权。回流的报告和定时事实直达事项。本人接管使用 operator_result 补查实际结果。发送未知只对账。归属、订阅、模型建议和回放均不授权，合并与发布只提醒。工单验收和事项结案分别判断。
 
-有序效果只负责唤醒。main_delivery 记录逻辑通知、请求、排队、接收、持久化、进入处理、提交和结束，main_member 逐条保留事件版本和已展示长度。恢复时对照 DSH 历史、两个收件队列和未决片段。未见的同次请求复用请求号。排队过长只告警，进入处理后超时或结束仍未决才退避，最多自动追加两次。暂停冻结计时。面板消息详情提供补处理入口。自然结束由 turn/end 的 completed 证明，短传输的 returned 仅表示回调返回。
+## V5 切换与核对
 
-## 工具与恢复
+先停旧消费与派工，保留采集，备份数据库并核对在途回执。V6 首次打开时登记 worker_cutover 水位、历史待核清单和在途操作。保留事项、工单、绑定与回执，挂起未发操作。替换 Main 上下文，为存量事项建立逻辑绑定，按未消费事实唤醒。回退前停止写入并对账，不能把已发操作重新投递。隔离演练使用 scripts/worker-cutover，禁止对运行库并发升级。
 
-`changes_list`、`evidence_read`、`matters_search`、`messages_search`、`targets_list`、`targets_inspect` 和 `operations_get` 按调用时权限取证。Main 可直接结束本轮。单轮工具预算为 80 次工具调用、相同读取 6 次及约 40 万字符。模型提供方的 token 预算另计。失败或没有进展时保留未决事实并退避。
-
-`work_commit` 每组提供 commandId、reason、expected 和 changes。策略用 expected.policy，引用的事件与已存在事项分别校验 expected.events[id] 和 expected.matters[id]。提交前复核租约、版本、目标和授权。组内失败回滚，检查拒绝原因后用新 ID 提交修订。相同 ID 和内容可复取原回执，冲突拒绝。投递另查真实回执，结果未知只对账。
-
-`attach` 归属并消费片段，活动事项同时记录 Codex 会话。已结案事项允许 attach 和 note 追加档案，保持关闭且不新增活动会话。note 只引用。ignore 表示无关。defer 写明缺什么及唤醒条件。混合消息允许分段，未处理区间仍然待办。归属、引用、订阅都不能授予执行权限。提醒由 Main 明确提出，受本人通道、可见范围、勿扰和归档限制。
-
-候选卡 events 最多八项。完整短文可直接提交。截断片段须补读，坐标按 UTF-16 计算。evidence_read 的 window 模式沿用 water 和 after 翻页。watch 引用同一权限范围的 conversationRef 和 related 事件。ack 只确认报告、核验或定时事件。work_commit 返回固定 result 和单独的实时 observation。新证据、同项目换题及已有工单的处置均由 Main 判断。
-
-一个事项可以关联多个 Codex 会话。Main 用 targetRef 选择具体会话，提交和发送前均核实所选会话的归属、工作区和最新轮次。工单执行中收到 supply 或面板补充时单独排队。前一轮回执明确后按顺序复核并交给原会话，停止工单时取消未发材料。结案核对仍在处理的工单、未决投递、问题和承诺。已停止工单保留原结局。
-
-隔离回放用 host.main 绑定独立 DSH，或用 host.transport 测工具协议。派工按项目和环境复用同一授权判定。diagnostics 分列 outcomes、matters、tickets、deliveries、requests、tools、returnedChars、pending 和 missingFinals。请求与缓存数据只来自实际 DSH 事件，传输适配器需要自行统计。核对事项目标、暂缓依据和结案状态，不能仅凭零积压验收。
+scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验证两轮复用与工具边界。replayCase 记录 Main 和 Worker 唤醒次数、投递时序、请求与未决事实。calls 合计两类唤醒，不代表模型请求数。语义和成本需另用同配置真实模型对照。
 
 ## Modules
 
@@ -106,6 +92,8 @@
 | `src/app/review-agent.ts` | Runs isolated model sessions for DingTalk routing, matter review and Codex ticket acceptance |
 | `src/app/main-delivery.ts` | Scoped Main notification attempts, entry, processing and turn timing |
 | `src/app/main-inbox.ts` | Main queue, session fencing, typed submission and application receipts |
+| `src/app/worker-inbox.ts` | Matter leases, batch delivery history and decisions |
+| `src/app/worker-runtime.ts` | Persistent DSH matter sessions |
 | `src/app/acceptance.ts` | Single-flight review of frozen delivery evidence |
 | `src/app/delivery-commands.ts` | Per-matter snapshot, event lease and transaction |
 | `src/core/matter-decisions.ts` | Mandates and authorized dispatch intents |
@@ -174,7 +162,6 @@
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/poll.ts` | Polling helpers: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
 | `src/sources/dingtalk-listener.ts` | Managed DWS subscription that delivers verified DingTalk messages to the Runtime |
-| `src/sources/dingtalk-context.ts` | Bounded, authenticated same-conversation quote and preceding messages for DSH routing |
 | `src/app/dingtalk-image.ts` | Verified DWS download into a temporary directory and local Vision OCR for attributed follow-up evidence |
 | `src/app/dingtalk-origin.ts` | Cached, read-only DWS lookup of a ticket's conversation and verified original sender name |
 | `src/sources/feishu.ts` | Legacy Feishu adapter primitives used by compatibility fixtures |
@@ -200,6 +187,7 @@
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History tabs render from them; a built-in part's editor shows a changed default and keeps or drops the override |
 | `src/client/replay.tsx` | The Replay page: the evaluation set with each case's latest result, starting a replay of one to three runs per case, a run's report compared with a chosen earlier run, and a case's timeline where each message's label is edited and drafts confirmed |
+| `src/client/worker-labels.ts` | Shared labels for matter decisions and execution receipts in Messages and Work |
 | `src/client/works.tsx` | The Work page: Tickets and matters in one list grouped by whom they wait on, a step counting down with its hold, a matter's page, and the course shown on every piece of work |
 | `src/client/messages.tsx` | The Messages page: each message with what DSH did and the work it went to, filtered messages apart, and the Source, Trigger and Eval pages it keeps under it |
 | `src/client/prompt-reference.ts`, `src/client/prompt-reference.zh.md` | Chinese reference rendering for packaged prompt sections and filled templates in the Prompts panel |
@@ -265,10 +253,8 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the main Session's model seeded onto review sessions |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
-| `tests/dingtalk-context.spec.ts` | Authenticated same-conversation reads, ordering, scope and unavailable context |
 | `tests/dingtalk-image.spec.ts` | Synthetic image identity checks, limits, cleanup and deduplication |
 | `tests/dingtalk-origin.spec.ts` | Ticket origin label lookup, identity match and conversation cache |
-| `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
@@ -279,7 +265,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
-| `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
+| `tests/model-surface.spec.ts` | Verifies the registered Main tool set and guards against separate model decisions. |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |

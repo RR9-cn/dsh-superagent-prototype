@@ -107,13 +107,9 @@ export class ReviewAgent {
     return typeof selected === 'string' ? selected : agent.session.header.agentPreset
   }
 
-  private toolFor(agent: Agent): string {
-    return ACCEPTANCE_TOOL
-  }
-
   private assertTools(agent: Agent): void {
     const names = agent.ctx.tools.schemas(scopeOf(agent.ctx)).map(tool => tool.name)
-    if (this.preset(agent) !== REVIEW_PRESET || names.length !== 1 || names[0] !== this.toolFor(agent)) {
+    if (this.preset(agent) !== REVIEW_PRESET || names.length !== 1 || names[0] !== ACCEPTANCE_TOOL) {
       throw new Error('The DSH review preset or tool isolation could not be verified')
     }
   }
@@ -122,7 +118,7 @@ export class ReviewAgent {
     const previous = this.bindings.get(agent)
     if (previous) return previous
     const binding: Binding = { dispose: [] }
-    const tool = this.toolFor(agent)
+    const tool = ACCEPTANCE_TOOL
     const schema=AcceptanceDecision
     try {
       binding.dispose.push(agent.ctx.tools.restrict({ allow: [] }))

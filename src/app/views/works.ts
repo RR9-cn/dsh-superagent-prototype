@@ -1,3 +1,4 @@
+import {workerHistory} from '../worker-inbox.ts'
 /**
  * Work views: every Ticket and every matter not started as a Ticket in one list, grouped by whom it waits on, and one piece
  * of work's course: the DingTalk messages that belong to it with what DSH did with each, its follow-up judgments, its step,
@@ -42,9 +43,9 @@ function ticketGroup(store: Store, ticket: Ticket): Group {
 /** A matter the operator can move is watched, one waiting on someone or something waits, and one settled is done. */
 function matterGroup(store: Store, matter: Matter): Group {
   if (currentStep(store, matter.id)) return 'you'
-  if (matter.closed || matter.dismissed || matter.action === 'none') return 'done'
+  if (matter.closed || matter.dismissed) return 'done'
   if(store.matterMode && store.db.prepare('SELECT 1 FROM matter_event WHERE matter=? AND handled IS NULL AND due<=?').get(matter.id,Date.now()))return 'waiting'
-  return matter.action === 'act' ? 'watch' : 'waiting'
+  return matter.action==='none'?'done':matter.action === 'act' ? 'watch' : 'waiting'
 }
 
 export function workList(host: ViewHost, group: WorkGroup, offset: number, limit: number, q='', todayOnly=false, denied=new Set<string>(), tracking?:string, feed=false) {
@@ -269,7 +270,7 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   }
   const main=primaryTickets(store,children.filter(t=>!t.ended))[0]
   return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:[...linked.values()],
-    primary:main?.id,mine:operatorWorking(store,main),
+    workers:workerHistory(store,aggregate.id),primary:main?.id,mine:operatorWorking(store,main),
     revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
     progress:aggregate.progress, ...(!main && !aggregate.closed && aggregate.tracking==='record' ? { recordOnly: true } : {}), next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
     entries:(aggregate.entries??[]).map(e=>({id:e.id,type:e.type,...{latest:e.versions[0]}})),

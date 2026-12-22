@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Rehearse the automatic Store/MainInbox migration on a disposable V5 fixture.
+set -eu
+cd "$(dirname "$0")/.."
+exec node_modules/.bin/vitest run tests/message-assessment.spec.ts -t 'cuts over V5|recovers the same Worker|rolls back identity'

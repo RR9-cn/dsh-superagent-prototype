@@ -10,13 +10,11 @@ import { Store } from '../src/app/store.ts'
 import { NOTICE_MARK, sentNotice } from '../src/app/dingtalk-notify.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
 import {
-  FOLLOW_DAILY_JUDGMENTS, FOLLOW_QUIET_MS, FollowDecision, findOperatorChat, followView, groundedDecision, workEvidence,
-  workFollowup, type FollowInput,
+  FollowDecision, findOperatorChat, groundedDecision, workEvidence,
+  workFollowup,
 } from '../src/app/work-followup.ts'
-import { currentStep, workSteps, type WorkStep } from '../src/app/work-steps.ts'
 import type { Ticket, Trigger } from '../src/core/index.ts'
 import type { CodexActivity } from '../src/executor/codex-activity.ts'
-import type { ThreadTurn } from '../src/executor/codex-thread-log.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 const MINUTE = 60_000
 /** 10:00 Beijing time. */

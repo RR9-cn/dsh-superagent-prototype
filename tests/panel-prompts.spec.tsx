@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // The Prompts settings.
 import { act } from 'react'
-import { builtInBase, builtInParts, defaultPrompts, policySection } from '../src/app/prompts.ts'
+import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { expect, it } from 'vitest'
 import { chinesePrompt } from '../src/client/prompt-reference.ts'
 import { zh } from '../src/client/locales.ts'
@@ -9,7 +9,7 @@ import { usePanel, mount, settle, all, tab, click, type, text, field, at } from 
 import { server, promptVersion } from './fixtures/panel-server.ts'
 
 usePanel()
-it('has a Chinese reference for every default section and preserves dynamic Policy values', () => {
+it('has a Chinese reference for every default section', () => {
   for (const [id, part] of Object.entries(builtInParts())) {
     const translation = chinesePrompt(id, part.text)
     expect(translation, id).toMatch(/[\u4e00-\u9fff]/)
@@ -18,11 +18,6 @@ it('has a Chinese reference for every default section and preserves dynamic Poli
   for (const id of ['communication', 'scope', 'delivery'] as const) {
     expect(chinesePrompt(id, defaultPrompts()[id]), id).toMatch(/[\u4e00-\u9fff]/)
   }
-  const rule = { id: 'rule-one', name: 'Existing rule', enabled: true, instruction: 'Keep existing settings.' }
-  const policy = policySection({ ...server.settings, policy: { ...server.settings.policy, rules: [rule] } })
-  const rendered = chinesePrompt(policy.key, policy.text, true)
-  expect(rendered).toContain('当前启用的规则')
-  expect(rendered).toContain('- Existing rule (rule-one): Keep existing settings.')
   expect(chinesePrompt('runtime/dispatch', 'Old dispatch content')).toBeUndefined()
 })
 
@@ -37,7 +32,7 @@ it('reads the Chinese reference across views without changing saved prompts or t
   await click(builtInItem(zh['promptPart.runtime/dispatch']))
   expect(text()).toContain('按交付目标和验收标准核对所有工单')
   await click(tab(zh.promptViewFull))
-  expect(text()).toContain('按交付目标和验收标准核对所有工单')
+  expect(text()).toContain('route_commit')
   expect(text()).toContain('My English draft.')
   expect(document.querySelector('.dt-preview-part[data-editable]')).toBeNull()
   const preview = server.requests.filter(request => request.path === 'prompts/preview').at(-1)
@@ -65,7 +60,7 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   await click(tab(zh.promptViewFull))
   // The full prompt shows every part, team or built in, as editable, in the order the Session reads them.
   const parts = all('.dt-preview-part').map(part => [part.querySelector('b')?.textContent, part.hasAttribute('data-editable')])
-  expect(parts.slice(0, 5)).toEqual([['主 Session 角色',true],['沟通方式',true],['主 Session 接单约束',true],['路由',true],['策略（没有启用的规则时）',true]])
+  expect(parts.slice(0, 5)).toEqual([['主 Session 角色',true],['沟通方式',true],['主 Session 接单约束',true]])
   expect(text()).toContain('Custom communication rule')
   await click(all('.dt-preview-part').find(part => part.querySelector('b')?.textContent === '沟通方式')!.querySelector('button')!)
   await click(zh.promptResetSection)
@@ -179,12 +174,11 @@ it('edits a built-in part as an override of its built-in text, marks it changed,
   expect(server.prompts.current.config).not.toHaveProperty('overrides')
 })
 
-it('says which placeholders a template keeps', async () => {
+it('marks retired templates without attributing them to Main', async () => {
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()
   await click(builtInItem(zh['promptPart.runtime/policy']))
-  expect(text()).toContain('这是模板：保留占位符 {version}、{mode}、{rules}，由系统填入内容。')
-  expect(text()).toContain(zh['promptReadBy.orchestrator'])
+  expect(text()).toContain(zh['promptReadBy.retired'])
 })
 
 it('marks an override whose built-in text an upgrade changed, shows how it changed, and keeps the team\'s text or takes the new one', async () => {

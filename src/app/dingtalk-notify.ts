@@ -1,5 +1,5 @@
 /** Tells the operator about their Codex tickets in their own DingTalk self-chat, through their own DWS account. */
-import { following,needsApproval,primaryTickets } from './matter-return.ts'
+import { following, needsApproval } from './matter-return.ts'
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { z } from 'zod'
@@ -8,7 +8,7 @@ import { readPilotJson, type PilotCommand } from '../infra/pilot-cli.ts'
 import { family } from '../kv.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import type { DingTalkCli } from '../sources/dingtalk-listener.ts'
-import { Later, PollAgain, type Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 import { currentReminder, reminderState } from './ticket-reminders.ts'
 import { currentWaiting, messagesSince } from './ticket-waiting.ts'
@@ -18,7 +18,6 @@ import { preview } from './views/text.ts'
 /** Every notice starts with this mark, so the listener and the memory pull never take one for a request. */
 export const NOTICE_MARK = '【SuperAgent】'
 export type NoticeKind = 'created' | 'attention' | 'reminder' | 'completed' | 'stopped' | 'step' | 'held'
-const SCAN_MS = 30_000
 const native = z.string().regex(/^[\w:@.+=/-]{1,160}$/)
 const sendResult = z.object({ result: z.object({ result: z.object({ openTaskId: native }) }) })
 const replyResult = z.object({ conversationId: native, referencedMessage: z.object({ messageId: native }),

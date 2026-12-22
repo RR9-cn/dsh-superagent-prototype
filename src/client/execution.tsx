@@ -1,14 +1,9 @@
 import { levels, type Autonomy } from '../core/scope.ts'
 /** Execution settings group (managed shell settings). */
-import { useState } from 'react'
-import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
-import { usePoll, type StateView } from './api.ts'
-import { Input, Pill } from './controls.tsx'
+import { Input } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
-import { TicketLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, useBlockDraft, useSettings } from './settings-kit.tsx'
-import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, StatusHead } from './widgets.tsx'
 
 export function ExecutionSettings() {
   const { t } = usePanel()

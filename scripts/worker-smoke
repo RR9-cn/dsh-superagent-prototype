@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Launch the installed DSH on an isolated home with deterministic, offline model output.
+set -eu
+cd "$(dirname "$0")/.."
+root=$(mktemp -d)
+root=$(realpath "$root")
+trap 'rm -rf "$root"' EXIT
+dsh=${DSH_CLI:-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"}
+mkdir -p "$root/lib"
+cp -R prompts "$root/"
+echo '{"name":"dsh-superagent","version":"0.1.0","type":"module"}' > "$root/package.json"
+node_modules/.bin/rolldown scripts/worker-smoke.ts -p node -f esm -o "$root/lib/smoke.mjs"
+run_profile(){
+  (cd "$root"; env -i HOME="$root" WORKER_SMOKE=offline DSH_HOME="$root/.dsh" PATH="$PATH" "$dsh" --profile web "$@")
+}
+run_profile --dump-config > /dev/null
+{
+  echo '- insert:'
+  sed -n '/^    - id: dsh-superagent-router-preset/,/^    - id: dsh-superagent-review-preset/{ /review-preset/d; p; }' cordis.patch.yml
+  echo '    - id: worker-smoke'
+  echo "      name: $root/lib/smoke.mjs"
+} > "$root/.dsh/profiles/web/cordis.patch.yml"
+python3 - "$root" "$dsh" <<'PY'
+import os,sys,subprocess,socket
+root,dsh=sys.argv[1:]
+with socket.socket() as s:
+    s.bind(('127.0.0.1',0))
+    port=s.getsockname()[1]
+run=subprocess.run([dsh,'--profile','web','--no-open','--port',str(port)],cwd=root,
+    env=dict(HOME=root,WORKER_SMOKE='offline',DSH_HOME=root+'/.dsh',PATH=os.environ['PATH']),
+    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=45)
+for line in run.stdout.splitlines():
+    if 'token=' not in line: print(line)
+run.check_returncode()
+assert 'OFFLINE ' in run.stdout
+PY

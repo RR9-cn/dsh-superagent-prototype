@@ -2,13 +2,13 @@ import type { DatabaseSync } from 'node:sqlite'
 
 export const matterProtocol = 2
 // The storage layout changes independently of the panel and Mate projection.
-const storageVersion = 5
+const storageVersion = 6
 const application = 0x4d415431
 
 export function checkMatterDatabase(db: DatabaseSync, path: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()) return
   if (db.prepare('pragma application_id').get()?.application_id !== application ||
-      db.prepare('pragma user_version').get()?.user_version !== storageVersion)
+      ![5,storageVersion].includes(Number(db.prepare('pragma user_version').get()?.user_version)))
     throw new Error(`请选择新的空目录，事项库标识或版本不匹配 ${path}`)
 }
 
@@ -104,6 +104,14 @@ export function createMatterDatabase(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS matter_evidence (
       matter TEXT NOT NULL REFERENCES matter(id), source TEXT NOT NULL, version TEXT NOT NULL,
       reason TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(matter,source,version)
+    );
+    CREATE TABLE IF NOT EXISTS codex_result (
+      operation TEXT PRIMARY KEY, matter TEXT NOT NULL,ticket TEXT NOT NULL,assignment TEXT NOT NULL,
+      thread TEXT NOT NULL,turn TEXT NOT NULL,digest TEXT NOT NULL, UNIQUE(thread,turn)
+    );
+    CREATE TABLE IF NOT EXISTS external_result (
+      ticket TEXT,assignment TEXT,thread TEXT,turn TEXT,version TEXT,proof TEXT,decision TEXT,
+      PRIMARY KEY(thread,turn,version)
     );
     CREATE TABLE IF NOT EXISTS matter_turn (
       matter TEXT NOT NULL, ticket TEXT NOT NULL, turn TEXT NOT NULL, version TEXT NOT NULL,

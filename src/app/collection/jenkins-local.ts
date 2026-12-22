@@ -127,7 +127,7 @@ export class LocalJenkinsCollection {
 
   scopes(now: number) {
     return [...this.visible].filter(([, state]) => now - state.checked <= 5 * minute)
-      .map(([job, state]) => state.scope.binding).sort()
+      .map(([, state]) => state.scope.binding).sort()
   }
 
   private async candidates(now: number, force: boolean) {
@@ -169,7 +169,7 @@ export class LocalJenkinsCollection {
     return result
   }
 
-  private async verify(candidate: ScopedJob, now: number): Promise<VerifiedScope | undefined> {
+  private async verify(candidate: ScopedJob): Promise<VerifiedScope | undefined> {
     const { job, repositories, seeded } = candidate
     const path = jobPath(job)
     try {
@@ -212,7 +212,7 @@ export class LocalJenkinsCollection {
     let checked = 0
     const start = jobs.length ? this.checkIndex % jobs.length : 0
     const batch = [...jobs.slice(start), ...jobs.slice(0, start)].slice(0, 5)
-    for (const job of batch) checked += Number(!!await this.verify(job, now))
+    for (const job of batch) checked += Number(!!await this.verify(job))
     this.checkIndex = start + batch.length
     return `${checked} Jenkins jobs verified · ${jobs.length} local candidates`
   }
@@ -251,7 +251,7 @@ export class LocalJenkinsCollection {
       this.attempted.set(candidate.job, now)
       polled++
       try {
-        const verified = await this.verify(candidate, now)
+        const verified = await this.verify(candidate)
         if (!verified) continue
         const result = await this.pollJob(candidate.job, name, cursor, verified, now, false)
         const builds = verified.head.builds.map(({ actions, ...row }) => row)

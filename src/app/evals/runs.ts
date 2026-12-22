@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { listCases, type EvalCase } from './cases.ts'
 import { judgeCase, type Judged } from './judge.ts'
-import { report, scoreCase, type CaseScore } from './score.ts'
+import { report, type CaseScore } from './score.ts'
 import type { ReplayEvent, ReplayOutcome, WorkSnapshot } from './replay.ts'
 
 export interface CaseRun {

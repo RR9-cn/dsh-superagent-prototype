@@ -16,12 +16,10 @@ const at = '2026-12-07T01:00:00.000Z'
 let directory: string
 let store: Store
 let clock: number
-let paused: boolean
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'ticket-reminders-'))
   store = new Store(join(directory, 'state.sqlite'))
   clock = Date.parse(at)
-  paused = false
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
 

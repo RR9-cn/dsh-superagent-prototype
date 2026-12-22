@@ -4,14 +4,12 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Effects } from '../src/app/effects.ts'
 import { gmailDelivery } from '../src/app/gmail-delivery.ts'
-import { mateSnapshot } from '../src/app/mate.ts'
 import { Store } from '../src/app/store.ts'
 import { ticketReminder, waitingKey } from '../src/app/ticket-reminders.ts'
 import { DEFAULT_WAIT_MS, currentWaiting, messagesSince, parseWaiting, ticketWaiting, waitLonger } from '../src/app/ticket-waiting.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 
-const HOUR = 3_600_000
 /** 09:00 Beijing time. */
 const at = '2026-12-07T01:00:00.000Z'
 const until = '2026-12-07T10:00:00.000Z'

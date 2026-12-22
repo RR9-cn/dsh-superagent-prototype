@@ -1,3 +1,4 @@
+import {workerTransport} from './worker-runtime.ts'
 import {ReviewAgent} from './review-agent.ts'
 import {randomUUID} from 'node:crypto'
 import { MainInbox } from './main-inbox.ts'
@@ -39,10 +40,9 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor } from '../executor/codex-executor.ts'
-import { dingTalkRoutingContext, DINGTALK_CONTEXT_LIMIT } from '../sources/dingtalk-context.ts'
 import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
-import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, pilotTrigger, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult, type DingTalkMeta } from '../sources/dingtalk.ts'
+import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
 import { family, KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { TextCache } from './cache.ts'
@@ -55,8 +55,6 @@ import { Prompts } from './prompts.ts'
 import { inaccessibleWorks, registerHttp, type HttpHost } from './http.ts'
 import { quietMode,publishMateEndpoint } from './mate.ts'
 import type { LinkTarget } from './views/records.ts'
-import { repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { eventNotice } from './notices.ts'
 import { retireSources } from './retired-sources.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { dingTalkMemoryPull } from './dingtalk-memory-pull.ts'
@@ -87,7 +85,6 @@ import { health, type Health, type SourceContext, type SourceHost } from '../sou
 import { Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
-import type { ResourceHost } from './resources.ts'
 
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -152,11 +149,9 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
 
-  private readonly experience?:import("./obsidian-memory.ts").ObsidianMemory
   private readonly backfillCodexMatters?: (day: string, threadId?: string) => Promise<{ scanned: number; queued: number }>
   private readonly dingTalk?: DingTalkIntake
   private notifyDingTalk?: ((ticket: Ticket, kind: NoticeKind) => void) & { say(id: string, text: string, followup: string): void }
-  private readonly readDingTalkContext?: ReturnType<typeof dingTalkRoutingContext>
   messageSenders?: ReturnType<typeof messageSenders>
   dingTalkOriginLabels?: (origin: DingTalkOrigin) => Promise<DingTalkOriginLabels>
   private dingTalkListener?: DingTalkListener
@@ -209,7 +204,7 @@ export class Runtime extends Service implements SourceHost {
         return this.collection?.assessment?.backfillCodex(from,from+86_400_000,threadId)??{scanned:0,queued:0}
       }
       const codexMemoryRoots = machine.codexProjectPaths
-      // Maintenance of historical sessions only. Main owns all acceptance.
+      // Maintenance of historical sessions only. Matter Workers own acceptance.
       this.reviewAgent=new ReviewAgent(ctx,machine.stateDir,this.lifetime)
       effects.handle('review-session-archive',async()=>{
         const more=await this.reviewAgent.archiveFinished(new Set())
@@ -222,8 +217,6 @@ export class Runtime extends Service implements SourceHost {
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
       })
-      const links: LinkHost = { store, sources }
-      const link = async (trigger: Trigger) => sourceLink(trigger)
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), get masterId(){return runtime.masterId},
         lifetime: this.lifetime,
         closing: () => this.closing(),
@@ -232,7 +225,7 @@ export class Runtime extends Service implements SourceHost {
         codexExecution: !!machine.codexExecutor,
         authorize:async()=>{if(this.collection?.assessment)await inbox.authorizeNotice()},
         current:()=>!this.collection?.assessment||inbox.current(),
-        tools: agent => inbox.tools(agent.id) })
+        worker:id=>!!inbox.workers.binding(id), tools: agent => inbox.tools(agent.id) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources,revoke:()=>codex?.revoke(), engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -249,6 +242,7 @@ export class Runtime extends Service implements SourceHost {
           await sessions.prompt(this.masterId,d.requestId,notice,d.mode,d.authorize,d.accepted)
         },
         this.lifetime,()=>policy().version,()=>this.paused()||this.closing(),async()=> (await codex?.projects()??[]).map(p=>({label:p.label,targetRef:p.path})))
+      inbox.workers.send=workerTransport(ctx,sessions,machine.stateDir,()=>this.masterId)
       effects.handle('main-card',async()=>{await inbox.publish()},{ordered:true})
       ctx.on('agent/inbox/inserted', ({agent,message}) => {
         if (agent.id === this.masterId && ctx.agents.get(agent.id) === agent) inbox.inserted(message)
@@ -260,7 +254,8 @@ export class Runtime extends Service implements SourceHost {
         if (agent.id === this.masterId && ctx.agents.get(agent.id) === agent) inbox.discarded(message.id)
       })
       ctx.on('session/event',(session,event)=>{
-        if(session.id!==this.masterId||!inbox.active())return
+        if(!inbox.active())return
+        if(session.id!==this.masterId){inbox.observeWorker(session.id,event);return}
         inbox.observe(session.id,event)
         if(event.type==='turn/end')this.collection?.assessment?.hint()
         if(String(event.type)==='compaction/end')this.recoveryNotice()
@@ -289,7 +284,6 @@ export class Runtime extends Service implements SourceHost {
         const sharedRead = sharedDingTalkHistory(pilotCommand)
         if (machine.collectionEnabled !== false) dingTalkCollection = new DingTalkCollection(journal, dws, sharedRead, this.lifetime,
           () => !this.closing() && setup.configured() && sources.instance(DINGTALK)?.enabled === true)
-        this.readDingTalkContext = dingTalkRoutingContext(pilotCommand, dws)
         this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws)
         this.messageSenders = messageSenders(pilotCommand, dws, this.lifetime)
         if (memory && machine.dingTalkMemoryPull !== false) {
@@ -307,7 +301,7 @@ export class Runtime extends Service implements SourceHost {
             try { dingTalkCollection?.live(event, stream) } catch (error) { report(error) }
           }, () => {
             try { dingTalkCollection?.drop() } catch (error) { report(error) }
-          }, (message, observe, deliver, event) => {
+          }, (message, observe, deliver) => {
             if (!this.collection?.assessment) { observe(); deliver(); return }
             // Authenticated controls remain reachable even when collection storage fails.
             if (message && (holdRequest(message.text) || stopRequest(message.text))) { deliver(); observe(); return }
@@ -361,7 +355,7 @@ export class Runtime extends Service implements SourceHost {
               const lifetime=AbortSignal.any([signal,stop.signal])
               const isolated=new Sessions({context:ctx,store:sandbox,prompts,effects,health:new HealthBoard().claim('models'),
                 masterId:id,lifetime,closing:()=>lifetime.aborted,
-                tools:agent=>evaluation.tools(agent.id)})
+                worker:sid=>!!evaluation.workers.binding(sid),tools:agent=>evaluation.tools(agent.id)})
               const evaluation:MainInbox=new MainInbox(sandbox,id,
                 async (notice,d)=>{
                   await isolated.prompt(id,d.requestId,notice,d.mode,d.authorize,d.accepted)
@@ -374,7 +368,8 @@ export class Runtime extends Service implements SourceHost {
                 },
                 lifetime,()=>settingsPolicy(sandbox.settings(),sources).version,()=>lifetime.aborted,
                 async()=>[...new Set(kase.codex.map(c=>c.workspace))].map(targetRef=>({targetRef})))
-              const unsubscribe=ctx.on('session/event',(session,event)=>{if(session.id===id)evaluation.observe(id,event)})
+              evaluation.workers.send=workerTransport(ctx,isolated,cwd,()=>id)
+              const unsubscribe=ctx.on('session/event',(session,event)=>{if(session.id===id)evaluation.observe(id,event);else evaluation.observeWorker(session.id,event)})
               const dispose=()=>{unsubscribe();stop.abort();isolated.dispose()}
               try{
                 const agent=await isolated.ensure(id,cwd,'SuperAgent isolated evaluation')
@@ -415,13 +410,12 @@ export class Runtime extends Service implements SourceHost {
         }, { limit: () => allowMemoryReview() ? 1 : 0 })
       }
       const evaluateDue = () => this.collection?.assessment?.hint()
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
+      this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, receive: trigger => this.receive(trigger) }
       effects.cancel('matter-memory-review', 'current')
-      this.experience=memory
       this.collection = new Collection(journal, {
         ...(dingTalkCollection ? { dingtalk: dingTalkCollection } : {}),
         codex: new CodexCollection(journal, codexMemoryRoots ?? [], this.lifetime),
@@ -432,7 +426,7 @@ export class Runtime extends Service implements SourceHost {
       this.collection.codexTicketAuthorized=authorized
       if (store.matterMode && machine.collectionEnabled !== false) {
         const assessment = new MessageAssessmentConsumer(store,this.collection,()=>!inbox.active()||this.paused()||this.closing(),
-          Date.now,undefined,authorized)
+          Date.now,authorized)
         if (direct) assessment.readImage = imageReader({
           cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile,
         }, this.lifetime)
@@ -442,7 +436,7 @@ export class Runtime extends Service implements SourceHost {
           policy, paused:()=>!inbox.active()||this.paused()||this.closing(),
           schedule:ticket=>codex?.start(ticket),
           target:async(matter,trigger,ref,ownTicket)=>{
-            const link=selectedMatterChat(store,matter.id,trigger.at,ref,ownTicket)
+            const link=selectedMatterChat(store,matter.id,ref,ownTicket)
             if(!codex) return {blocked:'没有配置 Codex 执行器'}
             // A new workspace session does not inherit any existing conversation.
             if(!link){
@@ -488,6 +482,7 @@ export class Runtime extends Service implements SourceHost {
             return {workspace,targetRef:ref,dispatch:dispatchScope(store,workspace,mid).result,latest:latest&&{id:latest.id,by:latest.by,status:latest.status,version:turnVersion(latest)},
               ...await codex.capabilities({provider:'codex',workspace,threadId:link?ref:undefined})}
           },
+          turns:(workspace,thread,ticket)=>this.collection.codexBusinessTurns(workspace,thread,undefined,ticket),
           deliveryEvidence:async(ticket,turnId)=>{
             const origin=store.triggers.get(ticket.origin.triggerId)
             const valid=()=>origin&&authorized(ticket)&&scopeCurrent(store,ticket)
@@ -500,12 +495,12 @@ export class Runtime extends Service implements SourceHost {
             if (!valid() || !turn || turn.by!=='dsh' || turn.status!=='completed') return
             return {turn:turn.id,latest:turns?.at(-1)?.id===turn.id,checks:acceptanceEvidence(turn.items)}
           },
-          stop:t=>engine.stopTicket(t.id,'Main stopped delivery')})
+          stop:t=>engine.stopTicket(t.id,'Worker stopped delivery')})
         assessment.publish=async()=>{
           if(this.paused())inbox.ledger.pause(true)
           if(!effects.pending('main-card','changes'))effects.enqueue('main-card','changes',{})
         }
-        if(codex)codex.mainAvailable=()=>inbox.available()
+        if(codex)codex.scopeAvailable=()=>inbox.current()
         this.disposers.push(this.collection.subscribeDingTalk(()=>assessment.hint()),this.collection.subscribeCodex(()=>assessment.hint()))
       }
       if(codex)codex.useCollection(this.collection)
@@ -609,7 +604,7 @@ export class Runtime extends Service implements SourceHost {
   private recoveryNotice(){
     if(!this.collection.assessment)return
     const card=this.inbox.recovery()
-    if(card.matters.length||card.watches.length||card.operations.length)this.sessions.notify('main-recovery',card,'恢复事项与关注')
+    if(card.pending.count)this.sessions.notify('main-recovery',card,'恢复待归属消息')
   }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
@@ -634,12 +629,15 @@ export class Runtime extends Service implements SourceHost {
     }
     this.store.set(KV.runtime.masterId,this.masterId)
     let created=false
-    const agent=await this.sessions.ensure(this.masterId,this.machine.stateDir,'dsh-superagent orchestrator',()=>{created=true})
-    this.inbox.sessionReady(created)
-    if(this.collection.assessment){
-      await this.inbox.reconcile(request=>this.sessions.position(agent,request))
-      if(created)this.recoveryNotice()
-    }
+    let mainFailure:string|undefined
+    try{
+      const agent=await this.sessions.ensure(this.masterId,this.machine.stateDir,'dsh-superagent orchestrator',()=>{created=true})
+      this.inbox.sessionReady(created)
+      if(this.collection.assessment){
+        await this.inbox.reconcile(request=>this.sessions.position(agent,request))
+        if(created)this.recoveryNotice()
+      }
+    }catch(error){mainFailure=String(error)}
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -651,7 +649,7 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.bindPersonal()
     this.startListener()
-    this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+    this.runtimeHealth.set(mainFailure?{state:'error',detail:'Main: '+mainFailure,at:now()}:{ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private listenerStatus(): DingTalkListenerStatus {
     return this.dingTalkListener?.status() ?? { state: 'unavailable' }
@@ -667,7 +665,7 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, get masterId(){return runtime.masterId}, ready, sourceLinks,
       approved:id=>{
         const ticket=store.tickets.get(id),assignment=ticket?.assignments.at(-1)

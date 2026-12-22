@@ -3,10 +3,9 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
+import { Prompts, builtInBase, composePrompt, defaultPrompts, promptParts, type PromptConfig } from '../src/app/prompts.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
-import { SettingsSchema, policyVersion } from '../src/policy.ts'
 import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, workerPrompt } from '../src/app/context.ts'
 import { promptFile } from '../src/app/skill-files.ts'
 import { packagePath } from '../src/infra/paths.ts'
@@ -49,13 +48,13 @@ it('assembles every role from fixed sections around the team sections, whatever 
   for (const role of ['orchestrator', 'worker'] as const) {
     const names = promptParts(config, role, 'env').map(part => part.name)
     if(role==='orchestrator'){
-      expect(names).toEqual(['runtime/orchestrator','communication','delivery','runtime/admission','runtime/dispatch'])
+      expect(names).toEqual(['runtime/orchestrator','communication','delivery','runtime/admission'])
       const prompt=composePrompt(config,role,'private env')
       expect(prompt).toContain(masterPrompt)
       expect(prompt).not.toMatch(/private env|orchestrator_|submit_matter|submit_message|## replies|## subscriptions/)
       continue
     }
-    expect(names).toEqual(['runtime/shared', `runtime/${role}`, 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', 'runtime/work', 'runtime/handoff', 'runtime/environment'])
+    expect(names).toEqual(['runtime/shared', `runtime/${role}`, 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', 'runtime/dispatch', 'runtime/work', 'runtime/handoff', 'runtime/environment'])
     const prompt = composePrompt(config, role)
     for (const fixed of [sharedPrompt, workerPrompt, guides.subscriptions!, guides.replies!, handoffPolicy(role)]) expect(prompt).toContain(fixed)
     expect(prompt.endsWith(handoffPolicy(role))).toBe(true)
@@ -82,13 +81,13 @@ it('leaves the UI before-and-after evidence to the delivery requirements, which 
   for (const role of ['orchestrator', 'worker'] as const) expect(composePrompt(config, role)).not.toContain('Before and After visual evidence')
 })
 
-it.each(['orchestrator', 'worker'] as const)('ends the %s prompt with the fixed handoff rules and the execution environment, and the main Session\'s with its Policy', role => {
+it.each(['orchestrator', 'worker'] as const)('ends the %s prompt with the fixed handoff rules and the execution environment, and Main with attribution guidance', role => {
   withStore(store => {
     const prompts = promptsOf(store)
     const preview = prompts.preview(defaultPrompts())
     if(role==='orchestrator'){
       expect(preview[role]).toBe(prompts.compose(defaultPrompts(),role))
-      expect(preview[role].endsWith(policySection(store.settings()).text)).toBe(true)
+      expect(preview[role].endsWith(mainAdmissionPolicy)).toBe(true)
       expect(preview[role]).not.toMatch(/Execution environment|orchestrator_|before routing|ticket handoff/i)
       return
     }
@@ -130,7 +129,6 @@ it('registers team skills', () => {
 })
 
 describe('overrides of built-in parts', () => {
-  const settings = () => SettingsSchema.parse({})
   const config = (overrides: PromptConfig['overrides']) => ({ ...defaultPrompts(), overrides })
   it('compose in place of the built-in texts, for the roles that read each, the handoff per role', () => {
     withStore(store => {
@@ -139,7 +137,7 @@ describe('overrides of built-in parts', () => {
         'runtime/handoff/worker': { text: 'Hand off as a worker.' } }))
       const main = prompts.compose(edited, 'orchestrator'), worker = prompts.compose(edited, 'worker')
       expect(worker.startsWith('Shared, the team way.\n\n')).toBe(true)
-      expect(main).toContain('## dispatch\nRoute well.')
+      expect(worker).toContain('## dispatch\nRoute well.')
       expect(main).not.toContain(guides.dispatch)
       expect(worker).toContain('Hand off as a worker.')
       expect(main).not.toContain(handoffPolicy('orchestrator'))
@@ -155,14 +153,8 @@ describe('overrides of built-in parts', () => {
         'runtime/policy': { text: '## Policy\nRules of {version} in {mode} mode:\n{rules}' },
         'runtime/policy/none': { text: '## Policy\n{version}, {mode}: nothing to accept.' } }))
       expect(prompts.compose(edited, 'worker').endsWith(`Where you work:\n${ENVIRONMENT_LINE}\nAsk nobody for more.`)).toBe(true)
-      const policy = policySection(settings(), edited)
-      expect(policy).toEqual({ key: 'runtime/policy', text: `## Policy\nRules of ${policyVersion(settings())} in ${settings().eval.mode} mode:\n`
-        + settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`).join('\n') })
-      const none = SettingsSchema.parse({ policy: { rules: [] } })
-      expect(policySection(none, edited)).toEqual({ key: 'runtime/policy/none', text: `## Policy\n${policyVersion(none)}, ${none.eval.mode}: nothing to accept.` })
-      // A rule's text that names a placeholder is not filled again.
-      const named = SettingsSchema.parse({ policy: { rules: [{ id: 'x', name: 'X', enabled: true, instruction: 'Keep {mode} and $& as written.' }] } })
-      expect(policySection(named, edited).text.endsWith('- X (x): Keep {mode} and $& as written.')).toBe(true)
+      expect(prompts.compose(edited, 'orchestrator')).not.toMatch(/## Policy|accept mode|nothing to accept/)
+      expect(prompts.preview(edited).parts.orchestrator.map(part => part.name)).not.toContain('runtime/policy')
     })
   })
   it('refuses an unknown part and a template that drops a placeholder, and drops an override equal to the built-in text', () => {

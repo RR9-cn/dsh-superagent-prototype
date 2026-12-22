@@ -56,7 +56,7 @@ export interface ReplayOutcome {
   timeline?: {at:string;matterId:string;ticketId:string;question?:string;following:boolean;progress:string}[]
   events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string
   diagnostics?:{requests:MainInbox['diagnostics']['requests'];wakeAttempts:number;failures:string[];noProgress:number;pending:unknown[];finals:string[];missingFinals:string[];tools:Record<string,number>;returnedChars:number;
-    outcomes:unknown[];deliveries:unknown[];matters:number;tickets:number}
+    outcomes:unknown[];deliveries:unknown[];workerAttempts?:number;workers?:unknown[];matters:number;tickets:number}
   receipts?:unknown[] }
 
 export interface ReplayHost {
@@ -178,7 +178,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const planner=new DeliveryCommands(store,{now:()=>clock,paused:()=>false,nextId:()=>key(kase.id,String(++serial)),
       policy:()=>settingsPolicy(store.settings(),host.sources),
       target:async(m,t,ref,ownTicket)=>{
-        const link=selectedMatterChat(store,m.id,t.at,ref,ownTicket)
+        const link=selectedMatterChat(store,m.id,ref,ownTicket)
         const projects=await host.projects()
         if(!link) {
 
@@ -202,7 +202,13 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       try{await host.transport(notice,inbox.tools('replay'),host.signal)}
       catch(error){transportError=String(error).slice(0,160);throw error}
     },host.signal,()=>settingsPolicy(store.settings(),host.sources).version,()=>host.signal.aborted,async()=>(await host.projects()).map(p=>({label:p.label,targetRef:p.path})))
-    inbox.bind(assessment,planner,{now:()=>clock,
+    if(!isolated&&host.transport)inbox.workers.send=async(b,notice,guard,accepted)=>{
+      guard()
+      calls++
+      accepted()
+      await host.transport!(notice,inbox.tools(b.session),host.signal)
+    }
+    inbox.bind(assessment,planner,{now:()=>clock,turns:async(_,thread)=>turnsOf(thread),
       inspect:async(ref,mid)=>{
         const link=mid?(store.get(workChats(mid))??[]).find(l=>l.threadId===ref):undefined
         const workspace=link?.workspace??standaloneWorkspace(await host.projects(),ref)
@@ -227,17 +233,18 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
           if(native.get(sequence)?.role==='assistant'&&native.get(sequence)?.turnId===turn.turnId)finals.push(turn.turnId)
         }
         await assessment.tick()
+        await inbox.drainWorkers()
         for(const m of matters.list()) for(const link of store.get(workChats(m.id))??[])
           if(!events.some(e=>e.type==='linked' && e.chat===link.threadId && e.matterId===m.id))
             log({type:'linked',chat:link.threadId,matterId:m.id})
         for(const row of store.db.prepare("SELECT DISTINCT ticket FROM matter_dispatch WHERE state='queued'").all())
           store.atomic(()=>activateSupplement(store,String(row.ticket),clock))
         for(const row of store.db.prepare("SELECT * FROM matter_dispatch WHERE state='pending'").all()){
-          if(!inbox.available())continue
+          if(!inbox.current())continue
           const t=store.tickets.get(String(row.ticket))!
           const target=t.codexTarget!
           const latest=target.threadId ? turnsOf(target.threadId).at(-1):undefined
-          if((row.kind==='open'||row.kind==='revise') && target.threadId && (!latest || latest.by==='other' || !selectedMatterChat(store,t.matterId!,store.triggers.get(t.origin.triggerId)!.at,target.threadId,t.id) || latest.id!==target.operatorTurn?.id || turnVersion(latest)!==target.operatorTurn.version ||
+          if((row.kind==='open'||row.kind==='revise') && target.threadId && (!latest || latest.by==='other' || !store.triggers.get(t.origin.triggerId) || !selectedMatterChat(store,t.matterId!,target.threadId,t.id) || latest.id!==target.operatorTurn?.id || turnVersion(latest)!==target.operatorTurn.version ||
             latest.status!=='completed'||operatorActiveIn(target.threadId))||t.ended||!await evidenceCurrent(store,t,assessment)||!planner.host.policy().revalidate(t.mandate)) continue
           const step=store.get(workStep(t.id))
           if(t.mandate.authorization?.level!=='direct'){
@@ -276,6 +283,10 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       for (const [ticketId, threadId] of boundChat) {
         for (const turn of codex.filter(item => item.threadId === threadId && item.by === 'dsh' && item.endedAt && Date.parse(item.endedAt) <= clock)) {
           if (reported.has(turn.turnId) || store.tickets.get(ticketId)?.ended) continue
+          const operation=store.db.prepare("SELECT id,assignment FROM matter_dispatch WHERE ticket=? AND state='delivered' ORDER BY rowid LIMIT 1").get(ticketId)
+          if(!operation)continue
+          store.db.prepare("UPDATE matter_dispatch SET state='completed',turn=? WHERE id=?").run(turn.turnId,operation.id!)
+          store.db.prepare('INSERT OR REPLACE INTO codex_ticket_binding VALUES(?,?)').run(ticketId,JSON.stringify({workspace:turn.workspace,threadId,turnId:turn.turnId}))
           reported.add(turn.turnId)
           const asked=parseQuestion(turn.final)
           const report:WorkerReport=asked.question?{state:'waiting',question:asked.question,requiresApproval:asked.requiresApproval!==false,summary:asked.text}
@@ -371,9 +382,11 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       a.value->>'$.start' start,a.value->>'$.end' end,a.value->>'$.waitingFor' missing FROM change_event e
       LEFT JOIN assessment_result a ON a.input=e.id AND a.effective=1 ORDER BY e.seq,start`).all()
     const deliveries=store.db.prepare('SELECT request,attempt,queued,accepted,persisted,started,progress,ended,outcome,error FROM main_delivery ORDER BY rowid').all()
-    const diagnostics={...inbox.diagnostics,pending,finals,missingFinals,outcomes,deliveries,matters:matters.list(true).length,tickets:store.tickets.list().length}
+    const workers=store.db.prepare('SELECT matter,generation,started,accepted,entered,decided,ended,error,decision,length(cast(notice AS blob)) bytes FROM worker_delivery ORDER BY rowid').all()
+    pending.push(...store.db.prepare('SELECT id,matter FROM matter_event WHERE handled IS NULL AND due<=?').all(clock))
+    const diagnostics={...inbox.diagnostics,workerAttempts:workers.length,workers,pending,finals,missingFinals,outcomes,deliveries,matters:matters.list(true).length,tickets:store.tickets.list().length}
     const errors=[...transportError?[transportError]:diagnostics.failures,...pending.length?['pending changes: '+pending.length]:[],...missingFinals.length?['missing Codex finals: '+missingFinals.join(',')]:[]]
-    calls=diagnostics.wakeAttempts
+    calls=diagnostics.wakeAttempts+diagnostics.workerAttempts
     return { events, works, calls, timeline,diagnostics,...errors.length?{error:errors.join(' | ')}:{},receipts:store.db.prepare('SELECT result FROM command_receipt ORDER BY rowid').all().map(r=>JSON.parse(String(r.result))) }
   } catch (error) {
     return { events, works: [], calls, error: error instanceof Error ? error.message : String(error) }

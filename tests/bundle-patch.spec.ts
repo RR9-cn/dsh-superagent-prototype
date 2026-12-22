@@ -27,9 +27,10 @@ const flat = (rows: readonly Row[]): Row[] => rows.flatMap(row => [row, ...Array
 const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.config as { id?: string; order?: number; plugins: Row[] })
   .find(config => config?.id === id)!
 
-it('loads only the runtime, its main Session preset and the review preset', async () => {
+it('loads only the runtime, its Main and Worker presets and the review preset', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-router-preset', 'dsh-superagent-review-preset'])
+  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-router-preset','dsh-superagent-worker-preset', 'dsh-superagent-review-preset'])
+  expect(flat(presetOf(rows,'dsh-superagent-worker').plugins).map(p=>p.name).join(' ')).not.toMatch(/shell|bash|tool-fs|subagent/)
   expect(presetOf(rows, REVIEW_PRESET).plugins).toEqual([])
 })
 

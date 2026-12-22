@@ -2,6 +2,7 @@
  * Messages: every message that came in, newest first, with what DSH did with it and the work it went to. The Source state,
  * Threads and Decision log it replaces as tabs stay one click away under it.
  */
+import { receiptLabel, workerLabel } from './worker-labels.ts'
 import { useEffect, useState } from 'react'
 import { MESSAGE_RESULTS, type ApiResponse, type MessageResult } from '../app/api.ts'
 import { ticketMark } from './marks.ts'
@@ -141,8 +142,8 @@ function UnifiedMessages() {
     setLinkedMessage(undefined)
     await Promise.all([filtered.reload(), matters.reload(), linked.reload()])
   }
-  const retry = useAction(async (id: string) => {
-    const result = await call('POST assessment/retry', { body: { id } })
+  const retry = useAction(async (id: string,fragment?:string) => {
+    const result = await call('POST assessment/retry', { body: { id,fragment } })
     setNotice(result.retried ? '已重新排队' : '消息状态已变化，请查看最新结果')
     await refresh()
   })
@@ -644,11 +645,11 @@ function UnifiedMessages() {
                 ))}
               </div>
               {selected.delivery && <section className="dt-hint">
-                <h3>主会话处理记录</h3>
+                <h3>Main 归属记录</h3>
                 <p>事件 {selected.id} · 卡片 {String(selected.delivery.request)} · 第 {Number(selected.delivery.attempt)} 次</p>
-                <p>{selected.delivery.progress?'已提交决定':selected.delivery.started?'处理中':selected.delivery.persisted?'已保存，等待处理':selected.delivery.accepted?'已接收':'排队中'}
+                <p>{selected.delivery.progress?'已提交归属':selected.delivery.started?'处理中':selected.delivery.persisted?'已保存，等待处理':selected.delivery.accepted?'已接收':'排队中'}
                   {selected.delivery.error==='retry_limit'?' · 仍有未处理片段，可重新排队':selected.delivery.error==='queue_delay'?' · 排队时间较长':selected.delivery.error?' · 送达待核对':''}</p>
-                {selected.operations.map(op=><p key={String(op.id)}>投递 {String(op.id)} · {String(op.state)} {String(op.reason??op.turn??'')}</p>)}
+                {selected.operations.map(op=><p key={String(op.id)}>投递 {String(op.id)} · {receiptLabel(op.state)} {String(op.reason??op.turn??'')}</p>)}
               </section>}
               <h3>归属依据</h3>
               {(linkedMessage ? page?.items ?? [] : view.items)
@@ -665,6 +666,12 @@ function UnifiedMessages() {
                   <section key={r.id} className="dt-assessment-fragment">
                     <strong>{title(r.fragment.target) ?? r.fragment.title ?? outcomeLabels[r.fragment.outcome]}</strong>
                     <p>{r.fragment.reason}</p>
+                    {r.worker&&<div className="dt-hint">
+                      <strong>事项处理 · {workerLabel(r.worker)}</strong>
+                      {r.worker.reason&&<p>{r.worker.reason}</p>}
+                      {r.worker.next&&<p>下一步 · {r.worker.next}</p>}
+                      {r.worker.state==='处理失败'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
+                    </div>}
                     <blockquote>{selected.text.slice(r.fragment.start, r.fragment.end)}</blockquote>
                     {r.fragment.waitingFor && <p className="dt-hint">待补 {r.fragment.waitingFor}</p>}
                     {r.fragment.target && (
@@ -740,6 +747,12 @@ function UnifiedMessages() {
                     {outcomeLabels[r.fragment.outcome]}
                     {!r.effective ? '（历史）' : ''}
                     <p>{r.fragment.reason}</p>
+                    {r.worker&&<div className="dt-hint">
+                      <strong>事项处理 · {workerLabel(r.worker)}</strong>
+                      {r.worker.reason&&<p>{r.worker.reason}</p>}
+                      {r.worker.next&&<p>下一步 · {r.worker.next}</p>}
+                      {r.worker.state==='处理失败'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
+                    </div>}
                   </li>
                 ))}
                 {['pending', 'failed'].includes(selected.status) && (

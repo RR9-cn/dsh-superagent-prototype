@@ -1,3 +1,4 @@
+import {workerStatus} from './worker-inbox.ts'
 /** Read-only desktop companion data and loopback endpoint discovery. */
 import { record } from '../kv.ts'
 import { primaryTickets, following,nextForMatter,operatorWorking } from './matter-return.ts'
@@ -61,7 +62,7 @@ function waitingOf(store: Store, ticket: Ticket): MateWaiting | undefined {
  * Ones not updated for three days are listed apart, so they can be cleared up without crowding the current ones.
  */
 function watchedMatters(store: Store, matters: readonly Matter[], now: number) {
-  const open = matters.filter(matter => (matter.action === 'act' || matter.action === 'wait'))
+  const open = matters.filter(matter => (!matter.closed&&!matter.dismissed&&(matter.action === 'act' || matter.action === 'wait'||workerStatus(store,matter.id))))
     .sort((a, b) => (a.action === b.action ? 0 : a.action === 'act' ? -1 : 1) || b.at.localeCompare(a.at))
   const since = new Date(now - STALE_AFTER_MS).toISOString()
   const fresh = open.filter(matter => matter.at >= since)

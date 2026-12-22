@@ -1,3 +1,4 @@
+import {workerStatus} from './worker-inbox.ts'
 import { enqueueFact } from '../core/matter-decisions.ts'
 import { key, ticketStage, type Ticket } from '../core/index.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
@@ -42,6 +43,10 @@ export function nextForMatter(store: Pick<Store,'get'> & Partial<Pick<Store,'db'
     if(row && row.state==='queued')return '补充材料已排队，等待上一轮回执。'
     if(row && row.state==='unknown')return '投递结果未知，我会核对原回执。'
     if(row && (row.state==='held'||row.state==='pending') && row.reason)return String(row.reason)
+    if(store.db&&store.matterMode&&!matter.closed&&!matter.paused){
+      const status=workerStatus({db:store.db},matter.id)
+      if(status)return status
+    }
     return matter.blocker || matter.next
   }
   if(!following(store,ticket))return ticket.attention.question
@@ -67,7 +72,7 @@ export function returnEvidence(store: Store, ticket: Ticket, at: string, progres
     if (wait) store.set(alternative(ticket.id), { question:ticket.attention.id, at, reason,next:next||progress })
     else store.delete(alternative(ticket.id))
   }
-  // A reviewed result may update factual progress. Only Main changes commitments and the plan.
+  // A reviewed result may update factual progress. Only the matter Worker changes commitments and the plan.
   store.set(name,{...matter,at,progress:progress || matter.progress,reason})
   enqueueFact(store.db,matter.id,key(ticket.id,at,reason,progress),{
     kind:'follow_up',matter:matter.id,ticket:ticket.id,assignment:ticket.assignments.at(-1)?.id,progress,reason,suggestedNext:next,at,question:ticket.attention,version:key(ticket.id,at,reason,progress)

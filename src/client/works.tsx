@@ -3,6 +3,7 @@
  * piece of work's course (messages and what DSH did with them, follow-up judgments, steps, reports and Codex turns).
  * A Ticket's page keeps its existing details below the course; a matter has a page of its own.
  */
+import { receiptLabel, workerLabel } from './worker-labels.ts'
 import { useEffect, useState } from 'react'
 import { WORK_GROUPS, type ApiResponse, type WorkGroup } from '../app/api.ts'
 import { ApiError, usePoll, type StateView } from './api.ts'
@@ -707,6 +708,10 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
               ? e.reason || e.step
               : e.text,
     })),
+    ...(record.workers??[]).map(w=>({id:w.id,at:w.at,title:'事项处理 · '+workerLabel(w),
+      text:[w.reason,w.next&&'下一步 · '+w.next,w.attempts&&'失败次数 · '+w.attempts].filter(Boolean).join('\n')})),
+    ...record.actions.map(a=>({id:String(a.id),at:String(a.at),title:'执行回执 · '+receiptLabel(a.state),
+      text:[a.ticket,a.turn,a.reason].filter(Boolean).join(' · ')})),
     ...record.changes.map((c) => ({
       at: c.at,
       title: c.reason === 'Codex 会话有新进展' ? 'Codex' : (c.source ?? '事项'),
@@ -741,6 +746,10 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
       <div className="columns">
         <div>
           <div className="summary box">
+            {record.workers.filter(w=>w.state==='处理失败').map(w=><div className="field" key={w.id}>
+              <b>事项处理失败</b><p>{w.reason}</p>
+              <Button variant="outline" onClick={async()=>{await call('POST matters/:id/retry-worker',{id:record.id,body:{event:w.id}});await reload()}}>重试这条进展</Button>
+            </div>)}
             <div className="field">
               <b>当前进展</b>
               <p>{record.progress}</p>
@@ -1013,7 +1022,7 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
             } · {String(d.question || d.reason)}</p>)}
             {record.actions.map((a) => (
               <p key={String(a.id)}>
-                <When at={String(a.at)} /> · 工单 {String(a.ticket)} · 派工 {String(a.assignment)} · {({pending:"已排队",held:"已暂停",ended:"执行结束",delivered:"已送达",unknown:"待对账",running:"已送达",completed:"执行结束",cancelled:"已取消"} as Record<string,string>)[String(a.state)] ?? String(a.state)} · 动作{' '}
+                <When at={String(a.at)} /> · 工单 {String(a.ticket)} · 派工 {String(a.assignment)} · {receiptLabel(a.state)} · 动作{' '}
                 {String(a.id)}
                 {a.reason ? ' · '+String(a.reason) : ''}
                 {a.turn ? ' · Codex ' + String(a.turn) : ''}

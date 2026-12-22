@@ -8,7 +8,7 @@ import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, defaultPrompts,
-  environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
+  environmentSection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
   ThreadRow, TicketPageView,
   TicketRow, TicketStage,
@@ -407,6 +407,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const wanted = query.result ?? 'all'
     return { ...server.messages, items: server.messages.items.filter(item => wanted === 'all' ? item.result !== 'filtered' : item.result === wanted) }
   } },
+  'POST matters/:id/retry-worker': {body:true,answer:()=>({retried:true})},
   'POST matters/:id/change': {body:true,answer:()=>({changed:true})},
   'GET works': { query: ['group', 'offset', 'limit','feed','q','tracking','today'], answer: ({ query }) => {
     const group = (row: TicketRow) => row.stage === 'person' ? 'you' as const : row.stage === 'working' ? 'working' as const
@@ -489,8 +490,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST prompts/preview': { body: true, answer: ({ body }) => {
     const skills = Object.entries(body.skills)
     // The generated parts from their templates, without variables or rules.
-    const environment = environmentSection(body, []), policy = policySection(SettingsSchema.parse({ policy: { rules: [] } }), body)
-    return { parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment) },
+    const environment = environmentSection(body, [])
+    return { parts: { orchestrator: promptParts(body, 'orchestrator', environment), worker: promptParts(body, 'worker', environment) },
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },

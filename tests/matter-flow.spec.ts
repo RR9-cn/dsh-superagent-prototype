@@ -1,6 +1,6 @@
 import { Collection } from '../src/app/collection/index.ts'
 import { key } from '../src/core/index.ts'
-import { CollectionStore, day, minute } from '../src/app/collection/store.ts'
+import { CollectionStore } from '../src/app/collection/store.ts'
 import { DingTalkCollection } from '../src/app/collection/dingtalk.ts'
 import { JenkinsCollection } from '../src/app/collection/jenkins.ts'
 import { CodexCollection } from '../src/app/collection/codex.ts'

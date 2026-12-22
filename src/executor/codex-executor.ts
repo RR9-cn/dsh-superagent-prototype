@@ -11,11 +11,10 @@ import { turnVersion, operatorCandidates } from '../app/matter-return.ts'
 import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { z } from 'zod'
-import { key, latestAssignment, ticketStage, type EngineForExecutor, type Executor, type Ticket } from '../core/index.ts'
+import { key, latestAssignment, type EngineForExecutor, type Executor, type Ticket } from '../core/index.ts'
 import { PollAgain, type Effects } from '../app/effects.ts'
 import type { Store } from '../app/store.ts'
 import { builtinCodexBridge, codexBridge, codexFollowupTurns, type CodexTicketBridge } from './codex-bridge.ts'
-import { redactSecrets } from '../infra/text.ts'
 import { localCodexTerminalTurn, within } from './codex-history.ts'
 import { localCodexThreadTurns, operatorActivity, type ThreadTurn } from './codex-thread-log.ts'
 import type { Machine } from '../deployment.ts'
@@ -41,13 +40,10 @@ const resultSchema = z.object({
 }).strict()
 const terminals = ['completed', 'interrupted', 'failed', 'aborted', 'cancelled']
 const checkAfter = 5000
-const unavailableAcceptance = '自动复核暂未完成，请按原工单要求核对本轮结果。'
 /** How long inputs must stop arriving before they go to Codex together. */
 export const INPUT_QUIET_MS = 45_000
 /** While the operator worked in a chat this recently, DSH sends nothing to it and treats the work as theirs. */
 export const OPERATOR_ACTIVE_MS = 10 * 60_000
-/** How often DSH looks at the chats of open tickets for the operator's own turns. */
-const WATCH_MS = 2 * 60_000
 
 function observedReport(turn: { status: string; final?: string }) {
   const lines = turn.final?.split('\n') ?? []
@@ -130,7 +126,7 @@ export class CodexExecutor implements Executor {
     return at !== undefined && now - at < withinMs
   }
 
-  mainAvailable?:()=>boolean
+  scopeAvailable?:()=>boolean
   readonly provider='codex'
   async capabilities(target:import('../core/model.ts').ExecutionTarget){
     const bridge=target.provider===this.provider && this.clientFor(target.workspace)
@@ -379,7 +375,7 @@ export class CodexExecutor implements Executor {
             await this.collection?.assessment?.ownsTurn(binding.threadId,latest.id,ticket.matterId)
           const trigger = this.store.triggers.get(ticket.origin.triggerId)
           const matter = new MatterMemory(this.store).list().find(m => m.id === ticket.matterId)
-          const link = matter && trigger && selectedMatterChat(this.store,matter.id,trigger.at,binding.threadId,ticket.id)
+          const link = matter && trigger && selectedMatterChat(this.store,matter.id,binding.threadId,ticket.id)
           if (!latest || latest.by==='other' || latest.status !== 'completed' ||
               latest.id !== target.operatorTurn.id || turnVersion(latest) !== target.operatorTurn.version ||
               history.turns.at(-1)?.id !== latest.id)
@@ -407,8 +403,10 @@ export class CodexExecutor implements Executor {
       // The persisted intention precedes any write. A lost send response may only be reconciled.
       this.store.atomic(()=>{
         if(pending){
+          if(binding.threadId&&db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE ticket<>? AND value->>'$.threadId'=? AND value->>'$.current' IS NOT NULL`).get(ticketId,binding.threadId))
+            throw new PollAgain('Codex thread in use',checkAfter)
           const reason=!direct && vetoReason(this.store,ticket.id,id)
-          if(this.mainAvailable&&!this.mainAvailable())throw new PollAgain('Main unavailable',checkAfter)
+          if(this.scopeAvailable&&!this.scopeAvailable())throw new PollAgain('Scope unavailable',checkAfter)
           if(reason || this.paused() || !this.open(ticketId,assignment.id)) throw new PollAgain(reason||'授权已变化',checkAfter)
         }
         if(pending && !db.prepare(`UPDATE matter_dispatch SET state='unknown',reason=NULL
@@ -500,6 +498,10 @@ export class CodexExecutor implements Executor {
       const finished = { ...confirmed, turnId: turn.id, state: 'review' as const, reviewChecked: true }
       this.save(ticketId, finished)
       engine.report(ticketId,{ ...observedReport(turn), question:null })
+      if(ticket.matterId&&turn.status==='completed'&&turn.final&&threadId){
+        db.prepare('INSERT OR IGNORE INTO codex_result VALUES(?,?,?,?,?,?,?)')
+          .run(operation.id,ticket.matterId,ticketId,operation.assignment,threadId,turn.id,key(turn.final))
+      }
     })
   }
 }

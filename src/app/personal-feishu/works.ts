@@ -1,3 +1,4 @@
+import {workerStatus} from '../worker-inbox.ts'
 import { key } from '../../core/ids.ts'
 import { inaccessibleWorks, type HttpHost } from '../http.ts'
 import { MatterMemory, type Matter } from '../matter-memory.ts'
@@ -81,7 +82,7 @@ export function authorizedWorks(host: HttpHost, aliases: Record<string, string>,
         id: row.id,
         name: alias ?? '事项 ' + key(row.id).slice(0, 8),
         at: row.at,
-        status: stages[reason],
+        status: row.group==='waiting'&&!m.paused ? workerStatus(store,row.id)??stages[reason]:stages[reason],
         ...fields,
         done: row.group === 'done',
         attention: row.group === 'you' ? key(row.primary?.id ?? '', reason, row.step?.id ?? question ?? '') : undefined,

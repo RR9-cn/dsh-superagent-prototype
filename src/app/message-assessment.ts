@@ -1,20 +1,22 @@
+import {workerHistory} from './worker-inbox.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { enqueueFact } from '../core/matter-decisions.ts'
-import { receiveDingTalk, dingTalkMeta, type DingTalkMessage } from '../sources/dingtalk.ts'
+import { dingTalkMeta, type DingTalkMessage } from '../sources/dingtalk.ts'
 import { imageMarker, type ImageReading } from './dingtalk-image.ts'
 import type { DingTalkOrigin } from './dingtalk-origin.ts'
 import { family } from '../kv.ts'
-import { attribution, workChats } from './work-keys.ts'
+import { attribution } from './work-keys.ts'
 import { key, type Ticket, type Trigger } from '../core/index.ts'
 import type { Collection } from './collection/index.ts'
 import type { NormalizedMessage } from './collection/normalize.ts'
-import { MatterMemory, type Matter } from './matter-memory.ts'
+import { MatterMemory } from './matter-memory.ts'
 import type { Store } from './store.ts'
 const assessmentPolicyVersion='main-v5'
 type Fragment={input:string;references:string[];waitingFor?:string;fact?:string;factType?:'decision'|'fact'|'hypothesis';start:number;end:number;target?:string;outcome:'ignore'|'defer'|'new'|'existing';reason:string;progress?:string;request?:string;title?:string}
 
 type Access = NonNullable<Awaited<ReturnType<Collection['assessmentAccess']>>>
 type Input = {
+  version?:string
   id: string
   source: Access['source']
   scope: string
@@ -47,7 +49,6 @@ export class MessageAssessmentConsumer {
     private collection: Collection,
     private paused: () => boolean,
     private now = Date.now,
-    private onEvidence?: (message: DingTalkMessage) => unknown,
     private authorized?: (ticket: Ticket) => boolean,
   ) {
     store.db.exec(`
@@ -407,6 +408,7 @@ export class MessageAssessmentConsumer {
           policy: String(r.policy),
           effective: !!r.effective,
           supersedes: r.supersedes ? String(r.supersedes) : undefined,
+          worker:r.effective?workerHistory(this.store,undefined,String(r.id))[0]:undefined,
           fragment: JSON.parse(String(r.value)) as Fragment,
         }))
       const delivery=this.publish?db.prepare(`SELECT d.request,d.attempt,d.queued,d.accepted,d.persisted,d.started,d.progress,d.ended,d.outcome,d.error,m.version
@@ -436,8 +438,18 @@ export class MessageAssessmentConsumer {
       next: shown.length === 50 ? shown.at(-1)?.seq : undefined,
     }
   }
-  async retry(id: string) {
+  async retry(id: string,fragment?:string) {
     const row = this.store.db.prepare('SELECT source,scope,status,seq FROM assessment_input WHERE id=?').get(id)
+    if(fragment){
+      if(!row||!this.publish||row.status==='superseded')return false
+      const access=await this.collection.assessmentAccess(row.source as Access['source'])
+      if(!access||scopeOf(access)!==row.scope)return false
+      const result=this.store.db.prepare(`DELETE FROM worker_retry WHERE event IN
+        (SELECT e.id FROM matter_event e JOIN assessment_result a ON e.id=a.id JOIN matter_worker w ON e.matter=w.matter
+          WHERE a.input=? AND a.id=? AND a.effective=1 AND e.handled IS NULL AND w.lease IS NULL)`).run(id,fragment)
+      if(result.changes)await this.publish()
+      return !!result.changes
+    }
     if (!row || !['failed', 'defer'].includes(String(row.status))&&!(row.status==='pending'&&this.publish&&this.store.db.prepare(
       "SELECT d.error FROM main_delivery d JOIN main_member m USING(request) WHERE m.event=? ORDER BY d.rowid DESC LIMIT 1").get(id)?.error==='retry_limit'))return false
     const access = await this.collection.assessmentAccess(row.source as Access['source'])
@@ -524,6 +536,17 @@ export class MessageAssessmentConsumer {
       if (prior && JSON.stringify(memory.list(true).find((m) => m.id === prior.id)) !== JSON.stringify(prior)) return false
       const id = key('correction', resultId, randomUUID())
       db.prepare('UPDATE assessment_result SET effective=0 WHERE id=?').run(resultId)
+      if(this.publish){
+        db.prepare("UPDATE route_dispute SET resolved=? WHERE fragment=? AND resolved IS NULL").run(reason,resultId)
+        db.prepare("UPDATE matter_event SET handled='corrected' WHERE id=? AND handled IS NULL").run(resultId)
+        if(prior){
+          db.prepare("UPDATE matter_worker SET generation=generation+1,session='worker-'||lower(hex(randomblob(16))),lease=NULL,until_ms=NULL WHERE matter=?").run(prior.id)
+          enqueueFact(db,prior.id,key(id,'removed'),{kind:'correction',removed:resultId},this.now())
+          db.prepare(`UPDATE matter_dispatch SET state='held',reason='归属已订正' WHERE state IN ('pending','queued') AND ticket IN
+            (SELECT t.id FROM ticket t,json_each(t.value,'$.brief.evidence') f WHERE f.value=?)`).run(resultId)
+        }
+        if(target&&!row.historical)enqueueFact(db,target,id,{kind:'correction',event:inputId,fragment:id,version:row.version,content:messageText(message).slice(fragment.start,fragment.end)},this.now())
+      }
       const next = restore ? { ...restore, reason } :
         { ...fragment, objectConflict: false, waitingFor: undefined, outcome: target ? 'existing' : 'ignore', target, reason }
       db.prepare('INSERT INTO assessment_result(id,input,batch,at,policy,value,supersedes) VALUES(?,?,?,?,?,?,?)').run(
@@ -710,7 +733,11 @@ export class MessageAssessmentConsumer {
           const handledControl = !!db
             .prepare('SELECT 1 FROM assessment_admission WHERE scope=? AND ref=? AND control=1')
             .get(scope, m.ref.id)
-          const echo = m.sentBy === 'superagent'
+          const covered=this.store.matterMode&&access.source==='codex'&&m.role==='assistant'&&m.turnId&&!m.partial&&!m.deleted&&
+            m.parts.length===1&&m.parts[0]?.type==='text'&&db.prepare(`SELECT r.operation FROM codex_result r JOIN matter_dispatch d
+              ON d.id=r.operation AND d.ticket=r.ticket AND d.assignment=r.assignment AND d.turn=r.turn AND d.matter=r.matter
+              WHERE r.thread=? AND r.turn=? AND r.digest=? AND d.state='completed'`).get(m.conversationId,m.turnId,key(m.parts[0].text))
+          const echo = m.sentBy === 'superagent'||!!covered
           db.prepare(
             'INSERT OR IGNORE INTO assessment_input(id,source,scope,seq,historical,ref,version,conversation,turn_id,added,status,due,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
           ).run(
@@ -726,8 +753,23 @@ export class MessageAssessmentConsumer {
             m.observedAt,
             echo ? 'ignore' : 'pending',
             this.now(),
-            conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
+            covered?'已由执行回执覆盖 '+covered.operation:conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
           )
+          // Fence old evidence and its pending operations in the same transaction as the new version.
+          if(this.publish && this.store.matterMode){
+            const previous=db.prepare(`SELECT r.id,r.value->>'$.target' matter,i.historical FROM assessment_input i
+              JOIN assessment_result r ON r.input=i.id WHERE i.scope=? AND i.ref=? AND i.seq<? AND i.status!='superseded'
+              AND r.effective=1 AND r.value->>'$.target' IS NOT NULL`).all(scope,m.ref.id,m.seq)
+            for(const row of previous){
+              const decision=String(row.id),mid=String(row.matter)
+              db.prepare("UPDATE matter_event SET handled='withdrawn' WHERE id=? AND handled IS NULL").run(decision)
+              db.prepare("UPDATE route_dispute SET resolved='来源已更新' WHERE fragment=? AND resolved IS NULL").run(decision)
+              db.prepare("UPDATE matter_worker SET generation=generation+1,session='worker-'||lower(hex(randomblob(16))),lease=NULL,until_ms=NULL WHERE matter=?").run(mid)
+              db.prepare(`UPDATE matter_dispatch SET state='held',reason='证据版本已变化' WHERE state IN ('pending','queued') AND ticket IN
+                (SELECT t.id FROM ticket t,json_each(t.value,'$.brief.evidence') f WHERE f.value=?)`).run(decision)
+              if(!row.historical&&!m.historical)enqueueFact(db,mid,key(id,'withdrawn',decision),{kind:'withdrawn',removed:decision},this.now())
+            }
+          }
           db.prepare(
             "UPDATE assessment_input SET status='superseded' WHERE scope=? AND ref=? AND seq<? AND status NOT IN ('superseded')",
           ).run(scope, m.ref.id, m.seq)

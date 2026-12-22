@@ -8,23 +8,21 @@
  * conversation are updated from the judgment. The raw messages stay the source; a failed or wrong look is corrected by the
  * next one.
  */
-import { returnEvidence } from './matter-return.ts'
 import { z } from 'zod'
 import { key, ticketStage, type Ticket } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { dingTalkMeta } from '../sources/dingtalk.ts'
 import type { CodexActivity } from '../executor/codex-activity.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
-import { attribution, openWorks, plain, workChats, type Work } from './attribution.ts'
-import { isOwnNotice, operatorChat, stopRequest } from './dingtalk-notify.ts'
+import { attribution, plain, type Work } from './attribution.ts'
+import { isOwnNotice, operatorChat } from './dingtalk-notify.ts'
 import { imageMarker, safeBody, type ImageReading } from './dingtalk-image.ts'
 import type { DingTalkOrigin } from './dingtalk-origin.ts'
-import { shortAddition, routineAcknowledgement } from './dingtalk-memory-signal.ts'
-import { PollAgain, type Effects } from './effects.ts'
+import { routineAcknowledgement } from './dingtalk-memory-signal.ts'
 import { MatterMemory, type Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
 import { currentWaiting } from './ticket-waiting.ts'
-import { holdRequest, currentStep, workStep, type CollectionStepProof, type WorkChat, type WorkEvidence, type WorkStep } from './work-steps.ts'
+import { workStep, type CollectionStepProof, type WorkChat, type WorkEvidence } from './work-steps.ts'
 
 /** New messages are judged once their conversations have been quiet this long, so a burst is judged together. */
 export const FOLLOW_QUIET_MS = 2 * 60_000
@@ -36,8 +34,6 @@ export const FOLLOW_DAILY_JUDGMENTS = 48
 export const FOLLOW_EVIDENCE_LIMIT = 30
 /** A first look reaches back at most this far, and never before following started. */
 const FIRST_LOOK_MS = 6 * 3_600_000
-const SCAN_MS = 60_000
-const KEPT_DECISIONS = 20
 const CONVERSATION_READ = 200
 const BEIJING = 8 * 3_600_000
 

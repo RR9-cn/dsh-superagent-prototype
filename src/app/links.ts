@@ -20,9 +20,13 @@ export function repliedTo(
   const parent = sources.repliesTo(trigger)
   return parent === undefined ? undefined : store.triggers.get(parent)
 }
-/** Keep original UTF-16 coordinates. Attachments are references, never inline payloads. */
-export function candidateCard(m: NormalizedMessage, text: string, limit = 400) {
+/** Preserve normalized observations, including unknown speakers, across compact and expanded reads. */
+export function messageFacts(m: NormalizedMessage) {
   return {
+    addressed: m.addressed,
+    firstOperatorInput: m.firstOperatorInput,
+    historical: m.historical,
+    issues: m.issues,
     sender: m.sender,
     self: m.self,
     role: m.role,
@@ -33,6 +37,13 @@ export function candidateCard(m: NormalizedMessage, text: string, limit = 400) {
     replyTo: m.replyTo,
     partial: m.partial,
     attributionUncertain: m.attributionUncertain,
+  }
+}
+
+/** Keep original UTF-16 coordinates. Attachments are references, never inline payloads. */
+export function candidateCard(m: NormalizedMessage, text: string, limit = 400) {
+  return {
+    ...messageFacts(m),
     parts: m.parts.map((p) => (p.type === 'text' ? { type: p.type } : { type: p.type, ref: p.ref, name: p.name })),
     text: text.slice(0, limit),
     length: text.length,

@@ -797,16 +797,13 @@ describe('Codex delegation evidence', () => {
     return { journal, sender, receiver, add, start, line, index, auth, home }
   }
 
-  it('replays mobile research through both adapters, then records a topic change without waiting for turn completion', async () => {
+  it('collects Codex and DingTalk messages before turn completion without deciding matter attribution', async () => {
     const f = nativeFixture(true)
     try {
       const ding = new DingTalkCollection(f.journal, { cli: 'fake', profile }, vi.fn(), new AbortController().signal, () => true)
       const { codex, service } = f.start(true, false, ding)
       const source = f.add(uid(611), f.sender)
       let time = now
-      const mobile = '移动端 Mate'
-      const assessment = '统一事项评估'
-      // Script only the model output. Both ingestion paths, candidate recall, storage and views run unchanged.
       const consumer = new MessageAssessmentConsumer(f.journal.store, service, () => false, () => time)
       await codex.pull(time)
       await consumer.tick()
@@ -821,7 +818,6 @@ describe('Codex delegation evidence', () => {
         await codex.pull(time)
         await drain()
       }
-      const memory = new MatterMemory(f.journal.store)
       f.journal.put('dingtalk', ding.account, { id: key('direct', 'msg'), group: 'direct', kind: 'message', at: time,
         text: '我来验证桌面组件', direction: 'out', detail: { message: 'msg', sender: 'me', direct: true } })
       await drain()

@@ -2,6 +2,8 @@
 
 Open **Superagent** in the DeepSeek Harness Web sidebar to supervise the agent. The panel prioritizes work that needs a person, then system health and history. This document builds on [000 Philosophy](000-philosophy.md) through [004 Prompts](004-prompts.md).
 
+Messages separates fragment attribution from the receiving Worker’s decision. Retry targets one failed fragment. Matter details distinguish pending work, reasons, retries and execution receipts. Completed work remains in history without a notification.
+
 ## Three questions
 
 Opening the panel answers three questions, in this order:

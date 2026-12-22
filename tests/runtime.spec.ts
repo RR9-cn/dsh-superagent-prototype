@@ -1,13 +1,13 @@
+import {drive} from './worker-driver.ts'
 import { MainInbox } from '../src/app/main-inbox.ts'
 import { DeliveryCommands } from '../src/app/delivery-commands.ts'
-import { enqueueFact } from '../src/core/matter-decisions.ts'
 import { receiveDingTalk } from '../src/sources/dingtalk.ts'
 import { settingsPolicy } from '../src/policy.ts'
-import * as codexHistory from '../src/executor/codex-history.ts'
 import { CollectionStore } from '../src/app/collection/store.ts'
 import { ReviewAgent } from '../src/app/review-agent.ts'
+import { ObsidianMemory, OrchestrationLesson } from '../src/app/obsidian-memory.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
-import { attribution, workChats } from '../src/app/work-keys.ts'
+import { workChats } from '../src/app/work-keys.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
@@ -17,8 +17,6 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry } from './fixtures/host.ts'
-import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
@@ -39,7 +37,6 @@ import type { DingTalkMessage } from '../src/sources/dingtalk.ts'
 import { DingTalkListener } from '../src/sources/dingtalk-listener.ts'
 import { Collection } from '../src/app/collection/index.ts'
 import * as codexThreadLog from '../src/executor/codex-thread-log.ts'
-import { codexTicket } from '../src/executor/codex-executor.ts'
 import { CodexConnection } from '../src/app/codex-connection.ts'
 
 let runtime: Runtime
@@ -79,8 +76,6 @@ const runTool = async (sessionId: string, name: string, args: unknown) => {
   return output as Record<string, unknown>
 }
 let services: Record<string, unknown>
-/** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
-let jobs: ReturnType<typeof jobRegistry>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
 let answers: Record<string, string | Error>
 /** Stand-in CLIs on disk, since setup finds executables before it runs them: the agent's, the merge account's and the Feishu bot's. */
@@ -187,8 +182,7 @@ beforeEach(async () => {
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
     inspect: vi.fn(async () => ({ events: [] })),
   }
-  jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite'), undefined, true); seed(store); store.close()
@@ -533,40 +527,17 @@ it('shows the settings history when one revision holds values its Source kind no
   expect(history.items[2]).toMatchObject({ revision: revision - 2 })
 })
 
-it('ends the main Session\'s prompt with its Policy section, each rule on one line, and says orchestrator_eval holds no rules', async () => {
-  const settings = runtime.store.settings()
-  const rules = settings.policy.rules.map(rule => rule.id === 'copy'
-    ? { ...rule, name: 'Copy\nfixes', instruction: 'Fix typos.\n- Keep the tone.\n\n## Not a heading' } : rule)
-  await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
-  const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = prompt.slice(prompt.indexOf('## Policy'))
-  // Nothing follows the section, whose lines after its head are exactly the enabled rules.
-  expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
-    .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
-  expect(prompt).not.toMatch(/orchestrator_|Execution environment|## replies|## subscriptions/)
-  expect(tools.get(runtime.masterId)!.has('orchestrator_eval')).toBe(false)
-})
-
-it('keeps the Policy the main Session judges by in its prompt, after admission and the rest, as the latest save left it', async () => {
+it('keeps execution admission out of Main after rule changes while policy versions still change', async () => {
   const prompt = () => (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = () => { const text = prompt(), at = text.indexOf('## Policy'); return text.slice(at, text.indexOf('\n\n', at)) }
-  const settings = runtime.store.settings()
-  const line = (rule: { id: string; name: string; instruction: string }) => `- ${rule.name} (${rule.id}): ${rule.instruction}`
-  expect(prompt().indexOf('## Policy')).toBeGreaterThan(prompt().indexOf('Assess proactive candidates yourself'))
-  expect(policy().split('\n').filter(item => item.startsWith('- '))).toEqual(settings.policy.rules.filter(rule => rule.enabled).map(line))
-  expect(policy()).toContain(`Policy version ${policyVersion(settings)}; accept mode ${settings.eval.mode}.`)
-  // The rules govern proactive candidates only; read beside an explicit request, they must not be taken to refuse it.
-  expect(policy()).toContain('Host authorization always applies.')
-  // A save changes it from the next request: one rule disabled, the other's instruction changed.
-  const rules = settings.policy.rules.map(rule => rule.id === 'copy' ? { ...rule, instruction: `${rule.instruction} Keep it short.` } : { ...rule, enabled: false })
-  await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
-  const saved = runtime.store.settings()
-  expect(policy()).toContain(`Policy version ${policyVersion(saved)}`)
-  expect(policy().split('\n').filter(item => item.startsWith('- '))).toEqual(rules.filter(rule => rule.enabled).map(line))
-  // With no rule enabled, a proactive candidate can only be ignored.
-  await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
-  expect(policy()).toContain('No proactive rule is enabled.')
-  expect(policy()).toContain('Host authorization always applies.')
+  const initial = prompt()
+  expect(initial).not.toMatch(/## Policy|accept mode|Copy fixes|Visual fixes|orchestrator_|Execution environment|## replies|## subscriptions/)
+  for (const enabled of [true, false]) {
+    const settings = runtime.store.settings()
+    const rules = settings.policy.rules.map(rule => ({ ...rule, enabled, instruction: 'Legacy execution guidance' }))
+    await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
+    expect(policyVersion(runtime.store.settings())).not.toBe(policyVersion(settings))
+    expect(prompt()).toBe(initial)
+  }
 })
 
 const from = '2026-11-21T01:00:00.000Z'
@@ -695,22 +666,23 @@ it.each(['standalone','supply','continue'])('opens authenticated work on a verif
   time.mockReturnValue(Date.now()+16000)
   const pending=consumer.tick()
   await vi.waitFor(()=>expect(deliveries.mock.calls.some(([d])=>d.sessionId===runtime.masterId && d.mode==='queue')).toBe(true))
-  const invoke=(name:string,args:object)=>tools.get(runtime.masterId)!.get(name)!.execute(args,
-    {agent:agents.get(runtime.masterId),signal:new AbortController().signal})
+  const invoke=(name:string,args:object)=>drive(runtime['inbox'],name,args)
   const {policy,result:{items:[event]}}=await invoke('changes_list',{}) as any
   expect(await invoke('targets_list',{})).toMatchObject({result:{items:[{targetRef:workspace}]}})
   const create={op:'create',local:'one',title:'排查资料'}
-  const prior=existing ? (await invoke('work_commit',{commandId:'prior',expected:{policy},reason:'已有目标',changes:[create]}) as any).result : undefined
+  const prior=existing ? (await invoke('route_commit',{commandId:'prior',expected:{policy},reason:'已有目标',changes:[create]}) as any).result : undefined
   const matter=existing ? prior.locals.one : 'one'
   const open={commandId:'test',expected:{policy,events:{[event.id]:event.version},matters:prior?.revisions},reason:'独立请求',
     changes:[...(existing ? [] : [create]),{op:'attach',event:event.id,matter},
       {op:'open',matter,evidence:[{event:event.id}],targetRef:workspace,goal:'核对缺项',doneWhen:['列出缺项']}]}
   if(!existing) {
     const elevated={...open,commandId:'invalid-scope',changes:open.changes.map(a=>a.op==='open'?{...a,scope:'standard'}:a)}
-    await expect(async()=>invoke('work_commit',elevated)).rejects.toThrow('scope')
+    const session=String(runtime.store.db.prepare('SELECT session FROM matter_worker LIMIT 1').get()?.session)
+    const schema=runtime['inbox'].tools(session).find(t=>t.name==='matter_commit')!.schema
+    expect(()=>schema.parse({...elevated,request:'x',changes:elevated.changes.slice(-1)})).toThrow('scope')
     expect(runtime.store.tickets.list()).toHaveLength(0)
   }
-  const result=await invoke('work_commit',open)
+  const result=await invoke('route_commit',open)
   expect(result).toMatchObject({result:{state:'applied'}})
   await pending
   await runtime.idle()
@@ -741,7 +713,7 @@ it.each(['standalone','supply','continue'])('opens authenticated work on a verif
   const command={commandId:'follow',expected:{policy,events:{[evidence.id]:evidence.version},matters:{[matter]:link.revision}},
     reason:'原单等待的样本已提供',changes:[{op:'attach',matter,event:evidence.id},
       {op,matter,evidence:[{event:evidence.id}],ticket:t.id,assignment:assignment.id}]}
-  const receipt=await invoke('work_commit',command)
+  const receipt=await invoke('route_commit',command)
   expect(receipt).toMatchObject({result:{state:'applied'}})
   expect(runtime.store.tickets.list()).toHaveLength(1)
   expect(runtime.store.db.prepare('SELECT kind FROM matter_decision ORDER BY rowid').all()).toEqual([{kind:'open'},{kind:op==='continue'?'resume':'supply'}])
@@ -830,42 +802,40 @@ describe('DingTalk with direct Codex execution', () => {
     expect(runtime['reviewAgent']['submissions'].size).toBe(0)
   })
 
-  it.each(['acceptance'] as const)(
-    'shares explicit inferoute quota fallback across isolated reviews starting with %s', async kind => {
-      await startDirect({ dingTalkIsolatedRouting: true })
-      const flag = join(directory, 'review-account-fallback')
-      writeFileSync(flag, 'inferoute-timeout-or-quota')
-      const review = runtime['reviewAgent']
-      const selected: unknown[] = []
-      const primary = { provider: 'inferoute', model: 'deepseek-v4-pro' }
-      const fallback = { provider: 'deepseek-account', model: 'deepseek-flash' }
-      deliveries.mockImplementation(({ sessionId }) => {
-        if (!sessionId.startsWith('review-')) return
-        const agent = agents.get(sessionId)!
-        const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
-        const selection = session.snapshotEvents().find(e => e.type === 'model/selection')?.data
-        selected.push(selection)
-        queueMicrotask(() => {
-          agent.inbox.nextTurn.length = 0
-          session.append('turn/start', { turn: 1 })
-          if (selected.length === 2 || selected.length === 3) {
-            review['submissions'].get(sessionId)!('ok')
-            session.append('turn/end', { turn: 1, reason: { kind: 'stop' } })
-          } else {
-            session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } })
-          }
-          agent.status = 'idle'
-        })
+  it('shares explicit inferoute quota fallback across isolated acceptance reviews', async () => {
+    await startDirect({ dingTalkIsolatedRouting: true })
+    const flag = join(directory, 'review-account-fallback')
+    writeFileSync(flag, 'inferoute-timeout-or-quota')
+    const review = runtime['reviewAgent']
+    const selected: unknown[] = []
+    const primary = { provider: 'inferoute', model: 'deepseek-v4-pro' }
+    const fallback = { provider: 'deepseek-account', model: 'deepseek-flash' }
+    deliveries.mockImplementation(({ sessionId }) => {
+      if (!sessionId.startsWith('review-')) return
+      const agent = agents.get(sessionId)!
+      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
+      const selection = session.snapshotEvents().find(e => e.type === 'model/selection')?.data
+      selected.push(selection)
+      queueMicrotask(() => {
+        agent.inbox.nextTurn.length = 0
+        session.append('turn/start', { turn: 1 })
+        if (selected.length === 2 || selected.length === 3) {
+          review['submissions'].get(sessionId)!('ok')
+          session.append('turn/end', { turn: 1, reason: { kind: 'stop' } })
+        } else {
+          session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } })
+        }
+        agent.status = 'idle'
       })
-      const run = (stage: typeof kind) => review['decide'](stage, primary, {}, 'test', result => result)
-      await expect(run(kind)).resolves.toBe('ok')
-      await expect(run(kind)).resolves.toBe('ok')
-      expect(selected).toEqual([primary, fallback, fallback])
-      writeFileSync(flag, 'inferoute-timeout')
-      await expect(run(kind)).rejects.toThrow(/QUOTA/)
-      expect(selected).toEqual([primary, fallback, fallback, primary])
-    },
-  )
+    })
+    const run = () => review['decide']('acceptance', primary, {}, 'test', result => result)
+    await expect(run()).resolves.toBe('ok')
+    await expect(run()).resolves.toBe('ok')
+    expect(selected).toEqual([primary, fallback, fallback])
+    writeFileSync(flag, 'inferoute-timeout')
+    await expect(run()).rejects.toThrow(/QUOTA/)
+    expect(selected).toEqual([primary, fallback, fallback, primary])
+  })
 
   it.each(['enabled', 'timeout-only', 'other-provider', 'rate-limit', 'default-inferoute', 'default-other'])('limits quota fallback to authorized inferoute assessments (%s)', async mode => {
     await startDirect({ dingTalkIsolatedRouting: true })
@@ -928,9 +898,11 @@ describe('DingTalk with direct Codex execution', () => {
     writeFileSync(join(vault, '.superagent-memory-v1'), 'SuperAgent Memory v1\n')
     const workspace = await startDirect({ memoryVaultPath: vault })
     const ticketId = await acceptDirect(workspace)
-    const lesson = { stages: ['verification'], trigger: '恢复与修复', conditions: ['同时要求两个结果'],
-      action: '分别收集恢复与修复的证据', verify: '两份证据均匹配当前输入' }
-    const remember = async () => runtime['experience']!.remember(ticketId,lesson as Parameters<NonNullable<typeof runtime['experience']>['remember']>[1])
+    expect(runtime.health['obsidian-memory']?.state).toBe('ready')
+    const memory = new ObsidianMemory(vault, runtime.store)
+    const lesson = OrchestrationLesson.parse({ stages: ['verification'], trigger: '恢复与修复', conditions: ['同时要求两个结果'],
+      action: '分别收集恢复与修复的证据', verify: '两份证据均匹配当前输入' })
+    const remember = async () => memory.remember(ticketId, lesson)
     await expect(remember()).rejects.toThrow('completed ticket')
 
     runtime.engine.report(ticketId, { state: 'ready', summary: '已定位具体缺项，见工单记录 evidence-01' })
@@ -941,9 +913,9 @@ describe('DingTalk with direct Codex execution', () => {
     expect(await remember()).toMatchObject({ created: true })
     expect(await remember()).toMatchObject({ created: false })
     expect(readdirSync(join(vault, 'long-term/entries'))).toHaveLength(1)
-    expect(await runtime['experience']!.recall('verification','恢复与修复'))
+    expect(await memory.recall('verification','恢复与修复'))
       .toMatchObject({ entries: [{ action: lesson.action, evidence: `ticket/${ticketId}` }] })
-    expect(await runtime['experience']!.recall('routing','恢复与修复'))
+    expect(await memory.recall('routing','恢复与修复'))
       .toEqual({ entries: [] })
 
     const projectDir = join(vault, 'long-term/projects')
@@ -957,12 +929,11 @@ describe('DingTalk with direct Codex execution', () => {
         `keywords: [${alias}]`, 'sources: [README.md]', '---', '', `# ${summary}`,
       ].join('\n'))
     }
-    const search = (stage: string, query: string) => runtime['experience']!.recall(stage as 'routing'|'verification'|'delegation',query)
-    expect(await search('routing', '请定位 storemate-merchant-entry-h5')).toMatchObject({
+    expect(await memory.recall('routing', '请定位 storemate-merchant-entry-h5')).toMatchObject({
       projects: [{ id: 'storemate-merchant-entry-h5', workspace: '/coding/storemate-merchant-entry-h5' }],
     })
-    expect(await search('delegation', '商户进件 H5')).toMatchObject({ projects: [{ id: 'storemate-merchant-entry-h5' }] })
-    expect(await search('verification', '商户进件 H5')).toEqual({ entries: [] })
+    expect(await memory.recall('delegation', '商户进件 H5')).toMatchObject({ projects: [{ id: 'storemate-merchant-entry-h5' }] })
+    expect(await memory.recall('verification', '商户进件 H5')).toEqual({ entries: [] })
   })
 
   it.each([
@@ -1215,7 +1186,7 @@ it('reconciles an accepted Codex input after a lost send receipt without a secon
   await runtime['collection'].assessment!.tick()
   const feed=await runTool(runtime.masterId,'changes_list',{}) as any
   for(const event of feed.result.items){
-    const result=await runTool(runtime.masterId,'work_commit',{commandId:event.id,reason:'已核对执行状态',expected:{policy:feed.policy,events:{[event.id]:event.version}},changes:[{op:'ignore',event:event.id}]})
+    const result=await runTool(runtime.masterId,'route_commit',{commandId:event.id,reason:'已核对执行状态',expected:{policy:feed.policy,events:{[event.id]:event.version}},changes:[{op:'ignore',event:event.id}]})
     expect(result).toMatchObject({result:{state:'applied'}})
   }
   const queued=runtime.engine.note(id,'补充一个测试样本')
@@ -1245,7 +1216,7 @@ describe('native Main delegation', () => {
   const request = '排查一下商户端的日志报错吧，看着报了很久了'
   const prompt = () => ({role:'user',id:crypto.randomUUID(),source:{kind:'user',rpcId:crypto.randomUUID(),clientTimeZone:'Asia/Shanghai'},
     content:[{type:'text',text:request}]})
-  const invoke = (name:string,args:object={}) => runTool(runtime.masterId,name,args) as Promise<any>
+  const invoke = (name:string,args:object={}) => drive(runtime['inbox'],name,args)
   function enter(message=prompt(), live=true, time?:number) {
     const agent=agents.get(runtime.masterId)!, ctx=runtime["ctx"]
     const event=(type:string,data:unknown)=>ctx.emit('session/event',agent.session as never,{type,data,time:time??Date.now(),surfaceOp:'append'} as never)
@@ -1257,6 +1228,29 @@ describe('native Main delegation', () => {
     event('user/message',{...prompt(),source:{kind:'time-context',form:'snapshot'}})
     return message
   }
+  it('keeps a synchronous queue-to-steer move exactly once without reviving a cancelled or edited message', async()=>{
+    await (await restart()).ready
+    await invoke('changes_list')
+    const inbox=runtime['inbox']
+    const count=()=>runtime.store.db.prepare('select count(*) n from main_message').get()!.n
+    const moved=prompt()
+    inbox.inserted(moved)
+    inbox.discarded(moved.id)
+    enter(moved)
+    await Promise.resolve()
+    expect(count()).toBe(1)
+    enter(moved)
+    const dropped=prompt()
+    inbox.inserted(dropped)
+    inbox.discarded(dropped.id)
+    await Promise.resolve()
+    enter(dropped)
+    const edited=prompt()
+    inbox.inserted(edited)
+    inbox.discarded(edited.id)
+    enter({...edited,content:[{type:'text',text:'different'}]})
+    expect(count()).toBe(1)
+  })
   async function latest(ref?:string){
     const {policy,result}=await invoke('messages_search')
     const event=ref??result.items.find((r:any)=>r.source==='superagent')?.id
@@ -1267,7 +1261,7 @@ describe('native Main delegation', () => {
     expect(runtime.store.settings().executor.autonomy).toBeUndefined()
     const {policy}=await invoke('changes_list')
     const create={op:'create',local:'task',title:'商户端异常告警'}
-    const prior=existing ? (await invoke('work_commit',{commandId:'plan',expected:{policy},reason:'已有告警',
+    const prior=existing ? (await invoke('route_commit',{commandId:'plan',expected:{policy},reason:'已有告警',
       changes:[create,{op:'update',matter:'task',action:'act'}]})).result : undefined
     if(prior) {
       expect(prior.execution).toBe('no_execution_started')
@@ -1286,7 +1280,7 @@ describe('native Main delegation', () => {
   it('uses all and only the fragments assigned to the target matter',async()=>{
     const c=await plan(await startDirect({},'调查完毕',true))
     const [attach,open]=c.changes
-    const result=(await invoke('work_commit',{...c,changes:[
+    const result=(await invoke('route_commit',{...c,changes:[
       {op:'create',local:'other',title:'独立工作'},
       {...attach,end:3},{...attach,start:3,end:5,matter:'other'},{...attach,start:5},open,
     ]})).result
@@ -1307,7 +1301,7 @@ describe('native Main delegation', () => {
     vi.spyOn(runtime['collection'],'codexBusinessTurns').mockResolvedValue([
       {id:'turn-0',by:'dsh',status:'completed',startedAt:end-1000,endedAt:end,text:'前次工作',items:[]}])
     const owns=vi.spyOn(runtime['collection'].assessment!,'ownsTurn').mockResolvedValue(allowed)
-    const {result}=await invoke('work_commit',{...c,changes:[c.changes[0],{...c.changes[1],targetRef:DIRECT_THREAD}]})
+    const {result}=await invoke('route_commit',{...c,changes:[c.changes[0],{...c.changes[1],targetRef:DIRECT_THREAD}]})
     expect(owns).toHaveBeenCalledWith(DIRECT_THREAD,'turn-0',matter)
     expect(result).toMatchObject({state:allowed?'applied':'rejected'})
     await runtime.idle()
@@ -1316,14 +1310,14 @@ describe('native Main delegation', () => {
   })
   async function editWork(commandId:string,matter:string,changes:object[]){
     const {result:r,policy}=await latest()
-    return (await invoke('work_commit',{commandId,reason:'已核对进展',expected:{policy,
+    return (await invoke('route_commit',{commandId,reason:'已核对进展',expected:{policy,
       events:{[r.event]:r.version},matters:{[matter]:r.recentMatters.find((m:any)=>m.id===matter).revision}},
       changes:changes.map(op=>({matter,...op}))})).result
   }
   it('closes a replacement plan after acceptance while retaining stopped history',async()=>{
     const c=await plan(await startDirect({},'已核对样本',true))
     const second={...c.changes[1],goal:'整理影响范围'}
-    expect((await invoke('work_commit',{...c,changes:[...c.changes,second]})).result.state).toBe('applied')
+    expect((await invoke('route_commit',{...c,changes:[...c.changes,second]})).result.state).toBe('applied')
     await runtime.idle()
     const ts=runtime.store.tickets.list()
     const old=ts.find(t=>t.title!==second.goal)!, current=ts.find(t=>t.title===second.goal)!, matter=old.matterId!
@@ -1336,7 +1330,7 @@ describe('native Main delegation', () => {
   it('holds a local note behind the unsent batch and cancels both on stop',async()=>{
     const c=await plan(await startDirect({},undefined,true))
     const schedule=vi.spyOn(runtime['executor'],'start').mockImplementation(()=>{})
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     const t=runtime.store.tickets.list()[0]!
     const rows=()=>runtime.store.db.prepare('SELECT state,batch FROM matter_dispatch ORDER BY rowid').all()
     const original=rows()[0]
@@ -1351,7 +1345,7 @@ describe('native Main delegation', () => {
     const calls=join(directory,'codex-direct-calls.jsonl')
     if(state==='unknown') writeFileSync(calls+'.unknown','')
     const c=await plan(await startDirect({},undefined,true))
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     await runtime.idle()
     const t=runtime.store.tickets.list()[0]!,matter=t.matterId!
     const rows=()=>runtime.store.db.prepare('SELECT kind,state,reason FROM matter_dispatch ORDER BY rowid').all()
@@ -1388,11 +1382,14 @@ describe('native Main delegation', () => {
     expect(inspected.dispatch.level).toBe('direct')
     time.mockReturnValue(Date.now()+300000)
     const schedule=vi.spyOn(runtime['executor'],'start').mockImplementation(()=>{})
-    const {result}=await invoke('work_commit',command)
+    const {result}=await invoke('route_commit',command)
     schedule.mockRestore()
     expect(result).toMatchObject({state:'applied',operations:[{state:'accepted'}]})
-    expect((await invoke('work_commit',command)).result).toEqual(result)
-    expect((await invoke('work_commit',{...command,commandId:'duplicate'})).result.state).toBe('rejected')
+    const attempt=runtime.store.db.prepare('SELECT request,session,notice FROM worker_delivery WHERE decision=?').get(result.decisionId)!
+    const worker=runtime['inbox'].tools(String(attempt.session)).find(t=>t.name==='matter_commit')!
+    const again=await worker.execute({...command,expected:JSON.parse(String(attempt.notice)).expected,request:attempt.request,changes:[{...target,matter:runtime.store.tickets.list()[0]!.matterId}]},new AbortController().signal)
+    expect(again).toEqual({...result,locals:{}})
+    expect((await invoke('route_commit',{...command,commandId:'duplicate'})).result.state).toBe('rejected')
     const t=runtime.store.tickets.list()[0]!
     expect(t.mandate).toMatchObject({basis:{via:'scope'},scope:goal,grant:{workspace}})
     expect(currentStep(runtime.store,t.id)).toBeFalsy()
@@ -1418,7 +1415,7 @@ describe('native Main delegation', () => {
     expect(receipt).toMatchObject({state:'completed',turn:'turn-0',matter:t.matterId,reportEvidence:{report:t.id},
       assignment:returned.assignments.at(-1)!.id,
       expected:{policy:command.expected.policy,events:{[event]:current.version},matters:{[t.matterId!]:receipt.revision}}})
-    expect((await invoke('work_commit',{commandId:'qa-accept',expected:receipt.expected,reason:'验收本次交付',
+    expect((await invoke('route_commit',{commandId:'qa-accept',expected:receipt.expected,reason:'验收本次交付',
       changes:[{op:'accept',ticket:t.id,matter:t.matterId,assignment:receipt.assignment}]})).result.state).toBe('applied')
     // A completed ticket can no longer execute under the new settings, but remains readable.
     configure(workspace,'remind')
@@ -1433,7 +1430,7 @@ describe('native Main delegation', () => {
   it('keeps a user constraint in the goal without a second dispatch channel',async()=>{
     const goal='核对现状，只给结论，不修改项目'
     const c=await plan(await startDirect({},'已核对',true),true,goal)
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     await runtime.idle()
     const sent=JSON.parse(readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8'))
     expect(sent.name).toBe('start_codex_thread')
@@ -1444,7 +1441,7 @@ describe('native Main delegation', () => {
     const c=await plan(workspace)
     for(const selected of ['read','develop']){
       const changes=[c.changes[0],{...c.changes[1],actions:[selected]}]
-      await expect(async()=>invoke('work_commit',{...c,changes})).rejects.toThrow('actions')
+      await expect(async()=>invoke('route_commit',{...c,changes})).rejects.toThrow('actions')
     }
     expect(runtime.store.tickets.list()).toHaveLength(0)
     expect(existsSync(join(directory,'codex-direct-calls.jsonl'))).toBe(false)
@@ -1453,7 +1450,7 @@ describe('native Main delegation', () => {
     const time=vi.spyOn(Date,'now').mockReturnValue(Date.now())
     const workspace=await startDirect({},'未授权',true)
     const schedule=vi.spyOn(runtime['executor'],'start').mockImplementation(()=>{})
-    const {result}=await invoke('work_commit',await plan(workspace,false))
+    const {result}=await invoke('route_commit',await plan(workspace,false))
     expect(result.state).toBe('applied')
     const t=runtime.store.tickets.list()[0]!
     if(kind==='restricted') await runtime.settings.save('executor',{
@@ -1486,7 +1483,7 @@ describe('native Main delegation', () => {
     const workspace=await startDirect({},'已核对样本',true)
     const c=await plan(workspace)
     const second={...c.changes[1],goal:'整理影响范围'}
-    const {result}=await invoke('work_commit',{...c,changes:[...c.changes,second]})
+    const {result}=await invoke('route_commit',{...c,changes:[...c.changes,second]})
     expect(result).toMatchObject({state:'applied'})
     expect(result.operations).toHaveLength(2)
     expect(new Set(runtime.store.tickets.list().map(t=>t.matterId)).size).toBe(1)
@@ -1495,8 +1492,9 @@ describe('native Main delegation', () => {
   it.each(['answer','retry'])('delivers an explicit owner %s to the same Codex thread',async op=>{
     const final=op==='answer'?'需补充信息。\nDSH_QUESTION {"requiresApproval":false,"question":"哪个环境？"}':''
     const workspace=await startDirect({},final,true)
-    const {result}=await invoke('work_commit',await plan(workspace))
+    const {result}=await invoke('route_commit',await plan(workspace))
     expect(result.state).toBe('applied')
+    await runtime.idle()
     const t=runtime.store.tickets.list()[0]!
     if(op==='answer'){
       expect(t.attention?.question).toBe('哪个环境？')
@@ -1515,7 +1513,7 @@ describe('native Main delegation', () => {
   })
   it.each(['note','supply','continue'])('resumes the delegated ticket through %s without Mate',async op=>{
     const workspace=await startDirect({},'等待样本。\nDSH_WAITING {"for":"提供方","what":"样本"}',true)
-    const {result}=await invoke('work_commit',await plan(workspace))
+    const {result}=await invoke('route_commit',await plan(workspace))
     expect(result.state).toBe('applied')
     await runtime.idle()
     const t=runtime.store.tickets.list()[0]!
@@ -1525,7 +1523,7 @@ describe('native Main delegation', () => {
       enter({...prompt(),content:[{type:'text',text:'补充样本 A'}]})
       const {result:r,policy}=await latest()
       const matter=t.matterId!
-      const {result:next}=await invoke('work_commit',{commandId:'more',reason:'补证',expected:{policy,
+      const {result:next}=await invoke('route_commit',{commandId:'more',reason:'补证',expected:{policy,
         events:{[r.event]:r.version},matters:{[matter]:r.recentMatters.find((m:any)=>m.id===matter).revision}},
         changes:[{op:'attach',matter,event:r.event},{op,evidence:[{event:r.event}],matter,ticket:t.id,assignment:t.assignments.at(-1)!.id}]})
       expect(next).toMatchObject({state:'applied'})
@@ -1538,6 +1536,21 @@ describe('native Main delegation', () => {
     expect(JSON.parse(calls[1]!).name).toBe('send_to_codex_thread')
     expect(JSON.parse(calls[1]!).prompt).toContain('补充样本 A')
   })
+  it('rotates obsolete Main history once and recovers an interrupted native turn as pending evidence',async()=>{
+    const c=await plan(await startDirect({},'已核对',true))
+    const old=runtime.masterId
+    const original=(await latest()).result
+    runtime.store.set(KV.runtime.routingContext,'obsolete')
+    await (await restart(runtime.machine,null)).ready
+    const fresh=runtime.masterId
+    expect(fresh).not.toBe(old)
+    expect((await invoke('changes_list')).result.items).toContainEqual(expect.objectContaining({id:original.event}))
+    expect((await invoke('messages_search')).result.items).toContainEqual(expect.objectContaining({id:original.event,currentTurn:false}))
+    expect((await invoke('route_commit',c)).result.state).toBe('rejected')
+    await (await restart(runtime.machine,null)).ready
+    expect(runtime.masterId).toBe(fresh)
+    expect(runtime.store.tickets.list()).toHaveLength(0)
+  })
   it('recovers a verified request across turns and restart without treating history as a new command',async()=>{
     const c=await plan(await startDirect({},'已核对',true))
     const original=(await latest()).result
@@ -1548,16 +1561,16 @@ describe('native Main delegation', () => {
     expect(history.items).toContainEqual(expect.objectContaining({id:original.event}))
     const recalled=(await latest(original.event)).result
     expect(recalled).toMatchObject({version:original.version,request})
-    expect((await invoke('work_commit',{...c,commandId:'tampered',expected:{...c.expected,events:{[original.event]:'fake'}}})).result.state).toBe('rejected')
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',{...c,commandId:'tampered',expected:{...c.expected,events:{[original.event]:'fake'}}})).result.state).toBe('rejected')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     await runtime.idle()
     expect(runtime.store.tickets.list()).toHaveLength(1)
-    expect((await invoke('work_commit',{...c,commandId:'again'})).result.state).toBe('rejected')
+    expect((await invoke('route_commit',{...c,commandId:'again'})).result.state).toBe('rejected')
     expect(readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8').trim().split('\n')).toHaveLength(1)
   })
   it('does not let a new message widen an answer or approve an operation',async()=>{
     const c=await plan(await startDirect({},'需确认。\nDSH_QUESTION {"requiresApproval":true,"question":"允许修改？"}',true))
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     await runtime.idle()
     const t=runtime.store.tickets.list()[0]!
     enter({...prompt(),content:[{type:'text',text:'直接修并发布'}]})
@@ -1567,9 +1580,9 @@ describe('native Main delegation', () => {
     expect(runtime.store.tickets.get(t.id)?.brief).toEqual(t.brief)
     expect(readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8').trim().split('\n')).toHaveLength(1)
   })
-  it('lets Main reject a result and prevents accepting the rejected report again',async()=>{
+  it('lets the matter Worker reject a result and prevents accepting the rejected report again',async()=>{
     const c=await plan(await startDirect({},'缺少验收用例',true))
-    expect((await invoke('work_commit',c)).result.state).toBe('applied')
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
     await runtime.idle()
     const t=runtime.store.tickets.list()[0]!,matter=t.matterId!
     const op={ticket:t.id,assignment:t.assignments.at(-1)!.id}
@@ -1577,11 +1590,11 @@ describe('native Main delegation', () => {
     expect(await editWork('stale',matter,[{...op,op:'accept'}])).toMatchObject({state:'rejected'})
     expect(runtime.store.tickets.get(t.id)?.ended).toBeFalsy()
   })
-  it('lets Main accept a completed deliverable without a second model',async()=>{
+  it('lets the matter Worker accept a completed deliverable without a second model',async()=>{
     const workspace=await startDirect({},'分析结论与依据',true)
     const c=await plan(workspace)
     const independent=vi.spyOn(runtime['reviewAgent'],'reviewAcceptance')
-    const {result}=await invoke('work_commit',c)
+    const {result}=await invoke('route_commit',c)
     expect(result.state).toBe('applied')
     await runtime.idle()
     const t=runtime.store.tickets.list()[0]!, matter=t.matterId!
@@ -1592,7 +1605,7 @@ describe('native Main delegation', () => {
     }])
     expect((await invoke('operations_get',{id:result.operations[0].operation})).result).toMatchObject({
       doneWhen:['给出原因和证据'],evidence:{turn:'turn-0',latest:true,checks:[{command:'npm test',output:'passed'}]}})
-    const {result:accepted}=await invoke('work_commit',{commandId:'accept',reason:'已核对报告与依据',
+    const {result:accepted}=await invoke('route_commit',{commandId:'accept',reason:'已核对报告与依据',
       expected:{policy,matters:{[matter]:r.recentMatters.find((m:any)=>m.id===matter).revision}},
       changes:[{op:'accept',matter,ticket:t.id,assignment:t.assignments.at(-1)!.id}]})
     expect(accepted).toMatchObject({state:'applied'})
@@ -1600,13 +1613,42 @@ describe('native Main delegation', () => {
     expect(independent).not.toHaveBeenCalled()
     expect(runtime.store.db.prepare('SELECT * FROM main_review').all()).toHaveLength(0)
   })
+  it('verifies a later operator result separately from the original dispatch',async()=>{
+    const accessFor=Collection.prototype.assessmentAccess
+    vi.spyOn(Collection.prototype,'assessmentAccess').mockImplementation(async function(this:Collection,source){
+      return source==='codex'?{source,connection:'local',generation:'a',principal:'me',waterline:1000}:accessFor.call(this,source)
+    })
+    const c=await plan(await startDirect({},'等待样本。\nDSH_WAITING {"for":"提供方","what":"样本"}',true))
+    expect((await invoke('route_commit',c)).result.state).toBe('applied')
+    await runtime.idle()
+    const ticket=runtime.store.tickets.list()[0]!,matter=ticket.matterId!
+    const end=Date.now()
+    vi.spyOn(runtime['collection'],'codexBusinessTurns').mockResolvedValue([
+      {id:'turn-0',by:'dsh',status:'completed',startedAt:end-100,endedAt:end-80,items:[]},
+      {id:'turn-1',by:'operator',status:'completed',revision:'v1',startedAt:end-70,endedAt:end,items:[],final:'报告及测试证据'}
+    ])
+    const action={op:'accept',ticket:ticket.id,assignment:ticket.assignments.at(-1)!.id,external:{thread:DIRECT_THREAD,turn:'turn-1',version:'v1'}}
+    expect((await editWork('unbound',matter,[action])).state).toBe('rejected')
+    const assessment=runtime['collection'].assessment!
+    const access=await runtime['collection'].assessmentAccess('codex')
+    expect(access).toBeTruthy()
+    const db=runtime.store.db
+    db.prepare("INSERT INTO assessment_input(id,source,scope,seq,ref,version,conversation,turn_id,added,status,due) VALUES('operator','codex',?,1000,'ref','v1',?,'turn-1',0,'done',0)").run(key('codex',access!.connection,access!.principal,access!.generation),DIRECT_THREAD)
+    db.prepare("INSERT INTO assessment_result VALUES('operator-result','operator','batch',0,'main-v5',?,1,NULL)").run(JSON.stringify({outcome:'existing',target:matter,start:0,end:8}))
+    expect(await assessment.ownsTurn(DIRECT_THREAD,'turn-1',matter)).toBe(true)
+    expect((await editWork('stale',matter,[{...action,external:{...action.external,version:'old'}}])).state).toBe('rejected')
+    const accepted=await editWork('verified',matter,[action])
+    expect(accepted,accepted.reason).toMatchObject({state:'applied'})
+    expect(db.prepare('SELECT turn FROM external_result').get()?.turn).toBe('turn-1')
+    expect(db.prepare('SELECT turn FROM matter_dispatch').get()?.turn).toBe('turn-0')
+  })
   it('rejects missing provider, changed original and untrusted inputs',async()=>{
     await (await restart()).ready
     const command=await plan('/test')
-    const result=(await invoke('work_commit',command)).result
+    const result=(await invoke('route_commit',command)).result
     expect(result).toMatchObject({state:'rejected',reason:expect.stringContaining('没有配置 Codex')})
     const changed={...command,commandId:'changed',changes:command.changes.map(a=>({...a,request:'其他'}))}
-    await expect(invoke('work_commit',changed)).rejects.toThrow('request')
+    await expect(invoke('route_commit',changed)).rejects.toThrow('request')
     const old=enter()
     enter(old)
     enter(prompt(),false)
@@ -1629,14 +1671,14 @@ describe('native Main delegation', () => {
   it('retains one ambiguous fragment across restart, then attaches the answer and original together',async()=>{
     await (await restart()).ready
     const {policy}=await invoke('changes_list')
-    const created=(await invoke('work_commit',{commandId:'two',expected:{policy},reason:'两件未决故障',changes:[
+    const created=(await invoke('route_commit',{commandId:'two',expected:{policy},reason:'两件未决故障',changes:[
       {op:'create',local:'a',title:'提交超时'},{op:'create',local:'b',title:'切片卡住'}]})).result
     enter({...prompt(),content:[{type:'text',text:'那个 Bug 修一下吧'}]})
     const {result:first}=await latest()
     expect(first.recentMatters.map((m:any)=>m.title)).toEqual(expect.arrayContaining(['提交超时','切片卡住']))
     const defer={commandId:'defer',expected:{policy,events:{[first.event]:first.version}},reason:'尚未区分',changes:[
       {op:'defer',event:first.event,missing:'提交超时还是切片卡住？'}]}
-    expect((await invoke('work_commit',defer)).result.state).toBe('applied')
+    expect((await invoke('route_commit',defer)).result.state).toBe('applied')
     await (await restart(runtime.machine,null)).ready
     enter({...prompt(),content:[{type:'text',text:'是提交接口那件'}]})
     const {result:answer}=await latest()
@@ -1647,21 +1689,21 @@ describe('native Main delegation', () => {
     const commit={commandId:'resolve',expected:{policy,events:{[original.event]:original.version,[answer.event]:answer.version},
       matters:{[matter]:context.items.find((m:any)=>m.id===matter).revision}},reason:'回答指明提交接口',
       changes:[original,answer].map(x=>({op:'attach',matter,event:x.event}))}
-    expect((await invoke('work_commit',commit)).result.state).toBe('applied')
+    expect((await invoke('route_commit',commit)).result.state).toBe('applied')
     expect((await invoke('matters_search',{event:answer.event})).result.unresolved).toHaveLength(0)
     expect(runtime.store.tickets.list()).toHaveLength(0)
   })
   it('revises a commitment from investigation to repair without project rules',async()=>{
     const workspace=await startDirect({},'已修复并通过回归',true)
     const {policy}=await invoke('changes_list'),commitment='修正返回值并验证'
-    const seed=(await invoke('work_commit',{commandId:'seed',expected:{policy},reason:'已核实缺陷',changes:[
+    const seed=(await invoke('route_commit',{commandId:'seed',expected:{policy},reason:'已核实缺陷',changes:[
       {op:'create',local:'x',title:commitment},{op:'update',matter:'x',commitments:[commitment]}]})).result
     const matter=seed.locals.x
     const action={matter,targetRef:workspace,evidence:[{commitment}],doneWhen:['返回正确数值']}
     const run=async(commandId:string,change:object)=>{
       const m=(await invoke('matters_search',{matter})).result.items[0]
       const c={commandId,reason:commitment,changes:[{matter,...change}],expected:{policy,matters:{[matter]:m.revision}}}
-      const {result}=await invoke('work_commit',c)
+      const {result}=await invoke('route_commit',c)
       expect(result,result.reason).toMatchObject({state:'applied'})
       await runtime.idle()
       if(result.operations.length)return (await invoke('operations_get',{id:result.operations[0].operation})).result
