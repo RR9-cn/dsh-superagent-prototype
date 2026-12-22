@@ -1,3 +1,4 @@
+import { delegationDigests } from '../../executor/codex-thread-log.ts'
 import { redactSecrets } from '../../infra/text.ts'
 import { foldCodexTurns, codexDiscoveryInput } from './codex-turns.ts'
 import { key } from '../../core/index.ts'
@@ -163,13 +164,63 @@ export class Collection {
     return !!ticket && !ticket.ended && ticket.executionTarget==='codex' && this.codexTicketAuthorized?.(ticket)===true &&
       !!this.journal.store.db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE ticket=? AND value ->> '$.workspace'=? AND value ->> '$.threadId'=?`).get(ticketId,workspace,threadId)
   }
+  // The start may have been journaled before the executor confirmed the dispatch.
+  // Only project a tool turn onto its current authorized ticket, never rewrite its origin.
+  private verifiedExecution(
+    ticket: string,
+    workspace: string,
+    thread: string,
+    turn: string,
+    native: import('../../executor/codex-thread-log.ts').ThreadTurn['delegations'],
+  ) {
+    if (!native?.length || !this.journal.store.matterMode) return false
+    const db = this.journal.store.db
+    const root = db
+      .prepare(
+        `SELECT d.id,d.receipt,b.value->>'$.current.prompt' prompt,b.value->>'$.current.creating' creating
+      FROM codex_ticket_binding b JOIN matter_dispatch d ON d.ticket=b.ticket
+      JOIN ticket t ON t.id=b.ticket AND d.assignment=t.value->>'$.assignments[#-1].id'
+      WHERE b.ticket=? AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=? AND d.turn=?
+      AND d.parent_dispatch IS NULL AND d.target->>'$.workspace'=? AND d.target->>'$.provider'='codex'
+      AND (d.target->>'$.threadId' IS NULL OR d.target->>'$.threadId'=b.value->>'$.threadId')
+      AND ((d.state='running' AND d.id=b.value->>'$.current.id' AND d.assignment=b.value->>'$.current.assignment')
+        OR (d.state='completed' AND b.value->>'$.current' IS NULL AND b.value->>'$.turnId'=d.turn))`,
+      )
+      .get(ticket, workspace, thread, turn, workspace)
+    if (!root) return false
+    const children = db
+      .prepare("SELECT receipt FROM matter_dispatch WHERE parent_dispatch=? AND state='delivered' AND turn=? ORDER BY rowid")
+      .all(root.id!, turn)
+    return (
+      native.length === children.length + 1 &&
+      [root, ...children].every((row, i) => {
+        const r = JSON.parse(String(row.receipt ?? '{}'))
+        const input = native[i]!
+        const prompt = i === 0 ? root.prompt : r.prompt
+        const digests = typeof prompt === 'string' ? delegationDigests(prompt) : r.inputDigests
+        const source = r.source ?? r.delivery?.source
+        return (
+          input.operation === (i === 0 && (root.creating ?? r.creating) ? 'create_thread' : 'send_message_to_thread') &&
+          !!input.source &&
+          (!source || source === input.source) &&
+          !!digests?.includes(input.input)
+        )
+      })
+    )
+  }
+
   /** Business history uses the collected revision. Tool results are fetched once, only for an authorized bound ticket. */
   async codexBusinessTurns(workspace: string, threadId: string, since = 0, authorizedTicket?: string) {
     const access = await this.codexAccess()
     if (!access) return
     const turns = await this.readCodexTurns(access,workspace,threadId,access.waterline).catch(() => undefined)
     if (!turns) return
-    const selected = turns.filter(turn => (turn.startedAt ?? 0) >= since)
+    const activeTurn = authorizedTicket && this.journal.store.matterMode
+      ? this.journal.store.db.prepare(`SELECT d.turn FROM matter_dispatch d JOIN codex_ticket_binding b
+          ON d.ticket=b.ticket AND d.id=b.value->>'$.current.id'
+          WHERE d.ticket=? AND d.state='running' AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=?`)
+          .get(authorizedTicket,workspace,threadId)?.turn : undefined
+    const selected = turns.filter(turn => turn.id===activeTurn || (turn.startedAt ?? 0) >= since)
     const permitsTicket = () => !authorizedTicket || this.codexBindingAuthorized(authorizedTicket,workspace,threadId)
     if (!permitsTicket()) return
     const native = authorizedTicket ? await this.adapters.codex.evidenceTurns(workspace,threadId,access.principal) : undefined
@@ -187,8 +238,11 @@ export class Collection {
       const items = completed ? evidence.map(item => item.command !== undefined
         ? {type:'CommandExecution',id:item.id,command:item.command,status:item.exitCode===0?'completed':'failed',exitCode:item.exitCode,aggregatedOutput:item.output}
         : {type:'McpToolCall',id:item.id,tool:item.tool,status:'completed',readOnlyHint:true,result:{content:[{type:'text',text:item.output}]}}) : []
+      const operator = turn.origin==='operator'||raw?.by==='operator'
+      const owned = authorizedTicket && raw?.by==='dsh' && (turn.origin==='tool'||turn.origin==='superagent') &&
+        turn.status!=='conflict' && this.verifiedExecution(authorizedTicket,workspace,threadId,turn.id,raw.delegations)
       return {id:turn.id,revision:turn.revision,startedAt:turn.startedAt ?? 0,endedAt:turn.endedAt,
-        by:turn.origin==='operator'?'operator':turn.origin==='superagent'?'dsh':'other',
+        by:operator?'operator':(owned || turn.origin==='superagent' && turn.id!==activeTurn)?'dsh':'other',
         status:completed?'completed':turn.status==='interrupted'?'aborted':'running',
         text:codexDiscoveryInput(turn)?.text,
         final:completed?turn.final:undefined,items}

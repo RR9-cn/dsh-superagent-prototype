@@ -237,7 +237,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
             log({type:'linked',chat:link.threadId,matterId:m.id})
         for(const row of store.db.prepare("SELECT DISTINCT ticket FROM matter_dispatch WHERE state='queued'").all())
           store.atomic(()=>activateSupplement(store,String(row.ticket),clock))
-        for(const row of store.db.prepare("SELECT * FROM matter_dispatch WHERE state='pending'").all()){
+        for(const row of store.db.prepare("SELECT * FROM matter_dispatch WHERE parent_dispatch IS NULL AND state='pending'").all()){
           if(!inbox.current())continue
           const t=store.tickets.get(String(row.ticket))!
           const target=t.codexTarget!
@@ -281,7 +281,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       for (const [ticketId, threadId] of boundChat) {
         for (const turn of codex.filter(item => item.threadId === threadId && item.by === 'dsh' && item.endedAt && Date.parse(item.endedAt) <= clock)) {
           if (reported.has(turn.turnId) || store.tickets.get(ticketId)?.ended) continue
-          const operation=store.db.prepare("SELECT id,assignment FROM matter_dispatch WHERE ticket=? AND state='delivered' ORDER BY rowid LIMIT 1").get(ticketId)
+          const operation=store.db.prepare("SELECT id,assignment FROM matter_dispatch WHERE ticket=? AND parent_dispatch IS NULL AND state='delivered' ORDER BY rowid LIMIT 1").get(ticketId)
           if(!operation)continue
           store.db.prepare("UPDATE matter_dispatch SET state='completed',turn=? WHERE id=?").run(turn.turnId,operation.id!)
           store.db.prepare('INSERT OR REPLACE INTO codex_ticket_binding VALUES(?,?)').run(ticketId,JSON.stringify({workspace:turn.workspace,threadId,turnId:turn.turnId}))

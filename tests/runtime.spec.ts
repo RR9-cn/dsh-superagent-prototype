@@ -1463,6 +1463,29 @@ describe('native Main delegation', () => {
     expect(await editWork('stale',matter,[{...op,op:'accept'}])).toMatchObject({state:'rejected'})
     expect(runtime.store.tickets.get(t.id)?.ended).toBeFalsy()
   })
+  it('keeps a held supplement queryable without hiding the completed operation from Worker acceptance',async()=>{
+    const {queueDispatch}=await import('../src/core/matter-decisions.ts')
+    const {holdDispatch}=await import('../src/app/delivery-commands.ts')
+    const {result}=await invoke('route_commit',await plan(await startDirect({},'已交付',true)))
+    await runtime.idle()
+    const t=runtime.store.tickets.list()[0]!, matter=t.matterId!
+    const root=result.operations[0].operation
+    // Pre-fix rows can have no parent. Keep the decision and hold reason intact.
+    runtime.store.atomic(()=>{
+      const deferred={kind:'note',id:'supplement',text:'未发送的新材料',at:t.updatedAt}
+      runtime.store.db.prepare("INSERT INTO matter_decision VALUES(?,?,?,'supply',?,?)").run(
+        'late',matter,'late',JSON.stringify({ticket:t.id,deferred,authorization:t.mandate.authorization}),t.updatedAt)
+      queueDispatch(runtime.store.db,t,'late','supply','late-op',deferred)
+      holdDispatch(runtime.store,'late-op','原执行已结束')
+    })
+    const held=(await invoke('operations_get',{id:'late-op'})).result
+    expect(held).toMatchObject({state:'held',reason:'原执行已结束'})
+    const receipt=(await invoke('operations_get',{id:root})).result
+    expect(receipt).toMatchObject({operation:root,state:'completed',report:'review',summary:'已交付'})
+    expect((await invoke('route_commit',{commandId:'accept-original',reason:'核对原执行与未发材料',expected:receipt.expected,
+      changes:[{op:'accept',ticket:t.id,matter,assignment:receipt.assignment}]})).result.state).toBe('applied')
+    expect(runtime.store.db.prepare("SELECT state FROM matter_dispatch WHERE id='late-op'").get()?.state).toBe('held')
+  })
   it('lets the matter Worker accept a completed deliverable without a second model',async()=>{
     const workspace=await startDirect({},'分析结论与依据',true)
     const c=await plan(workspace)

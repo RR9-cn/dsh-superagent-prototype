@@ -44,6 +44,7 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 export type Delivery =
   | {
       kind: 'open' | 'revise'
+      stopScope?:'wholeTask'
       ticketId?: string
       goal: string
       doneWhen: string[]
@@ -169,6 +170,8 @@ export class DeliveryCommands {
     const note = { kind: 'note' as const, id, at, text: JSON.stringify({ evidence: selected.map((f) => f.text) }) }
     if ('goal' in action) {
       if (!target) throw Error(prepared && 'blocked' in prepared ? prepared.blocked : '没有已核验的执行目标')
+      if(action.stopScope && (action.kind!=='revise' || !existing || !target.threadId || !db.prepare(`SELECT 1 FROM codex_ticket_binding b JOIN matter_dispatch d ON b.value->>'$.current.id'=d.id
+        WHERE b.ticket=? AND b.value->>'$.threadId'=? AND b.value->>'$.workspace'=? AND d.state='running'`).get(existing.id,target.threadId,target.workspace))) throw Error('只能向已核实的原执行请求停止')
       const { goal, doneWhen } = action
       const { request, result } = dispatchScope(store, target.workspace, claim)
       if (result.level === 'remind') throw Error(JSON.stringify(result))
@@ -241,7 +244,7 @@ export class DeliveryCommands {
         if (
           action.kind === 'resume' ||
           db
-            .prepare("SELECT 1 FROM matter_dispatch WHERE ticket=? AND kind='revise' AND state='queued'")
+            .prepare("SELECT 1 FROM matter_dispatch WHERE ticket=? AND kind='revise' AND state IN ('queued','pending','unknown')")
             .get(existing.id)
         )
           throw Error('计划仍在途')
@@ -300,7 +303,7 @@ export class DeliveryCommands {
   }
 }
 
-function propose(
+export function propose(
   store: Store,
   ticket: Ticket,
   dispatch: string,
@@ -350,6 +353,7 @@ export function activateSupplement(store: Store, ticketId: string, now = Date.no
   const { deferred, plan, revision, authorization } = JSON.parse(String(next.value))
   if (!authorization || !scopeCurrent(store, ticket, authorization))
     return holdDispatch(store, String(next.id), '授权、计划或证据已变化')
+  if(plan.action?.stopScope)return holdDispatch(store,String(next.id),'原执行已结束，请核对结果')
   if (revision && next.assignment === ticket.assignments.at(-1)?.id) {
     const at = new Date(now).toISOString(),
       assignment = randomUUID()
@@ -508,7 +512,7 @@ export async function handoff(
   const snapshot = hash([ticket, target])
   const last = () =>
     store.db
-      .prepare('SELECT id,state FROM matter_dispatch WHERE ticket=? AND assignment=? ORDER BY rowid DESC LIMIT 1')
+      .prepare('SELECT id,state FROM matter_dispatch WHERE ticket=? AND assignment=? AND parent_dispatch IS NULL ORDER BY rowid DESC LIMIT 1')
       .get(ticketId, old.id)
   const op = last()
   if (!op || op.state !== 'stopped' || (await previous.reconcile(String(op.id))) !== 'stopped')
@@ -523,7 +527,7 @@ export async function handoff(
       !host.authorized(current, target) ||
       hash(last()) !== hash(op) ||
       store.db
-        .prepare("SELECT 1 FROM matter_dispatch WHERE matter=? AND state IN ('unknown','running','pending')")
+        .prepare("SELECT 1 FROM matter_dispatch WHERE matter=? AND state IN ('unknown','running','pending','queued')")
         .get(ticket.matterId!)
     )
       throw Error('执行状态或授权已变化')

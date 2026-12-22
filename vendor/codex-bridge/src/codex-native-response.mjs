@@ -201,16 +201,20 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch } 
 
   let dispatch = null;
   if (requireDispatch) {
-    const dispatches = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
-      record.payload.namespace === "codex_app" && record.payload.name === (requireDispatch.operation ?? "send_message_to_thread"));
+    const dispatches = turns.filter(({ record, start }) => start >= (requireDispatch.after ?? 0) && record.type === "response_item" && record.payload.type === "function_call_output" &&
+      record.payload.namespace === "codex_app" && record.payload.name === (requireDispatch.operation ?? "send_message_to_thread") &&
+      (requireDispatch.operation === "create_thread" || requireDispatch.outputs.includes(record.payload.output)));
     if (dispatches.length !== 1 || !requireDispatch.outputs.includes(dispatches[0].record.payload.output) ||
+        (requireDispatch.expectedOffset !== undefined && dispatches[0].start !== requireDispatch.expectedOffset) ||
         contexts[0].start >= dispatches[0].start || dispatches[0].start >= completions[0].start) {
       throw new Error("The newly observed turn is not correlated to the exact native dispatch");
     }
     dispatch = dispatches[0];
   }
 
-  const allAssistantEntries = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "message" && record.payload.role === "assistant");
+  // A previous answer may precede an in-flight delegation. Only subsequent assistant records can answer it.
+  const replyRecords = requireDispatch?.sameTurn ? turns.filter(({ start }) => start > dispatch.start) : turns;
+  const allAssistantEntries = replyRecords.filter(({ record }) => record.type === "response_item" && record.payload.type === "message" && record.payload.role === "assistant");
   const finalEntries = allAssistantEntries.filter(({ record }) => record.payload.phase === "final_answer");
   if (!finalEntries.length && allAssistantEntries.length) throw new Error("The completed native turn has assistant items but no final assistant reply");
   const assistantItems = [];
@@ -228,7 +232,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch } 
   }
 
   const eventItems = new Map();
-  for (const { record, start } of turns) {
+  for (const { record, start } of replyRecords) {
     if (record.type !== "event_msg" || record.payload.type !== "item_completed") continue;
     const eventItem = record.payload.item;
     if (ids.has(eventItem?.id) && (eventItem.type !== "AgentMessage" || eventItem.phase !== "final_answer")) {
@@ -326,10 +330,10 @@ export function inspectCodexNativeTurn({ threadId, turnId, expectedCwd, desktopE
   }
 }
 
-export function readCodexNativeTurnResponse({ threadId, turnId, previousTurnId, expectedCwd, executorThreadId, prompt, watermark, desktopEvidence }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}) {
+export function readCodexNativeTurnResponse({ threadId, turnId, previousTurnId, expectedCwd, executorThreadId, prompt, watermark, desktopEvidence, dispatchOnly = false, expectedOffset }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}) {
   try {
     if (!UUID.test(threadId) || !UUID.test(turnId) || !UUID.test(executorThreadId)) throw new Error("The native response identity is invalid");
-    if (turnId === previousTurnId) throw new Error("The observed turn was already present before dispatch");
+    const sameTurn = turnId === previousTurnId;
     if (typeof prompt !== "string" || !prompt.length) throw new Error("The exact dispatched prompt is unavailable");
     if (!object(watermark) || watermark.status !== "available" || watermark.threadId !== threadId) throw new Error("No trusted pre-send rollout watermark is available");
     const cwd = canonicalDirectory(expectedCwd, "The selected native task workspace");
@@ -344,7 +348,7 @@ export function readCodexNativeTurnResponse({ threadId, turnId, previousTurnId, 
     let retainedBytes = 0;
     const snapshots = found.map((entry) => {
       const mark = marks.find(({ file }) => file === entry.file);
-      const snapshot = readStable(entry, maxRolloutBytes, { threadId, turnId, afterOffset: mark?.size ?? 0, prefixSize: mark?.size });
+      const snapshot = readStable(entry, maxRolloutBytes, { threadId, turnId, afterOffset: sameTurn ? 0 : mark?.size ?? 0, prefixSize: mark?.size });
       retainedBytes += snapshot.retainedBytes;
       if (retainedBytes > maxRolloutBytes) throw new Error("The native turn exceeds the retained-record limit across segments");
       if (mark) {
@@ -358,8 +362,18 @@ export function readCodexNativeTurnResponse({ threadId, turnId, previousTurnId, 
     assertRolloutSetStable(snapshots[0].sessions, threadId, snapshots);
     const selected = uniqueTurn(snapshots);
     validateSession(selected, threadId, cwd, desktopEvidence);
+    const after = sameTurn ? marks.find(mark => mark.file === selected.file)?.size ?? Infinity : 0;
+    const outputs = delegationOutputs(executorThreadId, prompt);
+    if (dispatchOnly) {
+      const matches = selected.records.filter(({ record, start }) => start >= after &&
+        record.type === "response_item" && record.payload.type === "function_call_output" &&
+        record.payload.namespace === "codex_app" && record.payload.name === "send_message_to_thread" &&
+        outputs.includes(record.payload.output));
+      if (matches.length !== 1) throw new Error("No unique new delegation");
+      return { status: "delivered", offset: matches[0].start, turnId };
+    }
     const inspected = inspectTurnRecords(selected.records, threadId, turnId, cwd, {
-      requireDispatch: { outputs: delegationOutputs(executorThreadId, prompt) },
+      requireDispatch: { after, outputs, sameTurn, expectedOffset },
     });
     return { ...inspected, observationStatus: inspected.status };
   } catch (error) {

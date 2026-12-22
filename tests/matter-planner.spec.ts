@@ -198,3 +198,342 @@ it.each([true,false])('queues only the latest revision, preserving the in-flight
   expect(store.tickets.get(t.id)?.title).toBe(revoke?request:'最新计划')
   expect(store.tickets.get(t.id)?.assignments.length).toBe(revoke?1:2)
 })
+
+it.each([
+  'supply',
+  'revise',
+  'soft',
+  'before',
+  'foreign',
+  'foreign-alone',
+  'unknown-source',
+  'composer',
+  'ended',
+  'old-final',
+  'missing-final',
+  'twice',
+  'stale-then-fresh',
+  'unrelated',
+  'lagging',
+  'malformed',
+  'collect-late',
+  'takeover',
+  'twice-stale',
+])('collects the real in-flight rollout through the journal and executor (%s)', async (mode) => {
+  const { mkdirSync, writeFileSync, appendFileSync } = await import('node:fs')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { randomUUID } = await import('node:crypto')
+  const { CollectionStore } = await import('../src/app/collection/store.ts')
+  const { CodexCollection } = await import('../src/app/collection/codex.ts')
+  const { JenkinsCollection } = await import('../src/app/collection/jenkins.ts')
+  const { Collection } = await import('../src/app/collection/index.ts')
+  const { codexDesktopCalls, loadVendor } = await import('../src/executor/codex-desktop-client.ts')
+  const { builtinCodexBridge } = await import('../src/executor/codex-bridge.ts')
+  const { SourceRegistry } = await import('../src/sources/registry.ts')
+  const { settingsPolicy } = await import('../src/policy.ts')
+  const { Engine } = await import('../src/core/index.ts')
+  const home = join(root, 'codex'),
+    sessions = join(home, 'sessions', '2026', '12', '22')
+  mkdirSync(sessions, { recursive: true })
+  writeFileSync(
+    join(home, 'auth.json'),
+    JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: {
+        account_id: 'synthetic',
+        id_token: 'fake.' + Buffer.from(JSON.stringify({ sub: 'tester' })).toString('base64url') + '.fake',
+      },
+    }),
+  )
+  const controller = new AbortController(),
+    signal = controller.signal
+  vi.stubEnv('CODEX_HOME', home)
+  try {
+    const threadId = randomUUID(),
+      turnId = randomUUID(),
+      executorThreadId = randomUUID()
+    const file = join(sessions, 'rollout-test-' + threadId + '.jsonl')
+    const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+    db.exec(
+      'CREATE TABLE threads(id TEXT PRIMARY KEY,cwd TEXT,rollout_path TEXT,title TEXT,updated_at INTEGER,archived INTEGER,source TEXT);CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT)',
+    )
+    db.prepare("INSERT INTO threads VALUES(?,?,?,'fixture',?,0,'vscode')").run(
+      threadId,
+      root,
+      file,
+      Math.floor(Date.now() / 1000),
+    )
+    db.close()
+    const write = (type: string, payload: object) =>
+      appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\n')
+    write('session_meta', { id: threadId, cwd: root, originator: 'Codex Desktop', source: 'vscode' })
+    const journal = new CollectionStore(store),
+      codex = new CodexCollection(journal, [root], signal, home, true)
+    const collection = new Collection(
+      journal,
+      { codex, jenkins: new JenkinsCollection(journal, undefined, signal) },
+      signal,
+      () => ({ state: 'unavailable' }),
+    )
+    store.saveSettings({ executor: { autonomy: { version: 2, ceiling: 'direct', rules: [] } } })
+    const scope = new SourceRegistry(() => store.settings()),
+      policy = () => settingsPolicy(store.settings(), scope)
+    const authorized = (ticket: Ticket) => policy().revalidate(ticket.mandate)
+    collection.codexTicketAuthorized = authorized
+    const commands = new DeliveryCommands(store, { ...host, policy, now: Date.now })
+    const issue = (action: Parameters<typeof commands.issue>[1], id: string) =>
+      store.atomic(() =>
+        commands.issue(
+          matter,
+          action,
+          [{ id, source: 'test', version: id, text: request, matter, commitment: request }],
+          { workspace: root, threadId },
+          'reason',
+          id,
+        ),
+      )
+    const ticketId = issue({ kind: 'open', goal: request, doneWhen: ['check'] }, 'open').ticket
+    let final = '',
+      sends = 0
+    const answer = (text: string) =>
+      write('response_item', {
+        type: 'message',
+        role: 'assistant',
+        phase: 'final_answer',
+        id: mode === 'malformed' ? '' : randomUUID(),
+        turn_id: turnId,
+        content: [{ type: 'output_text', text }],
+      })
+    class Relay {
+      async requestDesktop(operation: string, args: any) {
+        if (operation === 'read_thread')
+          return {
+            executorThreadId,
+            result: {
+              thread: { id: threadId, hostId: 'local', cwd: root, status: { type: sends && !final ? 'active' : 'idle' } },
+              turns: sends
+                ? [
+                    {
+                      id: turnId,
+                      status: final ? 'completed' : 'inProgress',
+                      items: final ? [{ type: 'agentMessage', phase: 'final_answer', text: final }] : [],
+                    },
+                  ]
+                : [],
+            },
+          }
+        if (operation === 'wait_threads') return { result: { polls: [] } }
+        if (operation !== 'send_message_to_thread') throw Error(operation)
+        sends++
+        if (sends === 1) {
+          const turn_trigger = mode === 'composer' ? 'composer' : 'app_tool_send_message_to_thread'
+          write('event_msg', { type: 'task_started', turn_trigger, turn_id: turnId })
+          write('turn_context', { cwd: root, turn_trigger, turn_id: turnId })
+        }
+        if (['old-final', 'stale-then-fresh'].includes(mode) && sends === 2) answer('old')
+        if (mode === 'twice-stale' && sends === 3) answer('old')
+        const source = mode.startsWith('foreign') ? randomUUID() : executorThreadId
+        write('response_item', {
+          type: 'function_call_output',
+          namespace: 'codex_app',
+          name: operation,
+          id: randomUUID(),
+          internal_chat_message_metadata_passthrough: { turn_id: turnId },
+          output: `<codex_delegation>\n  <source_thread_id>${source}</source_thread_id>\n  <input>${args.prompt}</input>\n</codex_delegation>`,
+        })
+        if (mode === 'unrelated')
+          write('response_item', {
+            type: 'function_call_output',
+            namespace: 'codex_app',
+            name: operation,
+            internal_chat_message_metadata_passthrough: { turn_id: turnId },
+            output: `<codex_delegation>\n  <source_thread_id>${randomUUID()}</source_thread_id>\n  <input>different</input>\n</codex_delegation>`,
+          })
+        if (mode === 'before' && sends === 1) {
+          await codex.pull(Date.now())
+          expect((await collection.codexBusinessTurns(root, threadId, 0, ticketId))?.[0]?.by).toBe('other')
+        }
+        return { executorThreadId, result: { threadId, turnId, status: 'accepted' } }
+      }
+    }
+    const vendor = await loadVendor()
+    const make = (workspace: string) =>
+      builtinCodexBridge(workspace, signal, 45000, undefined, (roots) =>
+        codexDesktopCalls(roots, async () => ({ ...vendor, NativeDesktopRelay: Relay })),
+      )
+    const makeExecutor = (effects = new Effects(store, new HealthBoard(), Date.now)): CodexExecutor => new CodexExecutor(
+      store,
+      effects,
+      { workspaces: [root], dingTalkCli: 'none', dingTalkProfile: 'none', inputQuietMs: 0 },
+      () => engine,
+      authorized,
+      () => false,
+      signal,
+      make,
+    )
+    let executor = makeExecutor()
+    const engine: InstanceType<typeof Engine> = new Engine({
+      repo: store,
+      scope,
+      policy,
+      executor,
+      command: () => {
+        throw Error('unexpected command')
+      },
+      outbox: {
+        send: () => {
+          throw Error('unexpected send')
+        },
+        status: () => undefined,
+        withdraw: () => {},
+      },
+    })
+    executor.useCollection(collection)
+    const advance = async () => {
+      try {
+        await executor['advance'](ticketId)
+      } catch (e) {
+        if (!(e instanceof Error && e.constructor.name === 'PollAgain')) throw e
+      }
+    }
+    await advance()
+    if (mode === 'unknown-source') store.db.exec("UPDATE matter_dispatch SET receipt=json_remove(receipt,'$.delivery.source')")
+    if (mode === 'collect-late') {
+      issue({ kind: 'supply', ticketId }, 'next')
+      await advance()
+      expect(sends).toBe(1)
+      expect(rows()[1]?.state).toBe('pending')
+    }
+    await codex.pull(Date.now())
+    const history = await collection.codexBusinessTurns(root, threadId, 0, ticketId)
+    expect(history?.[0]?.id).toBe(turnId)
+    expect(history?.[0]?.by).toBe(mode === 'composer' ? 'operator' : ['foreign', 'foreign-alone', 'unrelated'].includes(mode) ? 'other' : 'dsh')
+    const complete = async () => {
+      final = ['old-final', 'twice-stale'].includes(mode) ? 'old' : 'new'
+      if (mode === 'lagging') {
+        await advance()
+        expect(rows()[0]?.state).toBe('running')
+        expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toBeUndefined()
+      }
+      if (!['old-final', 'twice-stale', 'missing-final'].includes(mode)) answer(final)
+      write('event_msg', { type: 'task_complete', turn_id: turnId, last_agent_message: final })
+      await codex.pull(Date.now())
+      await advance()
+    }
+    const expectUnconfirmed = async () => {
+      await complete()
+      await advance()
+      expect(sends).toBe(1)
+      expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toBeUndefined()
+      expect(rows()[0]?.state).not.toBe('completed')
+      expect(rows()[0]?.reason).toContain('来源不一致')
+      expect(rows()[0]?.state).toBe('unknown')
+      if (mode === 'foreign') expect(rows()[1]).toMatchObject({ state: 'held', parent_dispatch: rows()[0]?.id })
+      const outcome = () => store.db.prepare(`SELECT id,handled,value FROM matter_event
+        WHERE value->>'$.operation'=?`).all(rows()[0]!.id!)
+      const [fact] = outcome()
+      expect(JSON.parse(String(fact?.value)).reason).toContain('请核对原会话')
+      store.db.prepare("UPDATE matter_event SET handled='reviewed' WHERE id=?").run(fact!.id!)
+      const effects = new Effects(store, new HealthBoard(), Date.now)
+      executor = makeExecutor(effects)
+      executor.useCollection(collection)
+      executor.resume()
+      effects.start()
+      await effects.idle()
+      expect(effects.pending('codex-executor', ticketId)).toBe(false)
+      executor.revoke()
+      await effects.idle()
+      expect(effects.pending('codex-executor', ticketId)).toBe(false)
+      await effects.drain()
+      expect(outcome()).toEqual([{ ...fact, handled: 'reviewed' }])
+      expect(sends).toBe(1)
+      expect(rows()[0]?.state).toBe('unknown')
+      expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toBeUndefined()
+      expect(store.db.prepare('SELECT 1 FROM codex_result WHERE ticket=?').get(ticketId)).toBeUndefined()
+    }
+    if (mode === 'foreign-alone') {
+      await expectUnconfirmed()
+      return
+    }
+    if (mode === 'unknown-source') {
+      await complete()
+      expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toMatchObject({ state: 'review', summary: 'new' })
+      return
+    }
+    if (mode !== 'collect-late')
+      issue(
+        mode === 'revise' || mode === 'soft'
+          ? { kind: 'revise', ticketId, goal: 'revised', doneWhen: ['new'], stopScope: mode === 'soft' ? 'wholeTask' : undefined }
+          : { kind: 'supply', ticketId },
+        'next',
+      )
+    if (mode === 'ended') {
+      await complete()
+      expect(rows()[1]).toMatchObject({ state: 'held', parent_dispatch: rows()[0]!.id })
+      expect(
+        store.db.prepare("SELECT value->>'$.operation' op FROM matter_event WHERE value->>'$.kind'='report'").get()?.op,
+      ).toBe(rows()[0]!.id)
+      return
+    }
+    if (mode === 'takeover') {
+      const turn_id = randomUUID(),
+        turn_trigger = 'composer'
+      write('event_msg', { type: 'task_started', turn_id, turn_trigger })
+      write('turn_context', { turn_id, turn_trigger, cwd: root })
+      await codex.pull(Date.now())
+    }
+    await advance()
+    if (['foreign', 'composer', 'unrelated', 'takeover'].includes(mode)) {
+      if (mode === 'takeover') expect(executor.operatorActive(ticketId)).toBe(true)
+      expect(sends).toBe(1)
+      if (mode === 'foreign') await expectUnconfirmed()
+      if (mode === 'unrelated') {
+        await complete()
+        expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toMatchObject({ state: 'review', summary: 'new' })
+      }
+      return
+    }
+    expect(sends).toBe(2)
+    await codex.pull(Date.now())
+    await advance()
+    expect(rows()[1]).toMatchObject({ state: 'delivered', turn: turnId })
+    if (mode === 'soft') expect(rows()[1]?.reason).toBe('已请求停止')
+    if (mode === 'revise') expect(store.tickets.get(ticketId)?.brief?.goal).toBe('revised')
+    if (mode === 'twice' || mode === 'twice-stale') {
+      issue({ kind: 'supply', ticketId }, 'more')
+      await advance()
+      await codex.pull(Date.now())
+      await advance()
+      expect(rows()[2]?.state).toBe('delivered')
+      expect(sends).toBe(3)
+    }
+    await complete()
+    if (mode === 'malformed') {
+      for (const checks of [1, 2]) {
+        expect(JSON.parse(String(rows()[1]?.receipt)).replyChecks).toBe(checks)
+        expect(store.tickets.get(ticketId)?.assignments.at(-1)?.report).toBeUndefined()
+        executor = makeExecutor()
+        executor.useCollection(collection)
+        await advance()
+      }
+      const blocked = store.tickets.get(ticketId)?.assignments.at(-1)?.report
+      expect(blocked).toMatchObject({ state: 'blocked', summary: expect.stringContaining('无法核实') })
+      expect(rows()[0]?.reason).toBe(blocked?.summary)
+      expect(store.db.prepare("SELECT 1 FROM matter_event WHERE value->>'$.kind'='report'").get()).toBeDefined()
+      expect(store.db.prepare('SELECT 1 FROM codex_result WHERE ticket=?').get(ticketId)).toBeUndefined()
+      await advance()
+      expect(JSON.parse(String(rows()[1]?.receipt)).replyChecks).toBe(3)
+      expect(sends).toBe(2)
+      return
+    }
+    const report = store.tickets.get(ticketId)?.assignments.at(-1)?.report
+    if (['old-final', 'twice-stale', 'missing-final'].includes(mode)) expect(report?.state).toBe('blocked')
+    else {
+      expect(report).toMatchObject({ state: 'review', summary: 'new' })
+      expect((await collection.codexBusinessTurns(root, threadId, 0, ticketId))?.[0]?.by).toBe('dsh')
+    }
+  } finally {
+    controller.abort()
+    vi.unstubAllEnvs()
+  }
+})

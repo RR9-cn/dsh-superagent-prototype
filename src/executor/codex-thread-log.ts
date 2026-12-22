@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
+import { key } from '../core/ids.ts'
 import { originalRollout } from './codex-history.ts'
 
 /** `operator` typed in the chat's composer; `dsh` is a turn an app tool started, as DSH's create and send are. */
@@ -16,6 +17,8 @@ export interface ThreadTurn {
   id: string
   revision?: string
   by: TurnOrigin
+  /** Native input proof only. Do not export delegation bodies to the journal. */
+  delegations?: { operation: string; source: string; input: string }[]
   startedAt: number
   endedAt?: number
   status: 'running' | 'completed' | 'aborted'
@@ -29,6 +32,10 @@ export interface ThreadTurn {
 const TAIL_BYTES = 2 * 1024 * 1024
 const MAX_FILE = 200 * 1024 * 1024
 const MAX_ITEMS = 200
+
+export function delegationDigests(prompt:string) {
+  return [key(prompt),key(prompt.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'))]
+}
 
 export function turnOrigin(trigger: unknown): TurnOrigin {
   if (trigger === 'composer') return 'operator'
@@ -65,6 +72,17 @@ function turnFold() {
       if (typeof id !== 'string') return
       current = { id, by: turnOrigin(payload.turn_attribution?.turn_trigger ?? payload.turn_trigger), startedAt: at, status: 'running', items: [] }
       turns.set(id, current)
+      return
+    }
+    if (record.type === 'response_item' && payload.type === 'function_call_output' && payload.namespace === 'codex_app'
+      && ['create_thread','send_message_to_thread'].includes(payload.name)) {
+      const id = payload.internal_chat_message_metadata_passthrough?.turn_id
+      const target = turns.get(id)
+      if (!target) return
+      const match = typeof payload.output === 'string' && /^<codex_delegation>\n  <source_thread_id>([\da-f-]{36})<\/source_thread_id>\n  <input>([\s\S]*)<\/input>\n<\/codex_delegation>$/.exec(payload.output)
+      const consistent = !payload.turn_id || payload.turn_id === id
+      target.delegations ??= []
+      target.delegations.push({operation:payload.name,source:match ? match[1]! : '',input:consistent && match ? key(match[2]!) : ''})
       return
     }
     const turn = typeof payload.turn_id === 'string' ? turns.get(payload.turn_id) : current

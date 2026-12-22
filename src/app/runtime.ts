@@ -428,6 +428,15 @@ export class Runtime extends Service implements SourceHost {
           target:async(matter,trigger,ref,ownTicket)=>{
             const link=selectedMatterChat(store,matter.id,ref,ownTicket)
             if(!codex) return {blocked:'没有配置 Codex 执行器'}
+            if(ownTicket && ref){
+              const ticket=store.tickets.get(ownTicket)
+              const active=store.db.prepare("SELECT value FROM codex_ticket_binding WHERE ticket=? AND value->>'$.threadId'=? AND value->>'$.current' IS NOT NULL").get(ownTicket,ref)
+              if(ticket?.matterId===matter.id && active){
+                const {workspace}=JSON.parse(String(active.value))
+                if(await codex.verifyThread(workspace,ref))return {workspace,threadId:ref}
+                return {blocked:'会话工作区不一致'}
+              }
+            }
             // A new workspace session does not inherit any existing conversation.
             if(!link){
               const workspace=standaloneWorkspace(await codex.projects(),ref)
@@ -464,11 +473,14 @@ export class Runtime extends Service implements SourceHost {
           },
           inspect:async(ref,mid)=>{
             if(!codex)return
-            const link=mid&&(store.get(workChats(mid))??[]).find(l=>l.threadId===ref)
+            const bound=mid&&store.db.prepare(`SELECT b.value->>'$.workspace' workspace FROM codex_ticket_binding b JOIN ticket t ON t.id=b.ticket
+              WHERE t.matter=? AND b.value->>'$.threadId'=? AND b.value->>'$.current' IS NOT NULL`).get(mid,ref)
+            const link=bound?{workspace:String(bound.workspace)}:mid&&(store.get(workChats(mid))??[]).find(l=>l.threadId===ref)
             const workspace=link?link.workspace:standaloneWorkspace(await codex.projects(),ref)
             if(!workspace||!codex.accepts(workspace))return
             const latest=link?(await this.collection.codexBusinessTurns(workspace,ref))?.at(-1):undefined
             return {workspace,targetRef:ref,dispatch:dispatchScope(store,workspace,mid).result,latest:latest&&{id:latest.id,by:latest.by,status:latest.status,version:turnVersion(latest)},
+              observation:link?await codex.inspectThread(workspace,ref):undefined,
               ...await codex.capabilities({provider:'codex',workspace,threadId:link?ref:undefined})}
           },
           turns:(workspace,thread,ticket)=>this.collection.codexBusinessTurns(workspace,thread,undefined,ticket),

@@ -13,6 +13,9 @@ export function checkMatterDatabase(db: DatabaseSync, path: string) {
 }
 
 export function createMatterDatabase(db: DatabaseSync) {
+  const columns=db.prepare("PRAGMA table_info(matter_dispatch)").all()
+  if(columns.length) for(const name of ['parent_dispatch','receipt'])
+    if(!columns.some(c=>c.name===name)) db.exec(`ALTER TABLE matter_dispatch ADD COLUMN ${name} TEXT`)
   db.exec(`
     PRAGMA application_id=${application};
     PRAGMA user_version=${storageVersion};
@@ -66,7 +69,7 @@ export function createMatterDatabase(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS matter_dispatch (
       id TEXT PRIMARY KEY, matter TEXT NOT NULL, ticket TEXT NOT NULL, assignment TEXT NOT NULL,
       state TEXT NOT NULL, at TEXT NOT NULL, turn TEXT, decision TEXT NOT NULL,
-      kind TEXT NOT NULL, batch TEXT NOT NULL, target TEXT NOT NULL, reason TEXT, reselected INTEGER DEFAULT 0,
+      kind TEXT NOT NULL, batch TEXT NOT NULL, target TEXT NOT NULL, reason TEXT, reselected INTEGER DEFAULT 0, parent_dispatch TEXT, receipt TEXT,
       FOREIGN KEY(matter,decision) REFERENCES matter_decision(matter,id),
       UNIQUE(decision,assignment,kind,batch), FOREIGN KEY(matter,ticket) REFERENCES ticket(matter,id),
       FOREIGN KEY(matter,ticket,assignment) REFERENCES matter_action(matter,ticket,assignment)
@@ -77,9 +80,12 @@ export function createMatterDatabase(db: DatabaseSync) {
           SELECT 1 FROM json_each(new.value,'$.assignments') b
           WHERE b.value->>'$.id'=a.value->>'$.id' AND b.value->'$.target'=a.value->'$.target'))
       BEGIN SELECT RAISE(ABORT,'assignment target changed'); END;
-    CREATE UNIQUE INDEX IF NOT EXISTS inflight ON matter_dispatch(ticket) WHERE state IN ('pending','unknown','running');
+    DROP INDEX IF EXISTS inflight;
+    CREATE UNIQUE INDEX IF NOT EXISTS inflight_append ON matter_dispatch(parent_dispatch) WHERE parent_dispatch IS NOT NULL AND state IN ('pending','unknown');
+    DROP TRIGGER IF EXISTS release_inputs;
+    CREATE UNIQUE INDEX inflight ON matter_dispatch(ticket) WHERE parent_dispatch IS NULL AND state IN ('pending','unknown','running');
     CREATE TRIGGER IF NOT EXISTS release_inputs AFTER UPDATE OF state ON matter_dispatch
-      WHEN old.state IN ('pending','unknown','running') AND new.state NOT IN ('pending','unknown','running')
+      WHEN new.parent_dispatch IS NULL AND old.state IN ('pending','unknown','running') AND new.state NOT IN ('pending','unknown','running')
       BEGIN
         UPDATE matter_event SET due=0 WHERE matter=new.matter AND handled IS NULL AND due=9007199254740990;
       END;

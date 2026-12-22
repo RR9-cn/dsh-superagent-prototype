@@ -61,18 +61,20 @@ export class DesktopTaskDelivery {
     this.threadOperations = new Map();
   }
 
-  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId } = {}) {
+  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, signal } = {}) {
     try {
       await this.beforeRequest?.({ operation, args });
+      signal?.throwIfAborted();
       if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
       const remaining = deadline === undefined ? undefined : deadline - this.now();
       if (remaining !== undefined && remaining <= 0) throw new Error("The bridge's response deadline has elapsed; this operation was not sent");
       const accountContext = this.accountContext?.();
       const response = await this.relay.requestDesktop(operation, args, {
         ...(remaining === undefined ? {} : { timeoutMs: remaining }),
-        ...(this.beforeRequest || scopeBinding ? { beforeSend: async () => {
+        ...(this.beforeRequest || scopeBinding || signal ? { beforeSend: async () => {
           await this.beforeRequest?.({ operation, args, phase: "write" });
           await this.beforeRequest?.({ operation, args, phase: "dispatch" });
+          signal?.throwIfAborted();
           if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
         } } : {}),
         ...(accountContext ? { accountContext } : {}),
@@ -210,6 +212,14 @@ export class DesktopTaskDelivery {
     return { projectId: project.projectId, projectName: project.label, projectAssignmentStatus: "verified" };
   }
 
+  async lookupCreation({cwd, requestId, prompt}) {
+    this.security.assertCwd(cwd);
+    const identity = this.receipts.key({cwd, requestId, prompt});
+    const receipt = await this.receipts.read(identity.key);
+    if (!receipt || receipt.state !== "known" || receipt.promptHash !== identity.promptHash) return null;
+    return this.reuseReceipt(receipt, {cwd, promptHash: identity.promptHash, accountContext: this.accountContext?.()});
+  }
+
   async create({ cwd, prompt, name, dedupeName = name, requestId, model, effort, onAccepted, onPrepared, deadline = this.now() + DESKTOP_TOOL_BUDGET_MS }) {
     this.security.assertCwd(cwd);
     cwd = realpathSync.native(cwd);
@@ -336,7 +346,7 @@ export class DesktopTaskDelivery {
       throw new Error("Native Desktop delivery cannot change an existing task's workspace; create a new task at the requested cwd.");
     }
     const scopeBinding = this.security.hardenedRoots?.mode === "project-policy" ? this.security.hardenedRoots.capture(thread.cwd) : undefined;
-    return { thread, latestTurnId: response.turns?.[0]?.id ?? null, scopeBinding, executorThreadId: envelope.executorThreadId ?? null };
+    return { thread, latestTurn: response.turns?.[0], latestTurnId: response.turns?.[0]?.id ?? null, scopeBinding, executorThreadId: envelope.executorThreadId ?? null };
   }
 
   async send({ threadId, prompt, cwd, model, effort, name, deadline, onPrepared }) {
@@ -357,7 +367,7 @@ export class DesktopTaskDelivery {
         accountContext: accountContext ? { ...accountContext } : null, watermark,
       },
     };
-    onPrepared?.(delivered);
+    onPrepared?.(delivered, inspected);
     let envelope;
     try { envelope = await this.request("send_message_to_thread", {
       threadId, prompt,
@@ -378,7 +388,7 @@ export class DesktopTaskDelivery {
       throw new Error(`Desktop send is not confirmed for ${threadId}. Do not resend: ${JSON.stringify(response)}`);
     }
     if ((envelope.executorThreadId ?? null) !== inspected.executorThreadId) throw new Error("Native executor changed during dispatch; inspect the existing task without resending");
-    return { ...delivered, deliveryStatus: "accepted" };
+    return { ...delivered, deliveryStatus: "accepted", ...(response.turnId ? { turnId: response.turnId } : {}) };
   }
 
   async open(threadId, { deadline } = {}) {
@@ -441,7 +451,8 @@ export class DesktopTaskDelivery {
       let response;
       try {
         response = await this.request("wait_threads", {
-          targets: [{ threadId, hostId: "local", ...(cursor ? { afterCursor: cursor } : {}) }], timeoutMs: 0,
+          targets: [{ threadId, hostId: "local", ...(cursor ? { afterCursor: cursor } : {}) }],
+          timeoutMs: Math.min(15000, Math.max(0, startedAt + timeoutMs - this.now() - 2000)),
         }, { deadline: startedAt + timeoutMs });
       } catch (err) {
         if (this.now() - startedAt >= timeoutMs) return expired();
@@ -459,7 +470,7 @@ export class DesktopTaskDelivery {
       if (["systemError", "waitingOnApproval", "waitingOnUserInput"].includes(threadStatus)) {
         return { threadId, turnId: turn?.id !== previousTurnId ? turn?.id ?? null : null, status: threadStatus, text: "", activity: [], errors: [], durationMs: this.now() - startedAt };
       }
-      if (turn?.id && turn.id !== previousTurnId) {
+      if (turn?.id && (turn.id !== previousTurnId || (responseObservation?.watermark && responseObservation.prompt))) {
         turnId = turn.id;
         const status = turn.status;
         const message = poll.latestAssistantMessage;
@@ -476,6 +487,10 @@ export class DesktopTaskDelivery {
         }
         if (RELEASE_STATUSES.has(status)) {
           const observed = await this.observeNativeResponse(threadId, turnId, responseObservation, { deadline: startedAt + timeoutMs });
+          if (turnId === previousTurnId && !["completed", "completed_no_reply"].includes(observed.status)) {
+            await this.sleep(Math.min(1500, Math.max(0, timeoutMs - (this.now() - startedAt))));
+            continue;
+          }
           const responseStatus = observed.status;
           return {
             threadId, turnId, status,

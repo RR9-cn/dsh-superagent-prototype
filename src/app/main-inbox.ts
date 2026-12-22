@@ -2,7 +2,7 @@ import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { turnVersion } from './matter-return.ts'
 import { acceptanceEvidence } from '../executor/codex-acceptance.ts'
 import { WorkerInbox, type Batch } from './worker-inbox.ts'
-import { enqueueFact } from '../core/matter-decisions.ts'
+import { enqueueFact, latestExecution } from '../core/matter-decisions.ts'
 import { scopeCurrent, holdDispatch } from './delivery-commands.ts'
 import { Action } from '../core/scope.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -137,7 +137,7 @@ const command = z
             .strict(),
           z.object({ op: z.enum(['pause', 'resume', 'close', 'reopen']), ...matter }).strict(),
           z.object({ op: z.literal('open'), ...matter, ...deliveryPlan }).strict(),
-          z.object({ op: z.literal('revise'), ...ticket, ...deliveryPlan }).strict(),
+          z.object({ op: z.literal('revise'), stopScope:z.literal('wholeTask').optional(), ...ticket, ...deliveryPlan }).strict(),
           z.object({ op: z.enum(['supply', 'continue']), ...ticket, evidence }).strict(),
           z
             .object({
@@ -1117,7 +1117,7 @@ export class MainInbox {
       .prepare(
         `SELECT b.value->>'$.threadId' thread,d.turn FROM codex_ticket_binding b JOIN matter_dispatch d
       ON b.ticket=d.ticket AND b.value->>'$.turnId'=d.turn WHERE d.ticket=? AND d.assignment=? AND d.matter=?
-      AND b.value->>'$.current' IS NULL AND b.value->>'$.workspace'=? ORDER BY d.rowid DESC LIMIT 1`,
+      AND d.parent_dispatch IS NULL AND b.value->>'$.current' IS NULL AND b.value->>'$.workspace'=? ORDER BY d.rowid DESC LIMIT 1`,
       )
       .get(id, assignment!, mid, t.codexTarget.workspace)
     if (!bound?.thread || !bound.turn) throw Error('no bound dispatch')
@@ -1194,6 +1194,7 @@ export class MainInbox {
             last = ticket.assignments.at(-1)
           return {
             ticket: ticket.id,
+            targetRef:db.prepare("SELECT value->>'$.threadId' thread FROM codex_ticket_binding WHERE ticket=?").get(ticket.id)?.thread ?? ticket.codexTarget?.threadId,
             goal: ticket.brief?.goal,
             doneWhen: ticket.brief?.doneWhen,
             assignment: last?.id,
@@ -1553,9 +1554,7 @@ export class MainInbox {
             const last = t?.assignments.at(-1)
             const matter = String(row.matter)
             const revision = this.revision(matter)
-            const latest = db
-              .prepare('SELECT id FROM matter_dispatch WHERE ticket=? ORDER BY rowid DESC LIMIT 1')
-              .get(row.ticket!)
+            const latest = latestExecution(db,String(row.ticket),last?.id ?? '')
             const decision = db.prepare('SELECT value FROM matter_decision WHERE id=?').get(row.decision!)
             const auth = decision && JSON.parse(String(decision.value)).authorization
             const events: Record<string, string> = {}
@@ -1572,6 +1571,8 @@ export class MainInbox {
               revision,
               assignment: last?.id,
               operationAssignment: row.assignment,
+              parentOperation: row.parent_dispatch ?? (row.receipt ? JSON.parse(String(row.receipt)).parent : undefined),
+              delivery: row.receipt ? JSON.parse(String(row.receipt)).delivery : undefined,
               operation: row.id,
               ticket: row.ticket,
               state: row.state,
@@ -2399,11 +2400,7 @@ export class MainInbox {
               throw Error('unresolved delivery')
             // Worker judges the result. The host only checks the current delivery and authority.
             if (a.op === 'accept') {
-              const receipt = db
-                .prepare(
-                  'SELECT state,turn FROM matter_dispatch WHERE ticket=? AND assignment=? ORDER BY rowid DESC LIMIT 1',
-                )
-                .get(t.id, last.id)
+              const receipt = latestExecution(db,t.id,last.id)
               const policy = this.delivery.host.policy()
               if (
                 (!proofs.has(a) &&

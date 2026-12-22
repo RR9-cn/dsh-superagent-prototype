@@ -39,8 +39,9 @@ export function operatorWorking(store: Pick<Store,'get'>,ticket?:Ticket) {
 export function nextForMatter(store: Pick<Store,'get'> & Partial<Pick<Store,'db'|'matterMode'>>, matter:Matter, ticket?:Ticket) {
   if(!ticket?.attention){
     const row=ticket && store.matterMode && store.db?.prepare(
-      "SELECT state,reason FROM matter_dispatch WHERE ticket=? ORDER BY state='unknown' DESC, (state='pending' AND reason IS NOT NULL) DESC, rowid DESC LIMIT 1").get(ticket.id)
-    if(row && row.state==='queued')return '补充材料已排队，等待上一轮回执。'
+      "SELECT state,reason FROM matter_dispatch WHERE ticket=? AND (state!='delivered' OR parent_dispatch IN (SELECT id FROM matter_dispatch WHERE state='running')) ORDER BY state='unknown' DESC, (state='pending' AND reason IS NOT NULL) DESC, rowid DESC LIMIT 1").get(ticket.id)
+    if(row && row.state==='queued')return '补充材料已排队，我会核对原执行和投递回执。'
+    if(row && (row.state==='delivered'||row.state==='running')&&row.reason)return String(row.reason)
     if(row && row.state==='unknown')return '投递结果未知，我会核对原回执。'
     if(row && (row.state==='held'||row.state==='pending') && row.reason)return String(row.reason)
     if(store.db&&store.matterMode&&!matter.closed&&!matter.paused){

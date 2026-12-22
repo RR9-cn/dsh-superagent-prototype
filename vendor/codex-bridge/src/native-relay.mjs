@@ -228,7 +228,7 @@ export function validateDesktopOperation(operation, args) {
         optionalInteger(args.maxOutputCharsPerItem, 1, 16000);
       break;
     case "wait_threads":
-      valid = exactObject(args, ["targets", "timeoutMs"]) && args.timeoutMs === 0 &&
+      valid = exactObject(args, ["targets", "timeoutMs"]) && Number.isInteger(args.timeoutMs) && args.timeoutMs >= 0 && args.timeoutMs <= 15000 &&
         Array.isArray(args.targets) && args.targets.length >= 1 && args.targets.length <= 8 &&
         args.targets.every((target) => exactObject(target, ["threadId", "hostId", "afterCursor"]) &&
           nonempty(target.threadId) && (target.hostId === undefined || target.hostId === "local") &&

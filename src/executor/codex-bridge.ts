@@ -1,9 +1,10 @@
+import { key } from '../core/ids.ts'
 import { realpathSync } from 'node:fs'
 import { delimiter } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { z } from 'zod'
-import { codexDesktopCalls, type DesktopCall } from './codex-desktop-client.ts'
+import { loadVendor,codexDesktopCalls, type DesktopCall } from './codex-desktop-client.ts'
 import { localCodexDispatchTurns } from './codex-history.ts'
 
 const message = z.object({
@@ -14,39 +15,120 @@ const message = z.object({
 })
 const thread = z.object({
   page: z.object({ order: z.enum(['newest_first', 'oldest_first']).optional() }).optional(),
-  thread: z.object({ id: z.string(), hostId: z.literal('local'), cwd: z.string(), status: z.object({ type: z.string() }) }),
+  thread: z.object({ id: z.string(), hostId: z.literal('local'), kind:z.string().optional(), cwd: z.string(), status: z.object({ type: z.string(),activeFlags:z.array(z.string()).optional() }) }),
   turns: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) })),
 })
-const receipt = z.object({ threadId: z.string(), deliveryId: z.string().uuid(), deliveryStatus: z.enum(['accepted', 'unconfirmed']) })
+const receipt = z.object({ threadId: z.string(), deliveryId: z.string().min(1),turnId:z.string().optional(),source:z.string().optional(), deliveryStatus: z.enum(['accepted', 'unconfirmed']) })
 
 export interface CodexFollowupBridge {
   read(threadId: string): Promise<z.infer<typeof thread>>
-  dispatchTurns?(threadId: string, prompt: string): Promise<string[]>
-  send(threadId: string, prompt: string): Promise<z.infer<typeof receipt>>
+  dispatchTurns?(threadId: string, prompt: string): Promise<{ turn: string; source: string }[]>
+  send(threadId: string, prompt: string, operationId?:string): Promise<z.infer<typeof receipt>>
 }
 
 export interface CodexTicketBridge extends CodexFollowupBridge {
-  lookupCreation?(requestId:string):Promise<string|undefined>
+  inspect?(id: string): Promise<z.infer<typeof thread> & { version: string; turnId?: string; itemCount: number }>
+  append?(input: {
+    operationId: string
+    threadId: string
+    observedTurnId: string
+    prompt: string
+    guard: (source?: string, watermark?: unknown, latest?: z.infer<typeof thread>['turns'][number]) => void
+  }): Promise<z.infer<typeof receipt>>
+  nativeReply?(input: object): Promise<{ status: string; text?: string }>
+  locate?(input: object): Promise<number | undefined>
+  watch?(
+    targets: { threadId: string; afterCursor?: string }[],
+    options: { timeoutMs: number; signal: AbortSignal },
+  ): Promise<{
+    polls: { thread: { id: string; hostId: string }; cursor?: string; changed?: boolean }[]
+    wake?: { threadId: string; hostId: string } | null
+    errors?: unknown[]
+  }>
+  lookupCreation?(requestId: string, prompt?: string): Promise<string | undefined>
   projects(): Promise<{ path: string; label: string }[]>
   create(title: string, prompt: string, requestId: string): Promise<string>
   creationTurns(id: string, prompt: string): Promise<string[]>
 }
 
 /** The ticket bridge over the Codex Desktop client built into dsh-superagent, bounded by `requestTimeoutMs` like the external one. */
-export function builtinCodexBridge(workspace: string, signal: AbortSignal, requestTimeoutMs = 45_000, allowedWorkspaces?: readonly string[],
-  calls: (roots: readonly string[]) => DesktopCall = codexDesktopCalls): CodexTicketBridge {
+export function builtinCodexBridge(
+  workspace: string,
+  signal: AbortSignal,
+  requestTimeoutMs = 45_000,
+  allowedWorkspaces?: readonly string[],
+  calls: (roots: readonly string[]) => DesktopCall = codexDesktopCalls,
+): CodexTicketBridge {
   workspace = realpathSync(workspace)
   const desktop = calls(allowedWorkspaces ?? [workspace])
-  return ticketBridge(workspace, signal, async (name, args) => {
+  const call: DesktopCall = async (name, args) => {
     signal.throwIfAborted()
-    const bounded = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)])
+    const bounded = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(requestTimeoutMs),
+      ...(args.signal instanceof AbortSignal ? [args.signal] : []),
+    ])
+    // Native waits are bounded but cannot be interrupted once submitted. Keep
+    // the batch occupied until the transport settles, even on local cancellation.
+    if (name === 'watch_codex_threads') {
+      bounded.throwIfAborted()
+      const result = await desktop(name, { ...args, signal: bounded, deadline: Date.now() + requestTimeoutMs })
+      bounded.throwIfAborted()
+      return result
+    }
     // A timed-out call may still complete in Codex Desktop; callers reconcile it as they do an MCP timeout.
     return await new Promise((resolve, reject) => {
-      const abort = () => { reject(bounded.reason instanceof Error ? bounded.reason : new Error(`Codex Desktop did not answer ${name} in time`)) }
+      const abort = () => {
+        reject(bounded.reason instanceof Error ? bounded.reason : new Error(`Codex Desktop did not answer ${name} in time`))
+      }
       bounded.addEventListener('abort', abort, { once: true })
-      desktop(name, args).then(resolve, reject).finally(() => { bounded.removeEventListener('abort', abort) })
+      const guard = args.guard
+      if (typeof guard === 'function')
+        args = {
+          ...args,
+          guard: (...values: unknown[]) => {
+            bounded.throwIfAborted()
+            guard(...values)
+          },
+        }
+      desktop(name, args)
+        .then(resolve, reject)
+        .finally(() => {
+          bounded.removeEventListener('abort', abort)
+        })
     })
-  })
+  }
+  const bridge = ticketBridge(workspace, signal, call, true)
+  bridge.lookupCreation = async (requestId, prompt) => {
+    if (!prompt) return
+    return z
+      .object({ threadId: z.string().uuid() })
+      .nullable()
+      .parse(await call('lookup_codex_thread_creation', { cwd: workspace, requestId, prompt }))?.threadId
+  }
+  bridge.nativeReply = async (input) => (await loadVendor()).readCodexNativeTurnResponse({ ...input, expectedCwd: workspace })
+  bridge.locate = async (input) =>
+    (await loadVendor()).readCodexNativeTurnResponse({ ...input, expectedCwd: workspace, dispatchOnly: true }).offset
+  bridge.append = async (input) => receipt.parse(await call('send_to_codex_thread', { ...input, workspace }))
+  bridge.watch = async (targets, options) => {
+    options.signal.throwIfAborted()
+    return z
+      .object({
+        polls: z.array(
+          z.object({
+            thread: z.object({ id: z.string(), hostId: z.literal('local') }),
+            cursor: z.string().optional(),
+            changed: z.boolean().optional(),
+          }),
+        ),
+        wake: z.object({ threadId: z.string(), hostId: z.literal('local') }).nullish(),
+        errors: z.array(z.unknown()).optional(),
+      })
+      .parse(
+        await call('watch_codex_threads', { workspace, targets: targets.map((t) => ({ ...t, hostId: 'local' })), ...options }),
+      )
+  }
+  return bridge
 }
 
 /** The ticket bridge over an external Codex Bridge MCP server, started as `node launcher`. */
@@ -100,8 +182,8 @@ export function codexBridge(node: string, launcher: string, workspace: string, s
   return bridge
 }
 
-function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall): CodexTicketBridge {
-  return {
+function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall,builtin=false): CodexTicketBridge {
+  const bridge:CodexTicketBridge={
     async projects() {
       return z.object({ projects: z.array(z.object({ path: z.string(), label: z.string() })) })
         .parse(await call('list_codex_projects', {})).projects
@@ -111,7 +193,7 @@ function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall)
         .parse(await call('start_codex_thread', { cwd: workspace, title, prompt, requestId }))
       return result.threadId
     },
-    creationTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal, undefined, 'create_thread'),
+    creationTurns: async (id, prompt) => (await localCodexDispatchTurns(workspace, id, prompt, signal, undefined, 'create_thread')).map(match => match.turn),
     dispatchTurns: (id, prompt) => localCodexDispatchTurns(workspace, id, prompt, signal),
     async read(id) {
       const { page, ...history } = thread.parse(await call('read_codex_thread', { threadId: id, turnLimit: 10 }))
@@ -119,10 +201,17 @@ function ticketBridge(workspace: string, signal: AbortSignal, call: DesktopCall)
       if (page?.order === 'newest_first') history.turns.reverse()
       return history
     },
-    async send(threadId, prompt) {
-      return receipt.parse(await call('send_to_codex_thread', { threadId, prompt }))
+    async send(threadId, prompt,operationId) {
+      return receipt.parse(await call('send_to_codex_thread', { threadId, prompt,...(builtin&&operationId?{operationId,workspace}:{}) }))
     },
   }
+  bridge.inspect=async id=>{
+    const snapshot=await bridge.read(id)
+    if(snapshot.thread.id!==id||realpathSync(snapshot.thread.cwd)!==workspace)throw Error('Thread binding changed')
+    const turn=snapshot.turns.at(-1)
+    return {...snapshot,version:key(JSON.stringify([snapshot.thread.status,turn])),turnId:turn?.id,itemCount:turn?.items.length??0}
+  }
+  return bridge
 }
 
 /** Match the exact submitted user input and only a final response from that same turn. */
@@ -131,7 +220,7 @@ export function codexFollowupTurns(history: Awaited<ReturnType<CodexFollowupBrid
     const messages = turn.items.flatMap(item => message.safeParse(item).data ?? [])
     if (!nativeTurns.includes(turn.id)
       && !messages.some(item => item.type === 'userMessage' && item.content?.map(part => part.text ?? '').join('') === prompt)) return []
-    const final = messages.reverse().find(item => item.type === 'agentMessage' && item.phase === 'final_answer')?.text
+    const final = messages.slice(messages.findLastIndex(item=>item.type==='userMessage'&&item.content?.map(p=>p.text??'').join('')===prompt)+1).reverse().find(item => item.type === 'agentMessage' && item.phase === 'final_answer')?.text
     return [{ id: turn.id, status: turn.status, final }]
   })
 }

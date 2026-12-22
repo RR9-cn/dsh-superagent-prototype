@@ -115,3 +115,208 @@ it.each(['ok','revised','switched','revoked','shared','paused','lost ownership']
   expect(send).toHaveBeenCalledTimes(mode==='ok'?1:0)
   expect(bridge.create).not.toHaveBeenCalled()
 })
+
+it.each([
+  'twice',
+  'rollover',
+  'lost',
+  'takeover',
+  'stale',
+  'revise',
+  'soft',
+  'ended',
+  'race',
+  'countdown',
+  'revoked',
+  'veto',
+  'cursor',
+  'hidden',
+  'missing',
+  'disconnected',
+  'wrongTurn',
+])('reconciles active ticket with isolated Desktop (%s)', async (mode) => {
+  const { realpathSync } = await import('node:fs')
+  const { CodexExecutor } = await import('../src/executor/codex-executor.ts')
+  const { DeliveryCommands } = await import('../src/app/delivery-commands.ts')
+  const workspace = realpathSync(directory)
+  const t = ticket(),
+    m = new MatterMemory(store).list().find((r) => r.id === t.matterId)!
+  m.commitments = ['first', 'second', 'third']
+  store.set(family<typeof m>('matter:')(m.id), m)
+  store.saveSettings({ executor: { autonomy: { version: 1, ceiling: 'direct', rules: [] } } })
+  const { initiative, workStep, holdStep } = await import('../src/app/work-steps.ts')
+  if (mode === 'veto' || mode === 'missing') store.set(initiative, 'announce')
+  const commands = new DeliveryCommands(store, {
+    policy: () => ({ version: 'p', revalidate: () => true }) as any,
+    paused: () => false,
+    schedule: () => {},
+    target: async () => undefined,
+  })
+  const fact = (id: string) => ({ id, source: 'test', matter: m.id, text: 'same material', version: '1', commitment: id })
+  const issue = (action: any, id: string) =>
+    store.atomic(() => commands.issue(m.id, action, [fact(id)], { workspace, threadId: 'T' }, 'check', id))
+  const opened = issue({ kind: 'open', goal: 'investigate', doneWhen: ['tests'] }, 'first')
+  const ticketId = opened.ticket
+  let root = ''
+  const turns: { id: string; items: any[]; status: string }[] = []
+  const prompts: string[] = []
+  const item = (text: string) => ({ type: 'userMessage', content: [{ text }] })
+  const bridge: import('../src/executor/codex-bridge.ts').CodexTicketBridge = {
+    create: vi.fn(),
+    creationTurns: vi.fn(),
+    projects: vi.fn(),
+    read: async () => ({
+      thread: {
+        id: 'T',
+        hostId: 'local',
+        cwd: workspace,
+        status: { type: turns.at(-1)?.status === 'inProgress' ? 'active' : 'idle' },
+      },
+      turns: structuredClone(turns),
+    }),
+    send: async (_, prompt, id) => {
+      root = id!
+      turns.push({ id: 'R1', items: [item(prompt)], status: 'inProgress' })
+      return { threadId: 'T', deliveryId: id!, turnId: 'R1', deliveryStatus: 'accepted' }
+    },
+    append: async ({ prompt, operationId, guard }) => {
+      guard(mode === 'hidden' ? 'source' : undefined, { status: 'available' })
+      prompts.push(prompt)
+      if (mode === 'lost') throw Error('network')
+      if (mode === 'rollover') {
+        turns[0]!.status = 'completed'
+        turns.push({ id: 'R2', items: [], status: 'inProgress' })
+      }
+      if (mode !== 'hidden')
+        turns
+          .at(-1)!
+          .items.push({
+            type: 'toolOutput',
+            output:
+              '<codex_delegation>\n  <source_thread_id>agent</source_thread_id>\n  <input>' +
+              prompt +
+              '</input>\n</codex_delegation>',
+          })
+      return {
+        threadId: 'T',
+        deliveryId: operationId,
+        turnId: mode === 'wrongTurn' ? 'R2' : turns.at(-1)!.id,
+        deliveryStatus: 'accepted',
+      }
+    },
+  }
+  const seen: (string | undefined)[] = []
+  if (mode === 'hidden') bridge.nativeReply=async()=>({status:'completed',text:'final'})
+  if (mode === 'hidden')
+    bridge.locate = async (args: any) => (args.executorThreadId === 'source' && prompts.includes(args.prompt) ? 220 : undefined)
+  if (mode === 'cursor' || mode === 'disconnected')
+    bridge.watch = async (targets) => {
+      seen.push(targets[0]?.afterCursor)
+      if (mode === 'disconnected' && seen.length === 2) throw Error('invalid cursor')
+      return { polls: [{ thread: { id: 'T', hostId: 'local' }, cursor: 'C1', changed: seen.length === 1 }] }
+    }
+  const report = vi.fn()
+  const make = () => {
+    const executor = new CodexExecutor(
+      store,
+      new Effects(store, new HealthBoard(), () => clock),
+      { workspaces: [workspace], inputQuietMs: 0, dingTalkCli: 'fake', dingTalkProfile: 'fake' },
+      () => ({ assignmentStarted: vi.fn(), report }) as any,
+      () => true,
+      () => false,
+      new AbortController().signal,
+      () => bridge,
+    )
+    executor['readTurns'] = async () => []
+    return executor
+  }
+  let executor = make()
+  const run = () =>
+    executor['advance'](ticketId).catch((e) => {
+      if (e.constructor.name !== 'PollAgain' && e.message !== 'network') throw e
+    })
+  const states = () =>
+    store.db
+      .prepare('SELECT state FROM matter_dispatch WHERE ticket=? ORDER BY rowid')
+      .all(ticketId)
+      .map((r) => r.state)
+  if (mode === 'veto' || mode === 'missing') {
+    const step = store.get(workStep(ticketId))!
+    const visibleAt = new Date(Date.now() - 10000).toISOString()
+    store.set(workStep(ticketId), { ...step, proposedAt: visibleAt, visibleAt, dueAt: new Date(Date.now() - 1000).toISOString() })
+  }
+  await run()
+  expect(states()).toEqual(['running'])
+  if (mode === 'cursor' || mode === 'disconnected') {
+    await vi.waitFor(() => expect(seen).toHaveLength(1))
+    await run()
+    expect(store.db.prepare("SELECT receipt->>'$.cursor' cursor FROM matter_dispatch WHERE id=?").get(root)?.cursor).toBe('C1')
+    await vi.waitFor(() => expect(seen).toHaveLength(2))
+    if (mode === 'cursor') executor = make()
+    await run()
+    await vi.waitFor(() => expect(seen).toEqual([undefined, 'C1', mode === 'cursor' ? 'C1' : undefined]))
+    return
+  }
+  const supply = { kind: 'supply', ticketId }
+  issue(
+    ['revise', 'soft'].includes(mode)
+      ? { kind: 'revise', ticketId, goal: 'changed', doneWhen: ['new'], stopScope: mode === 'soft' ? 'wholeTask' : undefined }
+      : supply,
+    'second',
+  )
+  if (['twice', 'hidden'].includes(mode)) issue(supply, 'third')
+  if (mode === 'takeover') turns[0]!.items.push(item('user'))
+  if (mode === 'ended') turns[0]!.status = 'completed'
+  if (mode === 'stale') store.set(family<typeof m>('matter:')(m.id), { ...m, commitments: ['first'] })
+  if (mode === 'revoked') store.saveSettings({})
+  if (mode === 'countdown') {
+    const { initiative } = await import('../src/app/work-steps.ts')
+    store.set(initiative, 'announce')
+  }
+  if (mode === 'race') await Promise.all([run(), run()])
+  else await run()
+  if (mode === 'veto' || mode === 'missing') {
+    const step = store.get(workStep(ticketId))!
+    expect(step.id).not.toBe(root)
+    expect(states()).toEqual(['running', 'pending'])
+    if (mode === 'veto') expect(holdStep(store, ticketId, step.id, 'operator')).toBeDefined()
+    await run()
+    expect(prompts).toHaveLength(0)
+    expect(states()).toEqual(['running', mode === 'veto' ? 'held' : 'pending'])
+    return
+  }
+  executor = make()
+  await run()
+  if (mode === 'wrongTurn') {
+    expect(states()).toEqual(['running', 'unknown'])
+    expect(prompts).toHaveLength(1)
+    return
+  }
+  if (['takeover', 'stale', 'ended', 'countdown', 'revoked'].includes(mode)) {
+    expect(prompts).toHaveLength(0)
+    expect(states()[1]).toBe('held')
+    return
+  }
+  if (mode === 'lost') {
+    expect(states()).toEqual(['running', 'unknown'])
+    turns[0]!.items.push(item(prompts[0]!))
+    await run()
+  }
+  const twice = ['twice', 'hidden'].includes(mode)
+  if (twice) {
+    await run()
+    await run()
+  }
+  if (mode === 'soft') expect(prompts[0]).toContain('Stop work on this entire ticket')
+  if (mode === 'revise') expect(store.tickets.get(ticketId)?.brief?.doneWhen).toEqual(['new'])
+  expect(prompts).toHaveLength(twice ? 2 : 1)
+  expect(states()).toEqual(
+    mode === 'rollover' ? ['completed', 'running'] : twice ? ['running', 'delivered', 'delivered'] : ['running', 'delivered'],
+  )
+  expect(report).not.toHaveBeenCalled()
+  turns.at(-1)!.status = 'completed'
+  turns.at(-1)!.items.push({ type: 'agentMessage', phase: 'final_answer', text: 'final' })
+  await run()
+  expect(report).toHaveBeenCalledWith(ticketId, expect.objectContaining({ summary: 'final' }))
+  expect(store.db.prepare('SELECT turn FROM matter_dispatch WHERE id=?').get(root)?.turn).toBe('R1')
+})

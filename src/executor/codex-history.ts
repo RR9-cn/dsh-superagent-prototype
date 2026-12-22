@@ -21,7 +21,7 @@ export async function originalRollout(home: string, row?: ThreadRow): Promise<st
 
 /** Native Desktop continuations are persisted as tool receipts, not as regular user messages. */
 export async function localCodexDispatchTurns(workspace: string, threadId: string, prompt: string, signal: AbortSignal,
-  codexHome = process.env.CODEX_HOME || join(homedir(), '.codex'), operation = 'send_message_to_thread'): Promise<string[]> {
+  codexHome = process.env.CODEX_HOME || join(homedir(), '.codex'), operation = 'send_message_to_thread') {
   if (!/^[\da-f-]{36}$/i.test(threadId) || !prompt) return []
   const home = await realpath(codexHome)
   const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true })
@@ -36,7 +36,7 @@ export async function localCodexDispatchTurns(workspace: string, threadId: strin
   const stream = createReadStream(file, { signal, encoding: 'utf8' })
   const lines = createInterface({ input: stream, crlfDelay: Infinity })
   const contexts = new Set<string>()
-  const matches: string[] = []
+  const matches: { turn: string; source: string }[] = []
   try {
     for await (const line of lines) {
       if (line.length > 100_000 || (!line.includes('"turn_context"') && !line.includes(operation))) continue
@@ -51,8 +51,8 @@ export async function localCodexDispatchTurns(workspace: string, threadId: strin
         || payload.name !== operation || typeof payload.output !== 'string') continue
       const turn = payload.internal_chat_message_metadata_passthrough?.turn_id
       if (typeof turn !== 'string' || !contexts.has(turn)) continue
-      const envelope = /^<codex_delegation>\n  <source_thread_id>[\da-f-]{36}<\/source_thread_id>\n  <input>([\s\S]*)<\/input>\n<\/codex_delegation>$/.exec(payload.output)
-      if (envelope && (envelope[1] === prompt || envelope[1] === escape(prompt))) matches.push(turn)
+      const envelope = /^<codex_delegation>\n  <source_thread_id>([\da-f-]{36})<\/source_thread_id>\n  <input>([\s\S]*)<\/input>\n<\/codex_delegation>$/.exec(payload.output)
+      if (envelope && (envelope[2] === prompt || envelope[2] === escape(prompt))) matches.push({ turn, source: envelope[1]! })
     }
   } finally {
     lines.close()

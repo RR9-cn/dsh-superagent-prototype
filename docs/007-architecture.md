@@ -139,6 +139,8 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/executor/codex-desktop-client.ts` | Loads the Codex Bridge vendored in `vendor/codex-bridge` at runtime and performs its project, create, read, send and status operations in process |
 | `src/app/codex-connection.ts` | The Connections settings view: the relay's registration in Codex's `config.toml` and its last check, the account, the dispatch roots and the chats bound to open Tickets; and pointing the relay at the vendored supervisor |
 | `src/executor/codex-executor.ts` | Direct Codex ticket dispatch, durable execution binding and turn verification |
+| `src/executor/codex-position.ts` | Matches new Desktop inputs to the recorded pre-send position |
+| `src/executor/codex-watch.ts` | Batches cancellable Desktop waits and schedules reconciliation |
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
 | `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
 | `src/executor/codex-thread-log.ts` | The turns of one Codex chat from its rollout: who started each (the operator's composer or an app tool such as DSH), what the operator typed, tool records and end state |
@@ -199,6 +201,7 @@ The bundle patch inserts the main plugin and its Main and Worker presets. DingTa
 | `tests/collection.spec.ts` | Isolated collection, restart deduplication, scope and Jenkins opt-in checks |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
+| `tests/codex-watch.spec.ts` | Native waits, dispatch positions, rollout proof and schema migration |
 | `tests/codex-connection.spec.ts` | Reading and rewriting the relay's entry in Codex's `config.toml`, and the built-in client's calls, workspace limit and timeout |
 | `tests/matter-planner.spec.ts` | Matter planning, grants, dispatch races, takeover and acceptance |
 | `tests/matter-flow.spec.ts` | Stable ownership, dispatch boundaries, operator results, blocker and reminder replay |

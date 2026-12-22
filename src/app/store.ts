@@ -1,4 +1,4 @@
-import { enqueueFact } from '../core/matter-decisions.ts'
+import { enqueueFact, latestExecution } from '../core/matter-decisions.ts'
 import type { Matter } from './matter-memory.ts'
 import { checkMatterDatabase, createMatterDatabase } from './matter-schema.ts'
 import { retiredSource } from '../sources/kind.ts'
@@ -303,7 +303,7 @@ export class Store implements Repositories {
       const version=key(JSON.stringify(result))
       const status='state' in result ? result.state : result.outcome
       if(!record.run(owner,source,version,status,result.at).changes)continue
-      const operation=this.db.prepare("SELECT id,state,turn FROM matter_dispatch WHERE ticket=? AND assignment=? AND state<>'queued' ORDER BY rowid DESC LIMIT 1").get(ticket.id,assignment?.id??'')
+      const operation=latestExecution(this.db,ticket.id,assignment?.id??'')
       const question=ticket.attention
       if(status==='progress'&&!question&&!report?.answers?.length)continue
       enqueueFact(this.db,owner,key(source,version),{kind:question?'attention':'report',matter:owner,ticket:ticket.id,

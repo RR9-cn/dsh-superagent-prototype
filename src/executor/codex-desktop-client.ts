@@ -12,16 +12,18 @@ import { packagePath } from '../infra/paths.ts'
 export interface DesktopProject { projectKind?: string; hostId?: string; path?: string; label?: string; projectId?: string }
 interface Delivery {
   status(): Promise<{ available: boolean; socketPath?: string; localProjects?: number; reason?: string }>
-  request(operation: string, args: Record<string, unknown>, options?: { scopeBinding?: unknown }): Promise<any>
-  inspect(threadId: string): Promise<{ thread: { cwd: string }; scopeBinding?: unknown }>
+  request(operation: string, args: Record<string, unknown>, options?: { scopeBinding?: unknown; deadline?:number;signal?:AbortSignal }): Promise<any>
+  inspect(threadId: string, cwd?:string, options?:{deadline?:number}): Promise<{ thread: { cwd: string }; scopeBinding?: unknown }>
   withThread<T>(threadId: string, operation: () => Promise<T>): Promise<T>
-  send(input: { threadId: string; prompt: string; name?: string; onPrepared?: (receipt: unknown) => void }): Promise<{ deliveryStatus: string }>
+  send(input: { threadId: string; prompt: string; cwd?:string; name?: string; onPrepared?: (receipt: unknown, inspected:unknown) => void }): Promise<{ deliveryStatus: string; turnId?:string }>
+  lookupCreation(input:{cwd:string;requestId:string;prompt:string}):Promise<{threadId:string}|null>
   create(input: { cwd: string; prompt: string; name: string; requestId: string }): Promise<{ threadId: string; projectId?: string; reused?: boolean }>
 }
 interface Security { assertCwd(path: string): void; summary(): { allowedRoots: unknown } }
 export interface AccountContext { status: string; fingerprint: string | null; reason: string }
 export interface RelayConfig { relayThreadId?: string }
 interface Vendor {
+  readCodexNativeTurnResponse(input:object):{status:string;offset?:number;text?:string}
   DesktopTaskDelivery: new (options: { relay: unknown; security: Security; accountContext: () => { codex: string } }) => Delivery
   NativeDesktopRelay: new () => unknown
   BridgeSecurityPolicy: new (env: Record<string, string | undefined>) => Security
@@ -44,9 +46,9 @@ export function loadVendor(): Promise<Vendor> {
   vendor ??= (async () => {
     const root = vendorRoot()
     const load = (name: string) => import(pathToFileURL(join(root, 'src', `${name}.mjs`)).href) as Promise<Record<string, unknown>>
-    const [delivery, relay, security, account, platform] = await Promise.all(['thread-delivery', 'native-relay', 'security-policy',
-      'codex-account-context', 'platform'].map(load))
-    return { ...delivery, ...relay, ...security, ...account, ...platform } as unknown as Vendor
+    const [delivery, relay, security, account, platform,response] = await Promise.all(['thread-delivery', 'native-relay', 'security-policy',
+      'codex-account-context', 'platform','codex-native-response'].map(load))
+    return { ...response,...delivery, ...relay, ...security, ...account, ...platform } as unknown as Vendor
   })().catch(error => { vendor = undefined; throw error })
   return vendor
 }
@@ -92,6 +94,22 @@ async function run(name: string, args: Record<string, unknown>, security: Securi
       const response = await delivery.request('list_projects', {})
       return { projects: (response.projects as DesktopProject[]).filter(project => allowed(security, project)) }
     }
+    case 'watch_codex_threads': {
+      const targets=args.targets as {threadId:string}[]
+      if(!targets.length||targets.length>8) throw Error('Invalid watch batch')
+      const signal=args.signal as AbortSignal
+      const deadline=()=>Math.min(Date.now()+30000,Number(args.deadline))
+      for(const target of targets){
+        signal.throwIfAborted()
+        const info=await delivery.inspect(target.threadId,String(args.workspace),{deadline:deadline()})
+        signal.throwIfAborted()
+        if(realpathSync(info.thread.cwd)!==args.workspace)throw Error('Watch workspace changed')
+      }
+      signal.throwIfAborted()
+      const until=deadline()
+      const timeoutMs=Math.max(0,Math.min(Number(args.timeoutMs),until-Date.now()-1000))
+      return delivery.request('wait_threads',{targets,timeoutMs},{deadline:until,signal})
+    }
     case 'read_codex_thread': {
       const threadId = String(args.threadId)
       const inspected = await delivery.inspect(threadId)
@@ -101,6 +119,8 @@ async function run(name: string, args: Record<string, unknown>, security: Securi
       security.assertCwd(response.thread.cwd)
       return response
     }
+    case 'lookup_codex_thread_creation':
+      return delivery.lookupCreation({cwd:String(args.cwd),requestId:String(args.requestId),prompt:String(args.prompt)})
     case 'start_codex_thread': {
       const cwd = String(args.cwd)
       security.assertCwd(cwd)
@@ -110,12 +130,22 @@ async function run(name: string, args: Record<string, unknown>, security: Securi
     }
     case 'send_to_codex_thread': {
       const threadId = String(args.threadId)
-      const deliveryId = randomUUID()
+      const deliveryId = String(args.operationId ?? randomUUID())
+      let source:string|undefined
       let prepared = false
       try {
         const sent = await delivery.withThread(threadId, () => delivery.send({ threadId, prompt: String(args.prompt),
-          onPrepared: () => { prepared = true } }))
-        return { threadId, deliveryId, deliveryStatus: sent.deliveryStatus }
+          cwd:args.workspace as string|undefined,
+          onPrepared: (value:any, inspected:any) => {
+            source=value?.responseObservation?.executorThreadId??undefined
+            if(args.observedTurnId && value.previousTurnId!==args.observedTurnId) throw Error('Observed turn changed')
+            if(typeof args.guard==='function'){
+              if(!source||inspected.thread.status?.type!=='active'||inspected.thread.status.activeFlags?.length)throw Error('Original execution no longer active')
+              args.guard(source,value?.responseObservation?.watermark,inspected.latestTurn)
+            }
+            prepared = true
+          } }))
+        return { threadId, deliveryId, ...(sent.turnId && {turnId:sent.turnId}), ...(source && {source}), deliveryStatus: sent.deliveryStatus }
       } catch (error) {
         // Once the prompt was prepared for Desktop, the send may have happened: report it as unconfirmed for reconciliation.
         if (!prepared) throw error
