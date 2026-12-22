@@ -161,21 +161,6 @@ it('preserves matter, original grant and immutable assignment history across res
   expect(store.db.prepare('pragma foreign_key_check').all()).toEqual([])
 })
 
-it('reuses a frozen acceptance result across concurrent requests and restart, never across evidence revisions',async()=>{
-  const {acceptanceGate}=await import('../src/app/acceptance.ts')
-  const review=vi.fn(async()=>({outcome:'uncertain' as const,checks:[],reason:'缺少可验证结果'}))
-  const input={delivery:{ticket:'t',assignment:'a',version:'1'},requests:[],evidence:[],result:'完成'}
-  const gate=acceptanceGate(store.db,review)
-  await Promise.all([gate(input),gate(input)])
-  store.close()
-  store=new Store(join(root,'test.db'),undefined,true)
-  const recovered=acceptanceGate(store.db,review)
-  expect((await recovered(input)).outcome).toBe('uncertain')
-  expect(review).toHaveBeenCalledTimes(1)
-  await recovered({...input,delivery:{...input.delivery,version:'2'}})
-  expect(review).toHaveBeenCalledTimes(2)
-})
-
 it('intersects actions and reports permissions, unsupported capabilities and team locks independently',async()=>{
   const {evaluateScope}=await import('../src/core/scope.ts')
   const config=store.settings().executor.autonomy!

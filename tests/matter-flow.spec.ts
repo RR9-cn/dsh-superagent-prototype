@@ -1,9 +1,4 @@
-import { Collection } from '../src/app/collection/index.ts'
 import { key } from '../src/core/index.ts'
-import { CollectionStore } from '../src/app/collection/store.ts'
-import { DingTalkCollection } from '../src/app/collection/dingtalk.ts'
-import { JenkinsCollection } from '../src/app/collection/jenkins.ts'
-import { CodexCollection } from '../src/app/collection/codex.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,93 +121,6 @@ it('keeps necessary approvals visible and refuses stale edits',()=>{
   expect(mateSnapshot(store).tickets[0]?.stage).toBe('person')
 })
 
-it('shares one live source cursor through zero, overlapping and ended deliveries, restart and pause',async()=>{
-  const {FollowConsumer}=await import('../src/app/follow-consumer.ts')
-  const {openWorks,recordAttribution}=await import('../src/app/attribution.ts')
-  const now=Date.parse(at(55)), signal=new AbortController().signal
-  let denied=''
-  const start=()=>{
-    const journal=new CollectionStore(store)
-    const ding=new DingTalkCollection(journal,{cli:'fake',profile:'corp:me'},vi.fn(),signal,()=>true)
-    const collection=new Collection(journal,{dingtalk:ding,codex:new CodexCollection(journal,[],signal),
-      jenkins:new JenkinsCollection(journal,undefined,signal)},signal,()=>({state:'unavailable'}))
-    const follow=new FollowConsumer(journal,collection,()=>false,t=>t.id!==denied,true,()=>now,true)
-    follow.start()
-    return {follow,journal,account:ding.account}
-  }
-  let system=start()
-  const work=(target:string)=>openWorks(store,now,true).find(w=>w.id===target)!
-  const add=(messageId:string,target?:string)=>{
-    const trigger={id:key('dingtalk','chat',messageId),source:'dingtalk',actor:{source:'dingtalk',id:'someone'},human:true,
-      at:at(54),text:'混剪结果 '+messageId,threads:[],meta:{conversationId:'chat',messageId,senderId:'someone',threadRootId:messageId,quotedMessageId:'shared'}}
-    store.triggers.save(trigger)
-    store.triggers.saveDisposition(trigger.id,{fanout:[],at:trigger.at,recordedOnly:true})
-    if(target) recordAttribution(store,trigger,{work:work(target),via:'judgment',candidates:[]},trigger.at)
-    system.journal.put('dingtalk',system.account,{id:key('chat',messageId),group:'chat',kind:'message',at:Date.parse(trigger.at),
-      text:trigger.text,detail:{message:messageId,sender:'someone',quote:'shared'}})
-    return trigger.id
-  }
-  const batch=(target:string)=>system.follow.liveBatch(work(target))
-  const confirm=async(target:string,trigger:string)=>{
-    await vi.waitFor(()=>expect(batch(target)?.evidence.map(e=>e.id)).toEqual([trigger]))
-    const current=batch(target)!
-    expect(current.valid()).toBe(true)
-    store.atomic(()=>current.confirm({kind:'record',constraints:[],unresolved:[]}))
-    expect(current.valid()).toBe(false)
-  }
-  const change=(action:'pause'|'resume')=>{
-    const rev=Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(id)?.rev)
-    expect(new MatterMemory(store).change(id,rev,action,'','fact')).toBe(true)
-    system.follow.refresh()
-  }
-  try {
-    await confirm(id,add('first',id))
-    const binding=store.db.prepare('SELECT * FROM follow_binding').all()
-    expect(binding).toMatchObject([{work_id:id,group_id:'chat'}])
-    const shared=add('shared',id)
-    const tickets=['a','b'].map(name=>{
-      const ticket=make(name)
-      ticket.mandate.grant!.source=shared
-      return {...ticket,origin:{triggerId:shared,triggerIds:[shared]}}
-    })
-    tickets.forEach(t=>store.tickets.save(t))
-    system.follow.refresh()
-    const ambiguous=add('overlap')
-    const direct=add('only-b','b')
-    await confirm(id,ambiguous)
-    expect(batch('a')?.evidence).toEqual([])
-    const pending=batch('b')!
-    denied='b'
-    expect(pending.valid()).toBe(false)
-    expect(batch('b')).toBeUndefined()
-    expect(system.follow.view().scopes).toEqual([])
-    denied=''
-    await confirm('b',direct)
-    expect(system.follow.stepValid('b',pending.proof)).toBe(true)
-    expect(system.follow.stepValid('a',pending.proof)).toBe(false)
-    denied='b'
-    expect(system.follow.stepValid('b',pending.proof)).toBe(false)
-    denied=''
-    system.follow.stop()
-    store.close()
-    store=new Store(join(dir,'test.db'),undefined,true)
-    system=start()
-    await vi.waitFor(()=>expect(batch('b')?.evidence).toEqual([]))
-    tickets.forEach(t=>store.tickets.save({...t,ended:{at:at(55),by:'executor',outcome:'completed'}}))
-    system.follow.refresh()
-    const cursor = system.follow.view().scopes[0]!.lastSeq
-    change('pause')
-    const late=add('late')
-    expect(batch(id)).toBeUndefined()
-    change('resume')
-    expect(system.follow.view().scopes[0]!.lastSeq).toBe(cursor)
-    await confirm(id,late)
-    expect(system.follow.view().scopes).toMatchObject([{work:id,confirmed:4,pending:0}])
-    expect(store.db.prepare('SELECT * FROM follow_binding').all()).toEqual(binding)
-    expect(store.db.prepare('SELECT work_id FROM follow_batch ORDER BY rowid').all().map(row=>row.work_id)).toEqual([id,id,'b',id])
-  } finally {system.follow.stop()}
-})
-
 it('keeps record-only matters out of completed, stopped and active until explicitly closed', () => {
   const memory = new MatterMemory(store)
   const host = { store } as Parameters<typeof workList>[0]
@@ -242,31 +150,6 @@ it('searches evidence across groups, excludes denied matters and distinguishes c
   expect(list('stopped').total).toBe(0)
 })
 
-it('refuses every legacy matter proposal without a dispatch decision',async()=>{
-  const {Effects}=await import('../src/app/effects.ts')
-  const {HealthBoard}=await import('../src/infra/health.ts')
-  const {initiative,workSteps,currentStep,holdStep,STEP_COUNTDOWN_MS}=await import('../src/app/work-steps.ts')
-  let now=Date.parse(at(55))
-  const effects=new Effects(store,new HealthBoard(),()=>now)
-  const ticket=make('candidate')
-  store.tickets.save(ticket)
-  const note=vi.fn()
-  const propose=workSteps({store,effects,engine:{note},authorized:()=>true,paused:()=>false,now:()=>now})
-  const proposal={workId:ticket.id,kind:'ticket' as const,title,reason:'收到新证据',evidence:[]}
-  try {
-    expect(propose({...proposal,id:'release',step:'合并并发布'})).toBe(false)
-    for(const level of ['remind','ask'] as const){
-      store.set(initiative,level)
-      expect(propose({...proposal,id:level,step:'核对上传进度'})).toBe(false)
-      now+=STEP_COUNTDOWN_MS+1
-      await effects.idle()
-      expect(currentStep(store,ticket.id)).toBeUndefined()
-      expect(note).not.toHaveBeenCalled()
-      expect(holdStep(store,ticket.id,level,'Mate')).toBeUndefined()
-    }
-  } finally { await effects.drain() }
-})
-
 it('unions only owned evidence and deduplicates Codex sessions shared by child tickets',async()=>{
   const {workChats}=await import('../src/app/attribution.ts')
   const {SourceRegistry}=await import('../src/sources/registry.ts')
@@ -286,65 +169,6 @@ it('unions only owned evidence and deduplicates Codex sessions shared by child t
   expect(detail.aggregate?.sources.map(s=>s.group)).toEqual(['chat','private','shared'])
   expect(detail.events.filter(e=>e.kind==='message')).toMatchObject([{direct:true,text:'[图片]',origin:{conversationId:'private'}}])
   expect(JSON.stringify(detail)).not.toMatch(/separate|SECRET/)
-})
-
-it('reviews short corrections against nearby attributed messages and follows once in original order',async()=>{
-  const {DiscoveryConsumer}=await import('../src/app/discovery-consumer.ts')
-  const {FollowConsumer}=await import('../src/app/follow-consumer.ts')
-  const {openWorks,attribution}=await import('../src/app/attribution.ts')
-  const {receiveDingTalk}=await import('../src/sources/dingtalk.ts')
-  const signal=new AbortController().signal
-  const journal=new CollectionStore(store)
-  const ding=new DingTalkCollection(journal,{cli:'fake',profile:'corp:me'},vi.fn(),signal,()=>true)
-  const collection=new Collection(journal,{dingtalk:ding,codex:new CodexCollection(journal,[],signal),
-    jenkins:new JenkinsCollection(journal,undefined,signal)},signal,()=>({state:'listening'}))
-  let now=Date.parse(at(1))
-  const judge=vi.fn(async(input:object)=>({decisions:(input as {messages:{message_id:string}[]}).messages.map(({message_id})=>
-    ({kind:'existing' as const,message_id,work_id:id,reason:'同一事项'}))}))
-  const discovery=new DiscoveryConsumer(journal,collection,'live',{paused:()=>false,judge,
-    receive:event=>receiveDingTalk({scope:{},getTrigger:key=>store.triggers.get(key),getReference:key=>store.triggers.get(key),
-      confirmMention:()=>false,receive:trigger=>{
-        store.triggers.save(trigger)
-        store.triggers.saveDisposition(trigger.id,{fanout:[],at:trigger.at,recordedOnly:true})
-        return 'stored'
-      }},event)},true,()=>now,{matterEnabled:true})
-  const follow=new FollowConsumer(journal,collection,()=>false,()=>true,true,()=>now,true)
-  const send=(messageId:string,text:string,senderId='author')=>{
-    const event={conversationId:'chat',messageId,senderId,text,at:new Date(now).toISOString(),human:true as const}
-    ding.live({conversation_id:'chat',message_id:messageId,sender_open_dingtalk_id:senderId,create_time:now,content:text},'all-group')
-    discovery.admit(event,false)
-    return event
-  }
-  const batch=()=>follow.liveBatch(openWorks(store,now,true).find(w=>w.id===id)!)
-  const wake=()=>journal.put('dingtalk',ding.account,{id:key('other','wake'),group:'other',kind:'message',at:now,text:'wake',detail:{message:'wake',sender:'someone'}})
-  discovery.start()
-  follow.start()
-  try {
-    send('msg','官网 iOS 下载需要调整')
-    await vi.waitFor(()=>expect(store.triggers.get(key('dingtalk','chat','msg'))).toBeDefined())
-    now+=1000
-    send('first','1.1.3')
-    now+=1000
-    const last=send('second','1.1.13')
-    send('unrelated','2.0.7','other')
-    send('ack','收到')
-    await vi.waitFor(()=>expect(discovery.view().counts).toContainEqual({state:'candidate',count:4}))
-    now+=121000
-    wake()
-    const trigger=(m:string)=>key('dingtalk','chat',m)
-    await vi.waitFor(()=>expect(store.get(attribution(trigger('second')))?.workId).toBe(id))
-    expect(store.get(attribution(trigger('unrelated')))).toBeUndefined()
-    expect(store.get(attribution(trigger('ack')))).toBeUndefined()
-    follow.refresh()
-    await vi.waitFor(()=>expect(batch()?.evidence.map(e=>e.id)).toEqual([trigger('first'),trigger('second')]))
-    const current=batch()!
-    store.atomic(()=>current.confirm({kind:'record',constraints:[],unresolved:[]}))
-    discovery.admit(last,false)
-    follow.refresh()
-    await vi.waitFor(()=>expect(batch()?.evidence).toEqual([]))
-    expect(judge).toHaveBeenCalledTimes(1)
-    expect(store.tickets.list()).toEqual([])
-  } finally {follow.stop();discovery.stop()}
 })
 
 it('offers all human replies after dispatch without classifying their subject',()=>{

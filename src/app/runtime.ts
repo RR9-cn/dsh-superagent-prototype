@@ -1,5 +1,5 @@
 import {workerTransport} from './worker-runtime.ts'
-import {ReviewAgent} from './review-agent.ts'
+import { ReviewArchive } from './review-archive.ts'
 import {randomUUID} from 'node:crypto'
 import { MainInbox } from './main-inbox.ts'
 import { startPersonal } from './personal-feishu/index.ts'
@@ -42,7 +42,7 @@ import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor } from '../executor/codex-executor.ts'
 import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
-import { DINGTALK, dingTalkKind, dingTalkMeta, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
+import { DINGTALK, dingTalkKind, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
 import { family, KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { TextCache } from './cache.ts'
@@ -117,7 +117,7 @@ export class Runtime extends Service implements SourceHost {
   readonly prompts: Prompts
   readonly effects: Effects
 
-  private readonly reviewAgent:ReviewAgent
+  private readonly reviewArchive:ReviewArchive
   private evals?: EvalApi
   private readonly inbox:MainInbox
   private personalScope?:AbortController
@@ -205,9 +205,9 @@ export class Runtime extends Service implements SourceHost {
       }
       const codexMemoryRoots = machine.codexProjectPaths
       // Maintenance of historical sessions only. Matter Workers own acceptance.
-      this.reviewAgent=new ReviewAgent(ctx,machine.stateDir,this.lifetime)
+      this.reviewArchive=new ReviewArchive(ctx,machine.stateDir,this.lifetime)
       effects.handle('review-session-archive',async()=>{
-        const more=await this.reviewAgent.archiveFinished(new Set())
+        const more=await this.reviewArchive.archiveFinished(new Set())
         throw new PollAgain('Next background session archive check',more?250:15000)
       },{limit:()=>this.closing()?0:1})
       if(!effects.pending('review-session-archive','background'))effects.enqueue('review-session-archive','background',{})
@@ -292,7 +292,6 @@ export class Runtime extends Service implements SourceHost {
             observe: (value, from, to) => {
               try { dingTalkCollection?.memoryWindow(value, from, to) } catch (error) { report(error) }
             },
-            review: id => effects.enqueue('dingtalk-memory-review', id, { messageId: id }),
             retain: (conversationId, direct, text) =>
               !!matters && !routineAcknowledgement(text) && (direct || matters.linked('DingTalk', conversationId)) })
         }
@@ -328,7 +327,6 @@ export class Runtime extends Service implements SourceHost {
             if (memory) store.forgetTicketProgress(event.data.ticketId)
           }
         } })
-      const allowMemoryReview = () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true
       const authorized = (ticket: Ticket) => {
         const current=policy()
         return current.version===ticket.mandate.policyVersion && current.revalidate(ticket.mandate)
@@ -401,14 +399,6 @@ export class Runtime extends Service implements SourceHost {
           codexReviews:(workspace,threadId,from,to)=>this.collection?.recordedCodexReviews(workspace,threadId,from,to)??Promise.resolve([]),
         })
       }
-      if (memory && direct && machine.dingTalkMemoryPull !== false) {
-        effects.handle('dingtalk-memory-review', async ({ messageId }) => {
-          const message = store.read.dingTalkPulledMessage(messageId)
-          const ticket = message && memory.matchPulledProgress(message, authorized)
-          if (!message || !ticket || this.formalDingTalkWork(dingTalkMeta(message.meta)?.conversationId ?? '',ticket.id)) return
-          store.atomic(() => { memory.rememberPulledProgress(ticket.id, message) })
-        }, { limit: () => allowMemoryReview() ? 1 : 0 })
-      }
       const evaluateDue = () => this.collection?.assessment?.hint()
       this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
@@ -424,7 +414,7 @@ export class Runtime extends Service implements SourceHost {
           undefined, undefined, machine.codexProjectPaths?.length ? machine.codexProjectPaths : [joinPath(homedir(), 'coding'), joinPath(homedir(), '.codex', 'worktrees')]),
       }, this.lifetime, () => this.listenerStatus(), Date.now, machine.collectionEnabled !== false, () => setup.configured() && !this.closing())
       this.collection.codexTicketAuthorized=authorized
-      if (store.matterMode && machine.collectionEnabled !== false) {
+      if (machine.collectionEnabled !== false) {
         const assessment = new MessageAssessmentConsumer(store,this.collection,()=>!inbox.active()||this.paused()||this.closing(),
           Date.now,authorized)
         if (direct) assessment.readImage = imageReader({
@@ -446,11 +436,10 @@ export class Runtime extends Service implements SourceHost {
             }
             if(ref!==link.threadId || !codex.accepts(link.workspace)) return
             const latest=(await this.collection.codexBusinessTurns(link.workspace,link.threadId))?.at(-1)
-            if(!latest || latest.by==='other'||latest.status!=='completed'||!latest.endedAt||
-              latest.endedAt>Date.parse(trigger.at)||
-              !await assessment.ownsTurn(link.threadId,latest.id,matter.id)) return
-            if(!await codex.verifyThread(link.workspace,link.threadId))return {blocked:'会话工作区不一致或不可续用'}
-            return {workspace:link.workspace,threadId:link.threadId,operatorTurn:{id:latest.id,version:turnVersion(latest)}}
+            const target = await assessment.resumeTarget(link, latest, matter.id, trigger.at)
+            if (!target) return
+            if (!await codex.verifyThread(link.workspace, link.threadId)) return {blocked:'会话工作区不一致或不可续用'}
+            return target
           }
         })
         inbox.bind(assessment,planner,{denied:()=>inaccessibleWorks(this.httpHost(),true),
@@ -531,15 +520,6 @@ export class Runtime extends Service implements SourceHost {
     if (trigger.source === DINGTALK) throw new Error('Use receiveDingTalk for authenticated DingTalk events')
     return this.passes.receive(trigger)
   }
-  private formalDingTalkWork(group:string,ticketId:string) {
-    if (this.store.matterMode) return true
-    if (this.machine.discoveryMode==='live' && (!this.machine.discoveryLiveConversations?.length || this.machine.discoveryLiveConversations.includes(group))) return true
-    if (this.machine.followMode!=='live') return false
-    const ids = this.machine.followLiveWorkIds
-    const owner = this.store.tickets.get(ticketId)?.matterId
-    return !ids?.length || ids.includes(ticketId) || !!owner && (ids.includes(owner) ||
-      this.store.tickets.list().some(t=>t.matterId===owner && ids.includes(t.id)))
-  }
   private receiveCollectedDingTalk(message: DingTalkMessage): DingTalkIntakeResult {
     if (this.collection.assessment) {
       if (holdRequest(message.text) || stopRequest(message.text)) {
@@ -619,7 +599,6 @@ export class Runtime extends Service implements SourceHost {
       return
     }
     this.sessions.install()
-    this.reviewAgent.install()
 
     try{
       this.masterId=await this.inbox.restore(this.store.get(KV.runtime.masterId))
@@ -695,7 +674,6 @@ export class Runtime extends Service implements SourceHost {
       agent?.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), agent?.whenIdle()])
 
-      await this.reviewAgent.shutdown()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

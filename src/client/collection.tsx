@@ -3,7 +3,7 @@ import type { ApiResponse } from '../app/api.ts'
 import type { NormalizedItem } from '../app/collection/normalize.ts'
 import type { CollectionSource } from '../app/collection/store.ts'
 import { ApiError, usePoll } from './api.ts'
-import { useAction, usePanel, usePanelData } from './provider.tsx'
+import { useAction, usePanel } from './provider.tsx'
 import { LoadState } from './widgets.tsx'
 
 const environment = (value: string) =>
@@ -197,26 +197,6 @@ function Records({ source, delegations }: { source: CollectionSource; delegation
   </>
 }
 
-function ConsumedMessageRecord({ group, seq, id }: { group: string; seq: number; id: string }) {
-  const { call, t } = usePanel()
-  const { data, error } = usePoll(() => call('GET collection/records', { query: {
-    source: 'dingtalk', group, after: seq - 1, offset: 0, limit: 1, normalized: true,
-  } }), [group, seq])
-  const record = data?.items.find(item => item.seq === seq && item.id === id)
-  if (error || !data) return <LoadState error={error} loading={!data} />
-  if (!record) return <p className="dt-hint">{t('none')}</p>
-  return record.normalized ? <NormalizedDetails item={record.normalized} /> : <p>{record.text}</p>
-}
-
-function ConsumedMessageDisclosure({ group, seq, id }: { group: string; seq: number; id: string }) {
-  const { t } = usePanel()
-  const [opened, setOpened] = useState(false)
-  return <details onToggle={event => setOpened(event.currentTarget.open)}>
-    <summary>{t('collection.sourceRecord')}</summary>
-    {opened && <ConsumedMessageRecord group={group} seq={seq} id={id} />}
-  </details>
-}
-
 function VolumeStrip({ source }: { source: Row }) {
   const { t } = usePanel()
   const volume = source.volume ?? []
@@ -236,15 +216,11 @@ function CoverageStrip({ source }: { source: Row }) {
 }
 
 export function CollectionPage() {
-  const unified = usePanelData().state?.unifiedAssessment
-  const { call, t, navigate } = usePanel()
+  const { call, t } = usePanel()
   const [selected, select] = useState<CollectionSource>()
   const [filter, setFilter] = useState<CollectionSource>()
   const [offset, setOffset] = useState(0)
-  const [consumptionOffset, setConsumptionOffset] = useState(0)
-  const [consumer, setConsumer] = useState<CollectionSource>('dingtalk')
-  const [drawer, setDrawer] = useState<'logs' | 'trace' | 'sync'>()
-  const [traceQuery, setTraceQuery] = useState('')
+  const [drawer, setDrawer] = useState<'logs'>()
   useEffect(() => {
     if (!drawer && !selected) return
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -255,16 +231,11 @@ export function CollectionPage() {
     document.addEventListener('keydown', closeOnEscape)
     return () => document.removeEventListener('keydown', closeOnEscape)
   }, [drawer, selected])
-  const { data, error, reload } = usePoll(() => call('GET collection', { query: { source: filter, offset, ...(consumptionOffset ? { consumptionOffset } : {}) } }), [filter, offset, consumptionOffset])
+  const { data, error, reload } = usePoll(() => call('GET collection', { query: { source: filter, offset } }), [filter, offset])
   const action = useAction((mode: 'check' | 'pull', source?: CollectionSource) => mode === 'check'
     ? call('POST collection/check', { body: source ? { source } : {} })
     : call('POST collection/readback', { body: source ? { source } : {} }), { reload })
   const chooseFilter = (source?: CollectionSource) => { setFilter(source); setOffset(0) }
-  const matchesTrace = (...values: unknown[]) => values.some(value => String(value).toLowerCase().includes(traceQuery.trim().toLowerCase()))
-  const traces = data?.discovery?.recent.filter(item => matchesTrace(item.group, item.message, item.state, item.admission)) ?? []
-  const followTraces = data?.consumption?.scopes.flatMap(scope => scope.rows.filter(row =>
-    matchesTrace(scope.title, scope.group, row.message_id, row.state, row.reason)).map(row => ({ scope, row }))) ?? []
-  const discoveryCount = (state: string) => data?.discovery?.counts.find(item => item.state === state)?.count ?? 0
   const names = (source: CollectionSource) => t(`collection.source.${source}`)
   const enabled = data?.sources.filter(item => item.state !== 'disabled') ?? []
   const gaps = enabled.filter(item => item.gaps > 0 || item.state === 'attention' || item.history?.state === 'attention')
@@ -353,142 +324,9 @@ export function CollectionPage() {
         </div>)}
       </div>
       <p className="dt-hint">{t('collection.caption')}</p>
-      <div className="dt-collection-head"><h2>{t('collection.consumer')}</h2>
-        {consumer === 'dingtalk' && <button className="dt-btn dt-btn-ghost" onClick={() => setDrawer('trace')}>{t('collection.trace')} ›</button>}
-      </div>
-      <div className="dt-collection-actions" role="group" aria-label={t('collection.consumer')}>
-        {(['dingtalk', 'codex', 'superagent', 'jenkins'] as const).map(source =>
-          <button key={source} className="dt-btn dt-btn-outline" aria-pressed={consumer === source}
-            onClick={() => setConsumer(source)}>{names(source)}</button>)}
-      </div>
-      {consumer === 'dingtalk' ? <div className="dt-collection-consumers">
-      {data.discovery && <section className="dt-collection-consumer-card">
-        <div><h2>{t('collection.discovery.title')}</h2><p className="dt-hint">{t('collection.discoveryCumulative')} · {t(`collection.mode.${data.discovery.mode}`)}</p></div>
-        <dl className="dt-collection-metrics">
-          <div><dt>{t('collection.discoveryNewMatter')}</dt><dd>{discoveryCount('matter')}</dd></div>
-          <div><dt>{t('collection.discoveryExisting')}</dt><dd>{discoveryCount('existing')}</dd></div>
-          <div><dt>{t('collection.discoveryRouteFailed')}</dt><dd data-error={discoveryCount('route-failed') > 0}>{discoveryCount('route-failed')}</dd></div>
-          <div><dt>{t('collection.discoveryMessages')}</dt><dd>{data.discovery.lastDay.messages}</dd></div>
-        </dl>
-        <details className="dt-collection-consumer-details"><summary>{t('collection.diagnostics')}</summary>
-        <p>{t('collection.discovery.day', data.discovery.lastDay)} · {t('collection.discovery.matter', { state: t(data.discovery.matterEnabled ? 'collection.follow.on' : 'collection.follow.off') })}</p>
-        <p className="dt-hint">{t('collection.discoveryStateMeaning')}</p>
-        <p className="dt-hint">{t('collection.runCounters')}</p>
-        <p>{t('collection.discovery.metrics', { mode: t(`collection.mode.${data.discovery.mode}`), push: data.discovery.push, scans: data.discovery.scans,
-          errors: data.discovery.errors, success: time(data.discovery.lastSuccess || undefined) })}</p>
-        <details open><summary>{t('collection.discovery.counts')}</summary>
-          <ul className="dt-list">{data.discovery.counts.map(item => <li key={item.state}>{item.state} · {item.count}</li>)}</ul>
-        </details>
-        <details><summary>{t('collection.discovery.recent')}</summary>
-          <ul className="dt-list">{data.discovery.recent.map(item => <li key={item.group+item.message}>
-            <time>{time(item.updated)}</time> · {item.group} · {item.message} · {item.state}
-            <p>{t('collection.discovery.admission',{admission:item.admission,seq:item.seq})}</p>
-            <p>{t('collection.discovery.route',{owner:item.owner??'—',decision:item.decision??'—'})}</p>
-            {!!item.failures && <p>{t('collection.discovery.retry',{count:item.failures,retry:time(item.retryAt)})}</p>}
-            {!!item.seq && <ConsumedMessageDisclosure group={item.group} seq={item.seq} id={item.record} />}
-          </li>)}</ul>
-        </details>
-        </details>
-      </section>}
-      {!data.discovery && <p className="dt-hint">{unified ? '事项发现和归属见「评估」。下方仅统计已有事项的跟进。' : t('collection.discoveryUnavailable')}</p>}
-      {!data.consumption && <p className="dt-hint">{t('collection.follow.disabled')}</p>}
-      {data.consumption && <section className="dt-collection-consumer-card">
-        <h2>{t(data.consumption.live ? 'collection.follow.live' : 'collection.follow.title')}</h2>
-        <dl className="dt-collection-metrics">
-          <div><dt>{t('collection.followScopes')}</dt><dd>{data.consumption.scopes.length}</dd></div>
-          <div><dt>{t('collection.follow.pending')}</dt><dd>{data.consumption.scopes.reduce((sum, scope) => sum + scope.pending, 0)}</dd></div>
-          <div><dt>{t('collection.follow.deferred')}</dt><dd>{data.consumption.scopes.reduce((sum, scope) => sum + scope.deferred, 0)}</dd></div>
-          <div><dt>{t('collection.runErrors')}</dt><dd>{data.consumption.errors}</dd></div>
-        </dl>
-        <details className="dt-collection-consumer-details"><summary>{t('collection.diagnostics')}</summary>
-        <p className="dt-hint">{t('collection.scopeCounter')}</p>
-        <p>{t(data.consumption.paused ? 'collection.follow.paused' : data.consumption.authorized ? 'collection.follow.ready' : 'collection.follow.unavailable')}
-          {' · '}{t('collection.follow.push', { state: t(data.consumption.pushEnabled ? 'collection.follow.on' : 'collection.follow.off') })}</p>
-        <p>{t('collection.follow.metrics', { push: data.consumption.push, merged: data.consumption.merged, pull: data.consumption.pull,
-          found: data.consumption.pullFound, initial: data.consumption.initialRead, errors: data.consumption.errors, success: time(data.consumption.lastSuccess || undefined) })}</p>
-        <p>{t('collection.follow.activity', { push: time(data.consumption.lastPush || undefined), pull: time(data.consumption.lastPull || undefined),
-          count: data.consumption.scopes.length })}</p>
-        {!!data.consumption.actions.length && <details><summary>{t('collection.follow.actions')}</summary>
-          <ul className="dt-list">{data.consumption.actions.map(action=><li key={action.intent}>
-            {time(action.updated)} · <button className="dt-textlink" onClick={()=>navigate({page:'execution',id:action.matterId??action.workId})}>查看事项</button> · {action.workId} · {action.kind} · {action.state} · {action.intent}
-          </li>)}</ul>
-        </details>}
-        {data.consumption.lastError && <p role="status">{data.consumption.lastError}</p>}
-        {data.consumption.scopes.map(scope => <details key={scope.work + scope.group}>
-          <summary>{scope.title} · {scope.group} · {t('collection.follow.scope', { pending: scope.pending, deferred: scope.deferred })}{data.consumption?.live && <> · {t('collection.follow.confirmed', { count: scope.confirmed })}</>}</summary>
-          <button className="dt-textlink" onClick={()=>navigate({page:'execution',id:scope.matterId??scope.work})}>打开事项 · {scope.title}</button>
-          <p>{t('collection.follow.progress', { seq: scope.lastSeq, waterline: scope.waterline,
-            backlog: scope.backlog.count, oldest: time(scope.backlog.oldest), versions: scope.versions, recovered: scope.recovered,
-            delay: Math.round(scope.maxDelay / 1000) })}</p>
-          <p>{t('collection.follow.messages', { last: time(scope.at || undefined), oldest: time(scope.oldest || undefined), total: scope.total })}</p>
-          {[scope.scan, scope.actual].map((diff, i) => diff && <p key={i}>
-            {t(i ? 'collection.follow.actual' : 'collection.follow.scan')} · {time(diff.at)} · {t('collection.follow.diff', {
-              waterline: diff.waterline, status: t(diff.comparable ? 'collection.follow.comparable' : 'collection.follow.crossTime'),
-              raw: diff.raw, old: diff.old, shadow: diff.shadow, oldOnly: diff.oldOnly, shadowOnly: diff.shadowOnly })}
-            {' · '}{t('collection.follow.reasons', { missing: diff.oldMissingRecord, excluded: diff.oldExcluded, deferred: diff.oldDeferred })}
-            {diff.actual !== undefined && <> · {t('collection.follow.missing', { actual: diff.actual, missing: diff.actualMissing ?? 0 })} · {t('collection.follow.selection', { selected: diff.selected, missing: diff.actualSelectedMissing ?? 0 })}</>}
-          </p>)}
-          <ul className="dt-list">{scope.rows.map(row => <li key={row.message_id}>
-            <time>{time(row.event_at)}</time> · {row.message_id} · {t(row.state === 'pending' ? 'collection.follow.pending' :
-              row.state === 'excluded' ? 'collection.follow.excluded' : 'collection.follow.deferred')} · {row.reason} · {row.first_seq} → {row.latest_seq}
-            {row.confirmedBatch && <> · {t('collection.follow.batch',{batch:row.confirmedBatch})}</>}{row.oldCandidate && <> · {t('collection.follow.oldCandidate')}</>}{row.actualInput && <> · {t('collection.follow.actual')}</>}
-            <ConsumedMessageDisclosure group={scope.group} seq={row.latest_seq} id={row.message_id} />
-          </li>)}</ul>
-          <div className="dt-collection-actions">
-            <small>{scope.total} · {scope.rows.length ? scope.offset + 1 : 0}–{Math.min(scope.offset + scope.rows.length, scope.total)}</small>
-            <button className="dt-btn dt-btn-outline" disabled={!scope.offset} onClick={() => setConsumptionOffset(Math.max(0, scope.offset - 30))}>{t('collection.prev')}</button>
-            <button className="dt-btn dt-btn-outline" disabled={scope.offset + 30 >= scope.total} onClick={() => setConsumptionOffset(scope.offset + 30)}>{t('collection.next')}</button>
-          </div>
-        </details>)}
-        </details>
-      </section>}
-        {(data.discovery || data.consumption) && <button className="dt-btn dt-btn-ghost" onClick={() => setDrawer('sync')}>{t('collection.pushPull')} ›</button>}
-      </div> : <div className="dt-collection-consumer-card">
-        {consumer === 'codex' && data.codexConsumption ? <>
-          <div className="dt-collection-head">
-            <h2>{names(consumer)} · {t(data.codexConsumption.mode === 'live' ? 'collection.codex.follow' : 'collection.diagnostics')}</h2>
-            <span className="dt-hint">{unified ? '统一事项评估 · 以下为执行回流' : <>{t('collection.codex.discovery')} · {t(data.codexConsumption.discovery === 'live'
-              ? 'collection.codex.discoveryLive' : data.codexConsumption.discovery === 'shadow'
-              ? 'collection.codex.discoveryShadow' : 'collection.codex.discoveryOff')}</>}</span>
-          </div>
-          <dl className="dt-collection-metrics">
-            <div><dt>{t('collection.codex.threads')}</dt><dd>{data.codexConsumption.threads}</dd></div>
-            <div><dt>{t('collection.codex.candidates')}</dt><dd>{data.codexConsumption.candidates}</dd></div>
-            <div><dt>{t('collection.codex.adopted')}</dt><dd>{data.codexConsumption.adopted}</dd></div>
-            <div><dt>{t('collection.codex.failed')}</dt><dd data-error={data.codexConsumption.failed > 0}>{data.codexConsumption.failed}</dd></div>
-          </dl>
-          <p className="dt-hint">{t(!data.codexConsumption.available ? 'collection.codex.scopeUnavailable'
-            : data.codexConsumption.mode === 'shadow' ? 'collection.codex.shadow'
-            : data.codexConsumption.subscriptions ? 'collection.codex.live' : 'collection.codex.empty')}</p>
-          <details className="dt-collection-consumer-details" open={!!(data.codexConsumption.gaps || data.codexConsumption.unavailable)}>
-            <summary>{t('collection.diagnostics')}</summary>
-            <dl className="dt-collection-metrics">
-              <div><dt>{t('collection.codex.subscriptions')}</dt><dd>{data.codexConsumption.subscriptions}</dd></div>
-              <div><dt>{t('collection.codex.turns')}</dt><dd>{data.codexConsumption.turns}</dd></div>
-              <div><dt>{t('collection.codex.excluded')}</dt><dd>{data.codexConsumption.excluded}</dd></div>
-              <div><dt>{t('collection.codex.delegationCandidates')}</dt><dd>{data.codexConsumption.delegations}</dd></div>
-            </dl>
-            <div className="dt-collection-incident">
-              <span>{t('collection.codex.gapsLabel')} · {data.codexConsumption.gaps}</span>
-              <span>{t('collection.codex.unavailable')} · {data.codexConsumption.unavailable}</span>
-              <span>{t('collection.codex.last')} · {time(data.codexConsumption.last || undefined)}</span>
-            </div>
-          </details>
-          {data.codexConsumption.recent.length > 0 && <details className="dt-collection-consumer-details"><summary>{t('collection.codex.recent')}</summary>
-            <ul className="dt-list dt-collection-records">{data.codexConsumption.recent.map(row=><li key={row.target+row.turn+row.revision}>
-              <details><summary>{time(row.at)} · {t('collection.codex.delivery.'+row.state as 'collection.codex.delivery.candidate')} · {row.turn}</summary>
-                <p>{row.target} · {row.thread}</p><p>{t('collection.codex.quiet')} · {time(row.due)}</p>{row.reason && <p>{row.reason}</p>}
-              </details></li>)}</ul></details>}
-        </> : <><strong>{names(consumer)}</strong>
-          <p>{unified && consumer === 'codex' ? '事项发现和归属见「评估」。执行回流未启用。' : t(consumer === 'codex' ? 'collection.codex.legacy'
-            : consumer === 'jenkins' && data.sources.find(source => source.source === consumer)?.state === 'disabled'
-              ? 'collection.consumerDisabled' : consumer === 'superagent' ? 'collection.consumerReconcile' : 'collection.consumerCollected')}</p>
-        </>}
-      </div>}
-      {drawer && <aside className="dt-collection-drawer" aria-label={t(drawer === 'logs' ? 'collection.logs' : drawer === 'trace' ? 'collection.trace' : 'collection.pushPull')}>
-        <div className="dt-collection-head"><strong>{t(drawer === 'logs' ? 'collection.logs' : drawer === 'trace' ? 'collection.trace' : 'collection.pushPull')}</strong>
+      {drawer && <aside className="dt-collection-drawer" aria-label={t('collection.logs')}>
+        <div className="dt-collection-head"><strong>{t('collection.logs')}</strong>
           <button className="dt-btn dt-btn-outline" onClick={() => setDrawer(undefined)}>{t('collection.close')}</button></div>
-        {drawer === 'logs' ? <>
       <div className="dt-collection-head"><select className="dt-input" aria-label={t('collection.source')} value={filter ?? ''}
           onChange={event => chooseFilter((event.target.value || undefined) as CollectionSource | undefined)}>
           <option value="">{t('collection.allSources')}</option>
@@ -503,32 +341,6 @@ export function CollectionPage() {
         <button className="dt-btn dt-btn-outline" disabled={!offset} onClick={() => setOffset(offset - 5)}>{t('collection.prev')}</button>
         <button className="dt-btn dt-btn-outline" disabled={offset + 5 >= data.logs.total} onClick={() => setOffset(offset + 5)}>{t('collection.next')}</button>
       </div>
-        </> : drawer === 'trace' ? <>
-          <input className="dt-input" value={traceQuery} onChange={event => setTraceQuery(event.target.value)}
-            aria-label={t('collection.traceSearch')} placeholder={t('collection.traceSearch')} />
-          <p className="dt-hint">{t('collection.traceRecent')}</p>
-          <h3>{t('collection.discovery.title')}</h3>
-          <ul className="dt-list dt-collection-records">{traces.map(item =>
-            <li key={item.group + item.message}><details><summary>{time(item.updated)} · {item.state} · {item.message}</summary>
-              <p>{item.group} · {t('collection.discovery.admission', { admission: item.admission, seq: item.seq })}</p>
-              <p>{t('collection.discovery.route', { owner: item.owner ?? '—', decision: item.decision ?? '—' })}</p>
-              {!!item.seq && <ConsumedMessageDisclosure group={item.group} seq={item.seq} id={item.record} />}
-            </details></li>)}</ul>
-          <h3>{t('collection.followTrace')}</h3>
-          <ul className="dt-list dt-collection-records">{followTraces.map(({ scope, row }) =>
-            <li key={JSON.stringify([scope.work, scope.group, row.message_id])}><details>
-              <summary>{scope.title} · {row.message_id} · {t(row.state === 'pending' ? 'collection.follow.pending' : row.state === 'excluded' ? 'collection.follow.excluded' : 'collection.follow.deferred')}</summary>
-              <p>{scope.group} · {row.reason} · {row.first_seq} → {row.latest_seq}</p>
-              {row.confirmedBatch && <p>{t('collection.follow.batch', { batch: row.confirmedBatch })}</p>}
-              <ConsumedMessageDisclosure group={scope.group} seq={row.latest_seq} id={row.message_id} />
-            </details></li>)}</ul>
-          {!traces.length && !followTraces.length && <p className="dt-hint">{t('none')}</p>}
-        </> : <>
-          <p className="dt-hint">{t('collection.runCounters')}</p>
-          {data.discovery && <p>{t('collection.discovery.title')} · {t('collection.discovery.metrics', { mode: t(`collection.mode.${data.discovery.mode}`), push: data.discovery.push, scans: data.discovery.scans, errors: data.discovery.errors, success: time(data.discovery.lastSuccess || undefined) })}</p>}
-          {data.consumption && <><p>{t('collection.follow.activity', { push: time(data.consumption.lastPush || undefined), pull: time(data.consumption.lastPull || undefined), count: data.consumption.scopes.length })}</p>
-            <p>{t('collection.follow.metrics', { push: data.consumption.push, merged: data.consumption.merged, pull: data.consumption.pull, found: data.consumption.pullFound, initial: data.consumption.initialRead, errors: data.consumption.errors, success: time(data.consumption.lastSuccess || undefined) })}</p></>}
-        </>}
       </aside>}
     </>}
   </section>

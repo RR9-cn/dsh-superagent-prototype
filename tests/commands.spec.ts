@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { CliError, Commands, commandError } from '../src/infra/commands.ts'
-import { feishuKind } from '../src/sources/feishu.ts'
+import { feishuKind } from './fixtures/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { SettingsSchema } from '../src/policy.ts'

@@ -16,7 +16,7 @@ run_profile(){
 run_profile --dump-config > /dev/null
 {
   echo '- insert:'
-  sed -n '/^    - id: dsh-superagent-router-preset/,/^    - id: dsh-superagent-review-preset/{ /review-preset/d; p; }' cordis.patch.yml
+  sed -n '/^    - id: dsh-superagent-router-preset/,$p' cordis.patch.yml
   echo '    - id: worker-smoke'
   echo "      name: $root/lib/smoke.mjs"
 } > "$root/.dsh/profiles/web/cordis.patch.yml"

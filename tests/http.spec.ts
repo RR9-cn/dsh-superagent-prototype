@@ -191,7 +191,7 @@ it('requires the local management headers and a valid source for collection acti
   expect((await call('GET', 'collection?source=dingtalk&offset=5')).status).toBe(200)
   expect(view).toHaveBeenLastCalledWith('dingtalk', 5)
   expect((await call('GET', 'collection?consumptionOffset=30')).status).toBe(200)
-  expect(view).toHaveBeenLastCalledWith(undefined, 0, 30)
+  expect(view).toHaveBeenLastCalledWith(undefined, 0)
   expect((await call('GET', 'collection/records?source=jenkins&build=5&after=10&instance=acktest&sourceEnvironment=test')).status).toBe(200)
   expect(records).toHaveBeenLastCalledWith({ source: 'jenkins', build: 5, after: 10, instance: 'acktest', sourceEnvironment: 'test', offset: 0, limit: 20 })
 })

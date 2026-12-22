@@ -90,14 +90,16 @@ describe('setup', () => {
   })
 })
 
-it('keeps formal discovery and ordinary-group matter creation opt-in and accepts scoped rollout settings', () => {
-  const baseline=machineOf(Config(minimal()))
-  expect(baseline.discoveryMode).toBeUndefined()
-  expect(baseline.followMode).toBeUndefined()
-  expect(baseline.discoveryMatterEnabled).toBeUndefined()
-  const config=machineOf(Config(minimal({discoveryMode:'live',followMode:'live',discoveryLiveConversations:['room'],
-    followLiveWorkIds:['ticket'],discoveryMatterEnabled:false})))
-  expect(config).toMatchObject({discoveryMode:'live',followMode:'live',discoveryLiveConversations:['room'],followLiveWorkIds:['ticket']})
-  expect(config.discoveryMatterEnabled).toBeUndefined()
-  expect(machineOf(Config(minimal({discoveryMatterEnabled:true}))).discoveryMatterEnabled).toBe(true)
+it('uses unified collection even when old rollout keys remain in host settings', () => {
+  const old = { discoveryMode: 'legacy', codexConsumptionMode: 'legacy', followMode: 'shadow',
+    discoveryMatterEnabled: true, discoveryLiveConversations: ['room'], followLiveWorkIds: ['work'],
+    followConsumerEnabled: true, followConsumerPush: false, codexDiscoveryEnabled: true, codexDiscoveryApply: true }
+  const result = machineOf(Config(minimal(old)))
+  for (const key of Object.keys(old)) {
+    expect(Config.dict).not.toHaveProperty(key)
+    expect(result).not.toHaveProperty(key)
+  }
+  expect(result.collectionEnabled).toBeUndefined()
+  expect(() => machineOf(Config(minimal({unknownConsumer: true})))).toThrow('unknownConsumer')
+  expect(machineOf(Config(minimal({collectionEnabled:false}))).collectionEnabled).toBe(false)
 })

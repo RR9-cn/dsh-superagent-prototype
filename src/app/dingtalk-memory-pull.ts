@@ -1,4 +1,4 @@
-/** Scheduled readback of DingTalk messages for short-term memory and open-ticket review. */
+/** Scheduled readback of DingTalk messages for short-term memory. */
 import { isOwnNotice } from './dingtalk-notify.ts'
 import { z } from 'zod'
 import { key } from '../core/index.ts'
@@ -47,9 +47,9 @@ function dateOf(value: string | number): number {
   return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? value.replace(' ', 'T') + '+08:00' : value)
 }
 
-export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, review, retain, observe, now = Date.now }: {
+export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, retain, observe, now = Date.now }: {
   store: Store; effects: Effects; config: DingTalkCli; command: PilotCommand; signal: AbortSignal
-  enabled: () => boolean; review: (id: string) => void; now?: () => number
+  enabled: () => boolean; now?: () => number
   observe?: (value: unknown, from: number, to: number) => void
   retain?: (conversationId: string, direct: boolean, text: string) => boolean
 }) {
@@ -106,7 +106,6 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
             kind: conversation.singleChat ? 'direct' : 'group' }
           if (!insert.run(messageId, id, at, JSON.stringify(record)).changes) continue
           changed = true
-          review(messageId)
         }
         if (changed) prune.run(id, id)
       }

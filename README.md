@@ -15,7 +15,7 @@ It is also a way of working with an agent: **take as little human attention as p
 3. **Ticket.** An accepted request becomes a ticket with a fixed mandate: the Policy version, scope, strength and matched rules.
 4. **Execution.** The ticket binds to one Codex Desktop thread in a verified workspace under `codexProjectPaths`, reached through the Codex Desktop client built into DSH. Later messages in the same DingTalk thread go to the same Codex thread.
 5. **Acceptance.** When the turn ends, DSH reads that turn's native Codex record. It closes the ticket when the evidence passes, marks it failed, or leaves it for a person to review.
-6. **People.** Tickets that need a person appear on the panel overview and as Mate desktop notes, where a pending review can be accepted. Optional Gmail messages report a ticket's creation, review and result in one email conversation, and a reply to them continues the ticket.
+6. **People.** Tickets that need a person appear on the panel overview and as Mate desktop notes, where a pending review can be accepted.
 
 State is kept in SQLite under the plugin's state directory and survives restarts. An optional Obsidian vault holds verified orchestration lessons. Automatic DingTalk replies are off in the standard profile.
 

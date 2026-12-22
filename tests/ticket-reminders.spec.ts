@@ -1,9 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Effects } from '../src/app/effects.ts'
-import { gmailDelivery } from '../src/app/gmail-delivery.ts'
 import { mateSnapshot } from '../src/app/mate.ts'
 import { Store } from '../src/app/store.ts'
 import { waitingKey, ticketReminder, untilDaytime } from '../src/app/ticket-reminders.ts'
@@ -50,60 +49,5 @@ it('shows the reminder on the Mate snapshot only for the waiting state it belong
   expect(mateSnapshot(store).tickets[0]).toMatchObject({ id: ticket.id, remindedAt: new Date(clock).toISOString() })
   store.tickets.save({ ...ticket, updatedAt: new Date(clock).toISOString() })
   expect(mateSnapshot(store).tickets[0]).not.toHaveProperty('remindedAt')
-  await effects.drain()
-})
-
-it('emails the reminder in the ticket conversation', async () => {
-  writeFileSync(join(directory, 'gmail-delivery.json'), JSON.stringify({
-    email: 'operator@example.com', dingTalkOwner: 'operator-open-id', clientId: 'id', clientSecret: 'secret', refreshToken: 'token',
-  }), { mode: 0o600 })
-  let sent = 0
-  const request = vi.fn<typeof fetch>(async url => new URL(String(url)).pathname === '/token'
-    ? Response.json({ access_token: 'stub' }) : Response.json({ id: `sent-${++sent}`, threadId: 'ticket-thread' }))
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
-    lifetime: new AbortController().signal, request })
-  const ticket = waiting()
-  deliver(ticket, 'created')
-  effects.start()
-  await effects.idle()
-  clock+=4*HOUR
-  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:new Date(clock).toISOString()})
-  await effects.idle()
-  deliver(ticket,'reminder')
-  await effects.idle()
-  const mails = () => request.mock.calls.filter(([url]) => String(url).endsWith('/messages/send')).map(([, options]) => {
-    const { raw, threadId } = JSON.parse(String(options?.body))
-    const [headers = '', body = ''] = Buffer.from(raw, 'base64url').toString().split('\r\n\r\n')
-    return { headers, threadId, body: Buffer.from(body, 'base64').toString() }
-  })
-  expect(mails()).toHaveLength(2)
-  const reminder = mails()[1]!
-  expect(reminder.threadId).toBe('ticket-thread')
-  expect(reminder.headers).toContain('In-Reply-To: ')
-  expect(reminder.body).toContain('这张工单待验收，已经放了 4 小时，还没人处理。请到桌面便签处理。')
-  expect(reminder.body).toContain('最近一次报告\r\n请核对两个导出样本。')
-  expect(reminder.body).not.toContain('SuperAgent 工单成果回执')
-  await effects.drain()
-})
-
-it('drops a queued reminder mail when the ticket changed before sending', async () => {
-  writeFileSync(join(directory, 'gmail-delivery.json'), JSON.stringify({
-    email: 'operator@example.com', dingTalkOwner: 'operator-open-id', clientId: 'id', clientSecret: 'secret', refreshToken: 'token',
-  }), { mode: 0o600 })
-  const request = vi.fn<typeof fetch>()
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
-    lifetime: new AbortController().signal, request })
-  const ticket = waiting()
-  clock+=4*HOUR
-  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:new Date(clock).toISOString()})
-  store.set(`ticket-reminder:${ticket.id}` as never, { key: `review:${at}`, at: new Date(clock).toISOString() })
-  deliver(ticket, 'reminder')
-  store.tickets.save({ ...ticket, updatedAt: new Date(clock).toISOString() })
-  effects.start()
-  await effects.idle()
-  expect(request).not.toHaveBeenCalled()
-  expect(effects.pending('gmail-delivery')).toBe(false)
   await effects.drain()
 })

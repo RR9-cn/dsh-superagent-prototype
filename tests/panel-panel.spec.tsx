@@ -107,13 +107,6 @@ it('shows local collection facts and keeps connection checks and readback separa
   expect(text()).toContain('History timed out')
   expect(text()).toContain('未启用')
   expect(document.querySelector('.dt-collection-volume i')?.getAttribute('title')).toContain('17')
-  await click(zh['collection.source.codex'])
-  expect(text()).toContain(zh['collection.codex.legacy'])
-  await click(zh['collection.source.superagent'])
-  expect(text()).toContain(zh['collection.consumerReconcile'])
-  await click(zh['collection.source.jenkins'])
-  expect(text()).toContain(zh['collection.consumerDisabled'])
-  await click(zh['collection.source.dingtalk'])
   expect(document.querySelector('.dt-collection-summary')?.textContent).toContain('17')
   await click(zh['collection.check'])
   expect(server.requests).toContainEqual({ path: 'collection/check', method: 'POST', body: {} })
@@ -134,34 +127,13 @@ it('shows local collection facts and keeps connection checks and readback separa
   expect(record?.querySelector('summary')?.textContent).toContain(zh['collection.observedAt'])
   expect(record?.querySelector('p')?.textContent).toContain('fixture-file')
   expect(record?.querySelector('dl')?.textContent).toContain(zh['collection.actor.superagent'])
+  expect(text()).not.toMatch(/执行回流未启用|跟进消费（旁路）已关闭/)
   await click(zh['collection.logs'] + ' ›')
   await type(field<HTMLSelectElement>(zh['collection.source']), 'dingtalk')
   expect(server.requests.some(request => request.path.startsWith('collection?source=dingtalk'))).toBe(true)
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
   expect(document.querySelector('.dt-collection-drawer')).toBeNull()
   await click(all('.dt-collection-source')[0]!)
-  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
-  expect(document.querySelector('.dt-collection-drawer')).toBeNull()
-})
-
-it('shows cumulative discovery dispositions independently of run errors and closes drawers on Escape', async () => {
-  const now = server.collection.now
-  server.collection.discovery = { mode: 'live', matterEnabled: true, lastDay: { messages: 24, versions: 31 },
-    push: 3, scans: 1, errors: 0, lastSuccess: now,
-    counts: [{ state: 'matter', count: 7 }, { state: 'existing', count: 11 }, { state: 'route-failed', count: 2 }],
-    recent: [{ group: 'room', message: 'msg-failed', record: 'record', seq: 1, state: 'route-failed', owner: null,
-      admission: 'group', decision: undefined, failures: 0, retryAt: 0, updated: now }] }
-  await mount()
-  await click(zh['tab.collection'])
-  const metric = (label: string) => all('.dt-collection-metrics > div').find(node => node.querySelector('dt')?.textContent === label)?.querySelector('dd')
-  expect(metric(zh['collection.discoveryNewMatter'])?.textContent).toBe('7')
-  expect(metric(zh['collection.discoveryExisting'])?.textContent).toBe('11')
-  expect(metric(zh['collection.discoveryRouteFailed'])?.textContent).toBe('2')
-  expect(metric(zh['collection.discoveryRouteFailed'])?.getAttribute('data-error')).toBe('true')
-  await click(zh['collection.trace'] + ' ›')
-  expect(document.querySelector('.dt-collection-drawer')?.textContent).toContain('msg-failed')
-  await type(field<HTMLInputElement>(zh['collection.traceSearch']), 'missing')
-  expect(document.querySelector('.dt-collection-drawer')?.textContent).not.toContain('msg-failed')
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
   expect(document.querySelector('.dt-collection-drawer')).toBeNull()
 })
@@ -248,40 +220,4 @@ it('shows Jenkins source, deployment and readiness as separate panel fields', as
   expect(record.textContent).toContain('channel-new 0/1 ContainerCreating')
   expect(record.textContent).not.toContain('本次部署环境')
   expect(record.querySelector('a')?.getAttribute('href')).toBe(url)
-})
-
-it('shows shadow consumption, the authorized scope, backlog, comparisons and message disposition', async () => {
-  const now = server.collection.now
-  server.collection.consumption = { actions: [], enabled: true, live: false, pushEnabled: false, paused: false, authorized: true,
-    push: 0, merged: 0, pull: 2, pullFound: 3, initialRead: 0, lastPush: 0, lastPull: now, errors: 0, lastError: '', lastSuccess: now,
-    scopes: [{ work: 'work-id', title: '测试事项', group: 'room', generation: 'g', initial: false, start: now - 1000,
-      lastSeq: 5, through: 5, waterline: 6, at: now, versions: 5, maxDelay: 1000, recovered: 1, offset: 0,
-      backlog: { count: 1, oldest: now }, confirmed: 0, total: 31, pending: 1, deferred: 1, oldest: now,
-      rows: [{ message_id: 'msg', first_seq: 2, latest_seq: 4, event_at: now, state: 'pending', reason: 'candidate',
-        trigger_id: 'trigger', updated_at: now, confirmedBatch: undefined, oldCandidate: true, actualInput: true }],
-      scan: { raw: 2, selected: 1, oldMissingRecord: 0, oldExcluded: 0, oldDeferred: 0, at: now, waterline: 5, old: 1, shadow: 1, oldOnly: 0, shadowOnly: 0, comparable: true },
-      actual: { raw: 2, selected: 1, actualSelectedMissing: 0, oldMissingRecord: 0, oldExcluded: 0, oldDeferred: 0, at: now, waterline: 5, old: 1, shadow: 1, oldOnly: 0, shadowOnly: 0, actual: 1, actualMissing: 0, comparable: true } }] }
-  await mount()
-  await click(zh['tab.collection'])
-  for (const label of ['跟进消费（旁路）', 'Push 关闭', '测试事项', '未读版本 1', '实际研判输入', 'msg', 'candidate']) expect(text()).toContain(label)
-  const next = all('button').find(button => button.textContent === zh['collection.next'] && !button.hasAttribute('disabled'))
-  expect(next).toBeDefined()
-  await click(next!)
-  expect(server.requests.some(request => request.path.includes('consumptionOffset=30'))).toBe(true)
-})
-
-it('uses the shared metrics grid for live Codex consumption even before the first subscription', async () => {
-  server.collection.codexConsumption = {
-    mode: 'live', available: true, discovery: 'off', discoveryCounts: [], recent: [],
-    subscriptions: 0, threads: 0, candidates: 0, turns: 0, adopted: 0, excluded: 0,
-    failed: 0, gaps: 0, unavailable: 0, delegations: 0, last: 0,
-  }
-  await mount()
-  await click(zh['tab.collection'])
-  await click(zh['collection.source.codex'])
-  expect(text()).toContain(zh['collection.codex.empty'])
-  const card = document.querySelector('.dt-collection-consumer-card')!
-  expect(card.querySelectorAll(':scope > .dt-collection-metrics dd')).toHaveLength(4)
-  expect(card.querySelector('details')?.open).toBe(false)
-  expect(card.querySelector('details .dt-collection-metrics')?.textContent).toContain(zh['collection.codex.turns'])
 })

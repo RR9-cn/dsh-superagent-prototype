@@ -208,7 +208,7 @@ it('splits mixed evidence, retains the hole and distinguishes missing and stale 
 })
 it('links only the explicitly attached Codex conversation, never a note alone', async () => {
   const f = await setup()
-  f.add('codex', 'design').workspace = '/work/a'
+  f.add('codex', 'design', 'request', 'turn').workspace = '/work/a'
   await f.source.tick()
   const [e] = (await f.call('changes_list')).items
   const expected = { policy: 'policy', events: { [e.id]: e.version } }
@@ -235,7 +235,16 @@ it('links only the explicitly attached Codex conversation, never a note alone', 
     ],
   })
   expect(result.state).toBe('applied')
-  expect((await f.call('matters_search')).items[0].chats).toMatchObject([{ threadId: 'room', workspace: '/work/a' }])
+  const [matter] = (await f.call('matters_search')).items
+  const link = { threadId: 'room', workspace: '/work/a' }
+  expect(matter.chats).toMatchObject([link])
+  const now = f.clock()
+  const turn = { id: 'turn', revision: 'v1', by: 'operator' as const, status: 'completed' as const, startedAt: now - 100, endedAt: now, items: [] }
+  const at = new Date(now).toISOString()
+  expect(await f.source.resumeTarget(link, turn, matter.id, at)).toEqual({ ...link, operatorTurn: { id: 'turn', version: 'v1' } })
+  expect(await f.source.resumeTarget(link, turn, 'other', at)).toBeUndefined()
+  for (const change of [{ status: 'running' }, { by: 'other' }, { endedAt: now + 1 }, { id: 'unseen' }] as const)
+    expect(await f.source.resumeTarget(link, { ...turn, ...change }, matter.id, at)).toBeUndefined()
   expect((await f.call('changes_list')).count).toBe(0)
 })
 it('archives later evidence without acquiring an active chat or reactivating delivery', async () => {

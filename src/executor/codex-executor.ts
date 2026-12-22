@@ -8,7 +8,6 @@ import { MatterMemory } from '../app/matter-memory.ts'
 import { activateSupplement } from '../app/delivery-commands.ts'
 import { selectedMatterChat } from '../app/work-keys.ts'
 import { turnVersion, operatorCandidates } from '../app/matter-return.ts'
-import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { key, latestAssignment, type EngineForExecutor, type Executor, type Ticket } from '../core/index.ts'
@@ -166,7 +165,7 @@ export class CodexExecutor implements Executor {
   start(ticket: Ticket) { if (ticket.executionTarget === 'codex') this.queue(ticket.id) }
   deliver(ticket: Ticket) { this.start(ticket) }
   revoke(){
-    if(this.store.matterMode)for(const row of this.store.db.prepare("SELECT DISTINCT ticket FROM matter_dispatch WHERE state IN ('unknown','running')").all())
+    for(const row of this.store.db.prepare("SELECT DISTINCT ticket FROM matter_dispatch WHERE state IN ('unknown','running')").all())
       this.queue(String(row.ticket))
   }
   stop(ticket: Ticket) {
@@ -179,7 +178,7 @@ export class CodexExecutor implements Executor {
   activeCount() { return this.store.tickets.active().filter(ticket =>
     ticket.executionTarget === 'codex' && readBinding(this.store, ticket.id)?.state === 'running').length }
   resume() {
-    if(this.store.matterMode)this.store.atomic(()=>{
+    this.store.atomic(()=>{
       for(const row of this.store.db.prepare("SELECT ticket FROM matter_dispatch WHERE state IN ('running','unknown')").all())this.queue(String(row.ticket))
       for(const row of this.store.db.prepare("SELECT id,ticket FROM matter_dispatch WHERE state IN ('pending','queued')").all()){
         const t=this.store.tickets.get(String(row.ticket))
@@ -304,8 +303,8 @@ export class CodexExecutor implements Executor {
     })
   }
   private async advance(ticketId: string) {
-    if(this.store.matterMode&&!this.paused()&&!this.open(ticketId))return this.reconcileRevoked(ticketId)
-    if (this.store.matterMode && !this.paused() && this.open(ticketId) && !readBinding(this.store,ticketId)?.current)
+    if(!this.paused()&&!this.open(ticketId))return this.reconcileRevoked(ticketId)
+    if (!this.paused() && this.open(ticketId) && !readBinding(this.store,ticketId)?.current)
       this.store.atomic(() => activateSupplement(this.store,ticketId))
     const ticket = this.open(ticketId)
     const assignment = ticket && latestAssignment(ticket)
@@ -327,28 +326,26 @@ export class CodexExecutor implements Executor {
         if (this.needsReviewRecheck(ticket, binding)) await this.recheckReview(ticket, binding)
         return
       }
-      const pending=this.store.matterMode && db.prepare("SELECT * FROM matter_dispatch WHERE ticket=? AND assignment=? AND state='pending'").get(ticketId,assignment.id)
-      if(this.store.matterMode && (!pending || assignment.target?.provider!=='codex' || pending.target!==JSON.stringify(assignment.target) ||
-        pending.batch!==JSON.stringify(ticket.undelivered) || !grant || grant.workspace!==target.workspace)) return
+      const pending=db.prepare("SELECT * FROM matter_dispatch WHERE ticket=? AND assignment=? AND state='pending'").get(ticketId,assignment.id)
+      if(!pending || assignment.target?.provider!=='codex' || pending.target!==JSON.stringify(assignment.target) ||
+        pending.batch!==JSON.stringify(ticket.undelivered) || !grant || grant.workspace!==target.workspace) return
       const hold=(reason:string):never=>{
-        if(pending) db.prepare('UPDATE matter_dispatch SET reason=? WHERE id=?').run(reason,pending.id!)
+        db.prepare('UPDATE matter_dispatch SET reason=? WHERE id=?').run(reason,pending.id!)
         throw new PollAgain(reason,checkAfter)
       }
       const step=this.store.get(workStep(ticket.id))
-      const veto=pending && !direct && vetoReason(this.store,ticket.id,String(pending.id))
+      const veto=!direct && vetoReason(this.store,ticket.id,String(pending.id))
       if(veto) return hold(veto)
-      if(pending){
-        await this.refreshScope?.()
-        if(!auth||!await evidenceCurrent(this.store,ticket,this.collection?.assessment))
-          return holdDispatch(this.store,String(pending.id),'依据或自主范围已变化')
-        const decision=db.prepare('SELECT value FROM matter_decision WHERE id=?').get(pending.decision!)
-        const {facts,authorization}=JSON.parse(String(decision?.value))
-        if(JSON.stringify(authorization)!==JSON.stringify(auth))return holdDispatch(this.store,String(pending.id),'操作范围已变化')
-        if(facts&&!await evidenceCurrent(this.store,{...ticket,mandate:{...ticket.mandate,authorization:{...auth,facts}}},this.collection?.assessment))
-          return holdDispatch(this.store,String(pending.id),'补充材料已变化')
-        if(auth.workspace!==target.workspace)
-          return holdDispatch(this.store,String(pending.id),'工作区与授权不一致，请重新提议')
-      }
+      await this.refreshScope?.()
+      if(!auth||!await evidenceCurrent(this.store,ticket,this.collection?.assessment))
+        return holdDispatch(this.store,String(pending.id),'依据或自主范围已变化')
+      const decision=db.prepare('SELECT value FROM matter_decision WHERE id=?').get(pending.decision!)
+      const {facts,authorization}=JSON.parse(String(decision?.value))
+      if(JSON.stringify(authorization)!==JSON.stringify(auth))return holdDispatch(this.store,String(pending.id),'操作范围已变化')
+      if(facts&&!await evidenceCurrent(this.store,{...ticket,mandate:{...ticket.mandate,authorization:{...auth,facts}}},this.collection?.assessment))
+        return holdDispatch(this.store,String(pending.id),'补充材料已变化')
+      if(auth.workspace!==target.workspace)
+        return holdDispatch(this.store,String(pending.id),'工作区与授权不一致，请重新提议')
 
       const held = binding.threadId ? await this.inputHold(ticket, binding) : undefined
       if (held) throw new PollAgain(held.reason, held.after)
@@ -388,28 +385,23 @@ export class CodexExecutor implements Executor {
         }
       }
       if (this.paused() || !this.open(ticketId, assignment.id)) return
-      if(pending){
-        if(this.paused()||!scopeCurrent(this.store,ticket)||JSON.stringify(this.open(ticketId))!==JSON.stringify(ticket))
-          return holdDispatch(this.store,String(pending.id),'事项有变化或已暂停')
-        if(this.store.tickets.open().some(t=>t.id!==ticketId && t.codexTarget?.workspace===target.workspace &&
-          db.prepare("SELECT 1 FROM matter_dispatch WHERE ticket=? AND state IN ('unknown','running')").get(t.id)))
-          return hold('工作区仍有互斥派工')
-
-      }
-      const id = pending ? String(pending.id) : randomUUID()
+      if(this.paused()||!scopeCurrent(this.store,ticket)||JSON.stringify(this.open(ticketId))!==JSON.stringify(ticket))
+        return holdDispatch(this.store,String(pending.id),'事项有变化或已暂停')
+      if(this.store.tickets.open().some(t=>t.id!==ticketId && t.codexTarget?.workspace===target.workspace &&
+        db.prepare("SELECT 1 FROM matter_dispatch WHERE ticket=? AND state IN ('unknown','running')").get(t.id)))
+        return hold('工作区仍有互斥派工')
+      const id = String(pending.id)
       operation = { id, assignment: assignment.id, prompt: this.prompt(ticket, id, this.activity.get(ticketId)),
         inputs: ticket.undelivered.slice(0, 20), creating: !binding.threadId }
       binding = { ...binding, current: operation, sentAt: Date.now(), state: 'running' }
       // The persisted intention precedes any write. A lost send response may only be reconciled.
       this.store.atomic(()=>{
-        if(pending){
-          if(binding.threadId&&db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE ticket<>? AND value->>'$.threadId'=? AND value->>'$.current' IS NOT NULL`).get(ticketId,binding.threadId))
-            throw new PollAgain('Codex thread in use',checkAfter)
-          const reason=!direct && vetoReason(this.store,ticket.id,id)
-          if(this.scopeAvailable&&!this.scopeAvailable())throw new PollAgain('Scope unavailable',checkAfter)
-          if(reason || this.paused() || !this.open(ticketId,assignment.id)) throw new PollAgain(reason||'授权已变化',checkAfter)
-        }
-        if(pending && !db.prepare(`UPDATE matter_dispatch SET state='unknown',reason=NULL
+        if(binding.threadId&&db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE ticket<>? AND value->>'$.threadId'=? AND value->>'$.current' IS NOT NULL`).get(ticketId,binding.threadId))
+          throw new PollAgain('Codex thread in use',checkAfter)
+        const reason=!direct && vetoReason(this.store,ticket.id,id)
+        if(this.scopeAvailable&&!this.scopeAvailable())throw new PollAgain('Scope unavailable',checkAfter)
+        if(reason || this.paused() || !this.open(ticketId,assignment.id)) throw new PollAgain(reason||'授权已变化',checkAfter)
+        if(!db.prepare(`UPDATE matter_dispatch SET state='unknown',reason=NULL
           WHERE id=? AND state='pending'`).run(id).changes) throw new Error('派工已变化')
         if(step && step.id===id) this.store.set(workStep(ticket.id),{...step,state:'sent',settledAt:new Date().toISOString()})
         this.save(ticketId,binding)

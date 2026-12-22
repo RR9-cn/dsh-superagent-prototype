@@ -25,27 +25,17 @@ export interface EffectPayloads {
   /** Legacy queue kind read during upgrades. The key is the Ticket ID. */
   delivery: { ticketId: string }
   'dingtalk-memory-pull': Record<string, never>
-  'dingtalk-memory-review': { messageId: string }
   'matter-memory-review': Record<string, never>
   'matter-memory-project': Record<string, never>
   'codex-memory-pull': Record<string, never>
   /** Send and verify the current assignment in the bound Codex Desktop chat. */
   'codex-executor': { ticketId: string }
-  'codex-consumption': { thread?: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
-  'gmail-replies': Record<string, never>
-  /** Sends a ticket creation, review request, reminder or completion to the operator's Gmail account. Older queued completions use endedAt. */
-  'gmail-delivery': { ticketId: string; recipient: string } & ({ createdAt: string } | { reviewAt: string } | { reminderKey: string } | { endedAt: string })
-  /** Checks open Codex tickets for one that has waited for a person too long, and reminds once per waiting state. */
-  /** Looks for open work, Codex tickets and matters, whose DingTalk conversations have new, settled messages. */
-  'work-followup-scan': Record<string, never>
-  /** Judges a piece of work's new messages once: record, advance one step or done; the key is the work ID. */
-  'work-followup': { workId: string; through: string }
   /** Sends an announced step to the work's Codex chat once its countdown ends unheld; the key is the work ID. */
   'work-step': { workId: string; stepId: string }
   /** Sends one notice about a Codex ticket to the operator's DingTalk self-chat; the key is the notice ID. */

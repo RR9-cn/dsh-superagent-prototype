@@ -1,18 +1,16 @@
-/** Feishu source kind definition, policy synchronization,. */
+/** Historical source contract for registry, policy, settings and migration tests. */
+import { KV } from '../../src/kv.ts'
+import type { SourceContext } from '../../src/sources/host.ts'
 import { z } from 'zod'
-import { FeishuBotSchema } from '../deployment.ts'
-import { feishuLink, sendFeishu } from './feishu-channel.ts'
-import { feishuThreadContext } from './feishu-read.ts'
-import { refreshChatNames } from './feishu-loops.ts'
-import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
-import { sourceContext } from './host.ts'
-import type { Localized, SourceKind } from './kind.ts'
-import type { SourceRegistry } from './registry.ts'
+import { FeishuBotSchema } from '../../src/deployment.ts'
+import { feishuLink, sendFeishu } from '../../src/sources/feishu-channel.ts'
+import { SOURCE, feishuTriggerId } from '../../src/sources/feishu-trigger.ts'
+import { sourceContext } from '../../src/sources/host.ts'
+import type { Localized, SourceKind } from '../../src/sources/kind.ts'
 
 export { SOURCE, feishuRef, feishuThreadId, feishuTime, feishuTrigger, feishuTriggerId, historyEvent, withMentionNames }
-  from './feishu-trigger.ts'
-export type { FeishuEvent } from './feishu-trigger.ts'
-export { backfillChat, consumerRetry, pollThreads, refreshChatNames, threadRef } from './feishu-loops.ts'
+  from '../../src/sources/feishu-trigger.ts'
+export type { FeishuEvent } from '../../src/sources/feishu-trigger.ts'
 const MembersSchema = z.looseObject({
   users: z.array(z.looseObject({ member_id: z.string(), name: z.string() })),
   has_more: z.boolean(), truncations: z.array(z.unknown()).optional(),
@@ -62,7 +60,6 @@ export const feishuKind: SourceKind<FeishuConfig> = {
       feishuKind.scope!({ meta: { chatId: address.chatId ?? '', direct: address.direct === 'true' } }, config).listened,
     send: sendFeishu, link: feishuLink,
   },
-  threadContext: feishuThreadContext,
   find: query => ({ threads: [], terms: [...new Set(query.match(/om_[A-Za-z0-9_-]+/g) ?? [])] }),
   // A message's Trigger is named after the message, so the one it answers is named after its parent.
   repliesTo: trigger => typeof trigger.meta.parentId === 'string' ? feishuTriggerId(trigger.meta.parentId) : undefined,
@@ -124,4 +121,12 @@ export const feishuKind: SourceKind<FeishuConfig> = {
   facts: (deployment): Record<string, Localized | string> => deployment?.feishu ? { cli: { zh: `当前机器人 ${deployment.feishu.name || deployment.feishu.botId}`, en: `Current bot ${deployment.feishu.name || deployment.feishu.botId}` } } : {},
 }
 /** Returns the Feishu Source's settings, falling back to schema defaults while the Feishu plugin is disabled. */
-export const feishuSettings = (sources: SourceRegistry): FeishuConfig => sources.instance<FeishuConfig>(SOURCE)?.config ?? FeishuConfigSchema.parse({})
+
+async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal): Promise<Record<string, string>> {
+  const commands = ctx.commands.withSignal(signal)
+  const result = z.looseObject({ chats: z.array(z.looseObject({ chat_id: z.string(), name: z.string().nullish() })).optional() })
+    .parse(await commands.lark(['im', '+chat-list', '--page-all', '--page-size', '100']))
+  const names = Object.fromEntries((result.chats ?? []).filter(chat => chat.name).map(chat => [chat.chat_id, chat.name!]))
+  ctx.state.set(KV.sources.labels(SOURCE), names)
+  return names
+}

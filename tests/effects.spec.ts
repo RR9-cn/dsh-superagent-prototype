@@ -221,8 +221,7 @@ it('pulls DingTalk into conversation memory on a five-minute schedule without cr
         createTime: '2026-11-29 09:29:46', content: '收到，谢谢',
       }] }] } }),
   }))
-  const review = vi.fn()
-  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review,
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command,
     enabled: () => true, signal: new AbortController().signal, now: () => clock })
   await effects.idle()
   expect(command).toHaveBeenCalledTimes(1)
@@ -234,7 +233,6 @@ it('pulls DingTalk into conversation memory on a five-minute schedule without cr
   clock += 1
   await effects.idle()
   expect(command).toHaveBeenCalledTimes(2)
-  expect(review).toHaveBeenCalledTimes(1)
 })
 
 it('keeps outbound direct messages in DingTalk memory alongside received ones', async () => {
@@ -254,8 +252,7 @@ it('keeps outbound direct messages in DingTalk memory alongside received ones', 
       { singleChat: false, openConversationId: 'group', messages: [message('group', 'group-message', 'operator')] },
     ] },
   }) }))
-  const review = vi.fn()
-  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review,
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command,
     enabled: () => true, signal: new AbortController().signal, now: () => clock })
   await effects.idle()
   expect(store.read.dingTalkConversation('colleague', 20).map(item => item.meta.messageId).sort()).toEqual(['received', 'sent'])
@@ -263,7 +260,6 @@ it('keeps outbound direct messages in DingTalk memory alongside received ones', 
     expect.objectContaining({ meta: expect.objectContaining({ messageId: 'self-message' }) }),
   ]))
   expect(store.read.dingTalkConversation('group', 20)).toMatchObject([{ meta: { messageId: 'group-message' } }])
-  expect(review).toHaveBeenCalledTimes(4)
 })
 
 it('pauses proactive DingTalk memory reads from 21:00 to 09:00 Beijing time', async () => {
@@ -272,7 +268,7 @@ it('pauses proactive DingTalk memory reads from 21:00 to 09:00 Beijing time', as
     code: 0, stderr: '', stdout: JSON.stringify({ success: true, paging: { hasMore: false, truncated: false },
       result: { conversationMessagesList: [] } }),
   }))
-  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command, review: vi.fn(),
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, command,
     enabled: () => true, signal: new AbortController().signal, now: () => clock })
   await effects.idle()
   expect(command).toHaveBeenCalledTimes(1)

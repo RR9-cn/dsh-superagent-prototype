@@ -328,9 +328,6 @@ export class Collection {
   }
   assessment?: import('../message-assessment.ts').MessageAssessmentConsumer
   retryCodexConsumption?: () => Promise<void>
-  codexDiagnostics?: () => ReturnType<import('../codex-consumer.ts').CodexConsumer['view']>
-  discoveryDiagnostics?: () => ReturnType<import('../discovery-consumer.ts').DiscoveryConsumer['view']>
-  followDiagnostics?: (offset: number) => import('../follow-consumer.ts').ConsumerView
   /** Exact, still-readable dependencies only. Never infer a build from a bare number or a job name. */
   completedDependencies(request:string, waiting:string, since:number) {
     const account=this.accounts(true).jenkins
@@ -381,7 +378,7 @@ export class Collection {
         ...(record.normalized?.kind === 'message' && { normalized: { ...record.normalized, builds } }) } : record
     }) }
   }
-  view(source?: CollectionSource, offset = 0, consumptionOffset = 0) {
+  view(source?: CollectionSource, offset = 0) {
     const now = this.now(), roots = this.adapters.codex.roots()
     const enabled = this.accounts(false)
     const allowed = this.accounts(true)
@@ -405,7 +402,7 @@ export class Collection {
         ...(stats && { codex: { ...stats, ...(latestInsert !== undefined && { latest: latestInsert }) } }), source: name, state, listener, check, history, next: activity.next, busy: this.running.get(name)?.mode,
         ...coverage, ...counts, last: latest?.at, blocked: !!activity.blocked }
     })
-    return { now, sources, ...(this.codexDiagnostics ? { codexConsumption: this.codexDiagnostics() } : {}), ...(this.discoveryDiagnostics ? { discovery: this.discoveryDiagnostics() } : {}), ...(this.followDiagnostics ? { consumption: this.followDiagnostics(consumptionOffset) } : {}), logs: this.journal.logs(enabled, source, offset, 5) }
+    return { now, sources, logs: this.journal.logs(enabled, source, offset, 5) }
   }
   async run(mode: Mode, source?: CollectionSource, manual = true) {
     await Promise.all((source ? [source] : COLLECTION_SOURCES).map(name => this.one(name, mode, manual)))

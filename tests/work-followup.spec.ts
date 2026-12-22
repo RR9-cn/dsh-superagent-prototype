@@ -2,19 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { z } from 'zod'
-import { attribution, openWorks, workChats } from '../src/app/attribution.ts'
+import { workChats } from '../src/app/attribution.ts'
 import { Effects } from '../src/app/effects.ts'
 import { family } from '../src/kv.ts'
 import { Store } from '../src/app/store.ts'
-import { NOTICE_MARK, sentNotice } from '../src/app/dingtalk-notify.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
-import {
-  FollowDecision, findOperatorChat, groundedDecision, workEvidence,
-  workFollowup,
-} from '../src/app/work-followup.ts'
 import type { Ticket, Trigger } from '../src/core/index.ts'
-import type { CodexActivity } from '../src/executor/codex-activity.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 const MINUTE = 60_000
 /** 10:00 Beijing time. */
@@ -25,11 +18,8 @@ let store: Store
 let clock: number
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'work-followup-'))
-  store = new Store(join(directory, 'state.sqlite'))
+  store = new Store(join(directory, 'state.sqlite'), undefined, true)
   clock = Date.parse(later(-30))
-  // The operator's self-chat is known from a delivered notice and its only writer.
-  store.set(sentNotice('n1'), { ticketId: 'none', conversationId: 'self' })
-  message('self-1', -60, '自聊里给自己记一笔', 'me', 'self')
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
 function message(id: string, minutes: number, text: string, sender = 'zhang', conversationId = 'group'): Trigger {
@@ -49,10 +39,8 @@ function ticket(): Ticket {
       basis: { via: 'addressed', addressed: 'mention' } },
     assignments: [{ id: 'a', state: 'running', createdAt: at, report: { state: 'review', at: later(1), summary: '已在测试环境改好，待复测。' } }],
   }
-  if(store.matterMode) {
-    value.matterId=matter(value.title,'origin').id
-    store.db.prepare("INSERT INTO matter_decision VALUES(?,?,'v','open',?,?)").run(value.decisionId,value.matterId,JSON.stringify({ticket:value.id}),at)
-  } else store.tickets.save(value)
+  value.matterId=matter(value.title,'origin').id
+  store.db.prepare("INSERT INTO matter_decision VALUES(?,?,'v','open',?,?)").run(value.decisionId,value.matterId,JSON.stringify({ticket:value.id}),at)
   return value
 }
 /** A matter as the intake files it from one message. */
@@ -65,57 +53,10 @@ function matter(title: string, triggerId: string) {
   memory.save({ evidence_id: `matter-dingtalk-${triggerId}`, title, background: '', progress: trigger.text, next: '', action: 'wait', reason: '' })
   return memory.list().find(item => item.title === title)!
 }
-it('collects a ticket’s new messages, leaving out what reached it, routine replies, notices, other work’s messages and the self-chat', () => {
-  clock = Date.parse(later(20))
-  message('before', -5, '之前的讨论')
-  const value = ticket()
-  message('ack', 2, '收到')
-  message('notice', 3, `${NOTICE_MARK} 工单已建`, 'me')
-  message('release', 4, '@王工 已发布预发')
-  message('mine', 5, '@孙工 你那边先发', 'me')
-  message('requester', 6, '我刚才又试了下还是不行', 'li')
-  message('other-work', 7, '顺便看下导出的问题', 'zhang')
-  message('self-2', 8, '自聊里的新消息', 'me', 'self')
-  store.tickets.save({ ...value, inputs: [{ id: 'i', kind: 'trigger', triggerId: 'requester', at: later(6) }] })
-  store.set(attribution('other-work'), { workId: 'other', kind: 'matter', via: 'judgment', at: later(7) })
-  const works = openWorks(store, clock)
-  const evidence = workEvidence(store, works.find(work => work.id === 'ticket-1')!, works, clock)
-  expect(evidence.map(item => [item.id, item.from])).toEqual([['release', 'other'], ['mine', 'operator']])
-  expect(evidence[0]).toMatchObject({ sender: 'zhang', text: '@王工 已发布预发' })
-  // After a look, only what came later counts.
-  store.set(workFollowup('ticket-1'), { through: later(4), seen: ['release'], day: '', judged: 0, acted: 0, decisions: [] })
-  expect(workEvidence(store, works.find(work => work.id === 'ticket-1')!, works, clock).map(item => item.id)).toEqual(['mine'])
-})
-
-it('keeps only citations of the judged messages and drops malformed fields', () => {
-  const evidence = [{ id: 'e1', at, from: 'other' as const, text: '已发布预发' }]
-  expect(groundedDecision({ kind: 'advance', step: '在预发复测', evidence_ids: ['e1', 'made-up'], reason: '已发布' }, evidence))
-    .toEqual({ kind: 'advance', step: '在预发复测', evidence_ids: ['e1'], reason: '已发布' })
-  expect(groundedDecision({ kind: 'done', evidence_ids: ['made-up'] }, evidence)).toMatchObject({ kind: 'record' })
-  expect(groundedDecision({ kind: 'advance', evidence_ids: ['e1'] }, evidence)).toMatchObject({ kind: 'record' })
-  // Only a ticket takes forwarded messages, and never the operator's own.
-  const mixed = [...evidence, { id: 'e2', at, from: 'operator' as const, text: '我先看看' }]
-  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e1', 'e2'] }, mixed)).toEqual({ kind: 'forward', evidence_ids: ['e1'] })
-  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e2'] }, mixed)).toMatchObject({ kind: 'record' })
-  expect(groundedDecision({ kind: 'forward', evidence_ids: ['e1'] }, mixed, 'matter')).toMatchObject({ kind: 'record' })
-  expect(FollowDecision.parse({ kind: 'later', step: 5, state: { action: 'soon', next: '重试' }, extra: 1 }))
-    .toEqual({ kind: 'record', state: { next: '重试' } })
-  expect(Object.keys(z.toJSONSchema(z.object({ decision: FollowDecision }), { io: 'input' }))).toContain('properties')
-})
-
-it('finds no chat when the operator pasted nothing long enough', async () => {
-  const activity: CodexActivity = { threadId: 'mine', workspace: '/w', title: 't', state: 'finished', at }
-  const read = vi.fn(async () => [{ id: 't', by: 'operator' as const, startedAt: 0, status: 'completed' as const, final: '好的', items: [] }])
-  expect(await findOperatorChat([{ id: 'x', at, from: 'operator', text: '好的' }], [activity], read)).toBeUndefined()
-  expect(read).not.toHaveBeenCalled()
-})
-
 it.each(['ok','revised','switched','revoked','shared','paused','lost ownership'])(
   'rechecks the operator turn before first dispatch and never retries an uncertain send (%s)', async mode => {
   const {realpathSync}=await import('node:fs')
   const {CodexExecutor}=await import('../src/executor/codex-executor.ts')
-  store.close()
-  store=new Store(join(directory,'dispatch.sqlite'),undefined,true)
   const workspace=realpathSync(directory)
   const t=ticket()
   const memory=new MatterMemory(store)

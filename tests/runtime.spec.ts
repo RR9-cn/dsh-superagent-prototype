@@ -4,7 +4,7 @@ import { DeliveryCommands } from '../src/app/delivery-commands.ts'
 import { receiveDingTalk } from '../src/sources/dingtalk.ts'
 import { settingsPolicy } from '../src/policy.ts'
 import { CollectionStore } from '../src/app/collection/store.ts'
-import { ReviewAgent } from '../src/app/review-agent.ts'
+import { ReviewArchive } from '../src/app/review-archive.ts'
 import { ObsidianMemory, OrchestrationLesson } from '../src/app/obsidian-memory.ts'
 import { MatterMemory } from '../src/app/matter-memory.ts'
 import { workChats } from '../src/app/work-keys.ts'
@@ -23,13 +23,13 @@ import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { feishuKind } from '../src/sources/feishu.ts'
+import { feishuKind } from './fixtures/feishu.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { key, ticketStage, type Ticket, type Trigger } from '../src/core/index.ts'
 import { ticketWaiting } from '../src/app/ticket-waiting.ts'
 import { NOTICE_MARK, sentNotice } from '../src/app/dingtalk-notify.ts'
 import { currentStep, workStep } from '../src/app/work-steps.ts'
-import { feishuTrigger } from '../src/sources/feishu.ts'
+import { feishuTrigger } from './fixtures/feishu.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { preview, readable } from '../src/app/views/text.ts'
@@ -592,7 +592,7 @@ async function startDirect(machine: Partial<Machine> = {}, final?: string, idle 
       result(id, { content: [], structuredContent: value })
     }
   `)
-  await restart({ codexConsumptionMode:'legacy', dingTalkIsolatedRouting: false, ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
+  await restart({ dingTalkIsolatedRouting: false, ...machine, codexExecutor: { external: { node: process.execPath, launcher }, inputQuietMs: 0, workspaces: [root],
     dingTalkCli: '/usr/bin/false', dingTalkProfile: 'test:direct' } })
   await runtime.ready
   return workspace
@@ -627,7 +627,7 @@ async function acceptDirect(workspace:string,message=dingTalkMessage('original')
 }
 it('archives only settled internal SuperAgent review sessions while preserving user histories', async () => {
   const ctx = new Context()
-  const background = new ReviewAgent(ctx, directory, new AbortController().signal)
+  const background = new ReviewArchive(ctx, directory, new AbortController().signal)
   const done = background.sessionId('matters-done', 1)
   const queued = background.sessionId('audit-queued', 1)
   const user = 'my-working-session'
@@ -743,133 +743,6 @@ it('shows the SQLite ticket note on the overview without an Obsidian vault', asy
 })
 
 describe('DingTalk with direct Codex execution', () => {
-  it.each([
-    ['TIMEOUT', '工单验收期间模型请求超时，会话结束时未提交结果'],
-    ['RATE_LIMIT', 'DSH did not return a ticket acceptance decision'],
-  ])('records unavailable without exposing raw %s provider errors or starting work', async (code, reason) => {
-    await startDirect({ dingTalkIsolatedRouting: true })
-    deliveries.mockImplementation(({ sessionId }) => {
-      if (!sessionId.includes('-acceptance-')) return
-      const agent = agents.get(sessionId)!
-      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void }
-      queueMicrotask(() => {
-        agent.inbox.nextTurn.length = 0
-        session.append('turn/start', { turn: 1 })
-        session.append('llm/retry', { failure: { code, message: 'private provider details' } })
-        session.append('turn/end', { turn: 1, reason: { kind: 'error' } })
-        agent.status = 'idle'
-      })
-    })
-    await expect(runtime['reviewAgent'].reviewAcceptance(null,{requests:[],evidence:[],result:''})).rejects.toThrow(reason)
-    expect(deliveries.mock.calls.filter(([delivery]) => delivery.sessionId.includes('-acceptance-'))).toHaveLength(1)
-    expect(runtime.store.tickets.open()).toEqual([])
-    expect(new MatterMemory(runtime.store).list()).toEqual([])
-  })
-
-  it.each(['success', 'timeout', 'rate-limit'])('uses the signed-in DSH account at most once on inferoute timeout (%s)', async outcome => {
-    await startDirect({ dingTalkIsolatedRouting: true })
-    writeFileSync(join(directory, 'review-account-fallback'), 'inferoute-timeout')
-    vi.spyOn(agents.get(runtime.masterId)!.session, 'requestHeader').mockReturnValue({ config: { provider: 'inferoute', model: 'deepseek-v4-pro' } })
-    const ids: string[] = []
-    const selected: unknown[] = []
-    deliveries.mockImplementation(({ sessionId }) => {
-      if (!sessionId.includes('-acceptance-')) return
-      ids.push(sessionId)
-      const agent = agents.get(sessionId)!
-      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
-      selected.push(session.snapshotEvents().find(e => e.type === 'model/selection')?.data)
-      queueMicrotask(() => {
-        agent.inbox.nextTurn.length = 0
-        session.append('turn/start', { turn: 1 })
-        const submissions = [...runtime['reviewAgent']['submissions']]
-        if (ids.length === 2 && outcome === 'success') {
-          expect(submissions.map(([id]) => id)).toEqual([sessionId])
-          submissions[0]![1]({outcome:'uncertain',reason:'证据不足',checks:[]})
-        } else {
-          session.append('llm/retry', { provider: ids.length === 1 ? 'inferoute' : 'deepseek-account',
-            failure: { code: outcome === 'rate-limit' ? 'RATE_LIMIT' : 'TIMEOUT' } })
-        }
-        session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
-        agent.status = 'idle'
-      })
-    })
-    const result=await runtime['reviewAgent'].reviewAcceptance({provider:'inferoute',model:'deepseek-v4-pro'},{requests:[],result:'',evidence:[]}).catch(()=>undefined)
-    expect(selected).toEqual([{ provider: 'inferoute', model: 'deepseek-v4-pro' },
-      ...(outcome === 'rate-limit' ? [] : [{ provider: 'deepseek-account', model: 'deepseek-flash' }])])
-    expect(new Set(ids).size).toBe(ids.length)
-    expect(result?.outcome).toBe(outcome==='success'?'uncertain':undefined)
-    expect(runtime.store.tickets.open()).toEqual([])
-    expect(runtime['reviewAgent']['submissions'].size).toBe(0)
-  })
-
-  it('shares explicit inferoute quota fallback across isolated acceptance reviews', async () => {
-    await startDirect({ dingTalkIsolatedRouting: true })
-    const flag = join(directory, 'review-account-fallback')
-    writeFileSync(flag, 'inferoute-timeout-or-quota')
-    const review = runtime['reviewAgent']
-    const selected: unknown[] = []
-    const primary = { provider: 'inferoute', model: 'deepseek-v4-pro' }
-    const fallback = { provider: 'deepseek-account', model: 'deepseek-flash' }
-    deliveries.mockImplementation(({ sessionId }) => {
-      if (!sessionId.startsWith('review-')) return
-      const agent = agents.get(sessionId)!
-      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
-      const selection = session.snapshotEvents().find(e => e.type === 'model/selection')?.data
-      selected.push(selection)
-      queueMicrotask(() => {
-        agent.inbox.nextTurn.length = 0
-        session.append('turn/start', { turn: 1 })
-        if (selected.length === 2 || selected.length === 3) {
-          review['submissions'].get(sessionId)!('ok')
-          session.append('turn/end', { turn: 1, reason: { kind: 'stop' } })
-        } else {
-          session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA' } } })
-        }
-        agent.status = 'idle'
-      })
-    })
-    const run = () => review['decide']('acceptance', primary, {}, 'test', result => result)
-    await expect(run()).resolves.toBe('ok')
-    await expect(run()).resolves.toBe('ok')
-    expect(selected).toEqual([primary, fallback, fallback])
-    writeFileSync(flag, 'inferoute-timeout')
-    await expect(run()).rejects.toThrow(/QUOTA/)
-    expect(selected).toEqual([primary, fallback, fallback, primary])
-  })
-
-  it.each(['enabled', 'timeout-only', 'other-provider', 'rate-limit', 'default-inferoute', 'default-other'])('limits quota fallback to authorized inferoute assessments (%s)', async mode => {
-    await startDirect({ dingTalkIsolatedRouting: true })
-    writeFileSync(join(directory, 'review-account-fallback'), mode === 'timeout-only' ? 'inferoute-timeout' : 'inferoute-timeout-or-quota')
-    const selected: unknown[] = []
-    deliveries.mockImplementation(({ sessionId }) => {
-      if (!sessionId.includes('-acceptance-')) return
-      const agent = agents.get(sessionId)!
-      const session = agent.session as typeof agent.session & { append(type: string, data: unknown): void; snapshotEvents(): { type: string; data: unknown }[] }
-      selected.push(session.snapshotEvents().find(e => e.type === 'model/selection')?.data)
-      queueMicrotask(() => {
-        agent.inbox.nextTurn.length = 0
-        session.append('turn/start', { turn: 1 })
-        if (mode.startsWith('default-') && selected.length === 1)
-          session.append('request/context', { provider: mode === 'default-inferoute' ? 'inferoute' : 'other' })
-        const code = selected.length === 2 ? 'ACCOUNT_QUOTA' : mode === 'rate-limit' ? 'RATE_LIMIT' : 'QUOTA'
-        session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code } } })
-        agent.status = 'idle'
-      })
-    })
-    const primary = mode.startsWith('default-') ? null : mode === 'other-provider' ? { provider: 'deepseek-account', model: 'deepseek-flash' } : { provider: 'inferoute', model: 'deepseek-v4-pro' }
-    const evaluate = () => runtime['reviewAgent'].reviewAcceptance(primary,{requests:[],result:'',evidence:[]})
-    const switched = mode === 'enabled' || mode === 'default-inferoute'
-    await expect(evaluate()).rejects.toThrow(mode === 'rate-limit' ? /ticket acceptance decision/ : switched ? /ACCOUNT_QUOTA/ : /QUOTA/)
-    expect(selected).toEqual([primary ?? undefined, ...(switched ? [{ provider: 'deepseek-account', model: 'deepseek-flash' }] : [])])
-    if (mode === 'enabled') {
-      await expect(evaluate()).rejects.toThrow(/QUOTA/)
-      expect(selected).toHaveLength(3)
-      writeFileSync(join(directory, 'review-account-fallback'), 'inferoute-timeout')
-      await expect(evaluate()).rejects.toThrow(/QUOTA/)
-      expect(selected.slice(2)).toEqual([{ provider: 'deepseek-account', model: 'deepseek-flash' }, primary])
-    }
-  })
-
   it('holds a step for the operator’s own Codex chat from a bare 「等等」 or on Mate', async () => {
     await startDirect()
     expect(runtime.receiveDingTalk(dingTalkMessage('self-chat-hold', { addressed: 'direct', conversationId: 'self-chat', senderId: 'operator-me' })))
@@ -1593,7 +1466,6 @@ describe('native Main delegation', () => {
   it('lets the matter Worker accept a completed deliverable without a second model',async()=>{
     const workspace=await startDirect({},'分析结论与依据',true)
     const c=await plan(workspace)
-    const independent=vi.spyOn(runtime['reviewAgent'],'reviewAcceptance')
     const {result}=await invoke('route_commit',c)
     expect(result.state).toBe('applied')
     await runtime.idle()
@@ -1610,7 +1482,6 @@ describe('native Main delegation', () => {
       changes:[{op:'accept',matter,ticket:t.id,assignment:t.assignments.at(-1)!.id}]})
     expect(accepted).toMatchObject({state:'applied'})
     expect(runtime.store.tickets.get(t.id)!.ended?.outcome).toBe('completed')
-    expect(independent).not.toHaveBeenCalled()
     expect(runtime.store.db.prepare('SELECT * FROM main_review').all()).toHaveLength(0)
   })
   it('verifies a later operator result separately from the original dispatch',async()=>{

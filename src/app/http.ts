@@ -324,8 +324,8 @@ function routes(runtime: HttpHost): Routes {
     'GET evals/runs/:id': ({ params }) => evals().run(params.id) ?? (() => { throw new RouteError(404, 'Run not found') })(),
     'POST evals/runs/stop': () => ({ stopped: evals().stop() }),
     'GET collection': ({ query }) => {
-      const filter = z.object({ source: collectionSource.optional(), offset, consumptionOffset: offset.optional() }).parse(query)
-      return filter.consumptionOffset === undefined ? collection().view(filter.source, filter.offset) : collection().view(filter.source, filter.offset, filter.consumptionOffset)
+      const filter = z.object({ source: collectionSource.optional(), offset }).parse(query)
+      return collection().view(filter.source, filter.offset)
     },
     'GET collection/records': ({ query }) => collection().records(z.object({
       source: collectionSource.optional(), offset, limit: limit(20,100),

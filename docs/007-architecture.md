@@ -20,8 +20,7 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 
 | Path | Responsibility |
 | --- | --- |
-| `src/executor/codex-acceptance.ts` | Native same-turn evidence, deterministic checks and validation of cited acceptance decisions |
-| `src/executor/operator-review.ts` | Batches operator turns and restricts acceptance to cited evidence from selected turns |
+| `src/executor/codex-acceptance.ts` | Native tool evidence for Worker acceptance and the recorded decision schema for replay |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveFeishuBot` checks the optional bot using the same subprocess service as worker shells; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -49,23 +48,18 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/retired-sources.ts` | Settles work from removed sources during startup while preserving its records |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
-| `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and an open-ticket evidence review queue |
+| `src/app/dingtalk-memory-pull.ts` | Periodic DingTalk backfill with a durable cursor and collection observation |
 | `src/app/dingtalk-memory-signal.ts` | Classifies short-term progress, tentative judgments and pending confirmations from source text |
 | `src/app/obsidian-memory.ts` | Dedicated local Vault storage for ticket checkpoints and reusable orchestration lessons |
 | `src/app/matter-return.ts` | Bound operator evidence, attention and primary ticket selection |
 | `src/app/matter-schema.ts` | Fresh matter database identity, ownership and action constraints |
 | `src/app/matter-memory.ts` | Evidence and lifecycle of the user's current matters across DingTalk and Codex; a merge keeps the merged matter's messages and chats |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
-| `src/app/gmail-replies.ts` | Fetches replies anchored to accepted Gmail result receipts and resumes the original ticket |
-| `src/app/gmail-delivery.ts` | Sends ticket creation, review, reminder and completion mail through Gmail with a persistent send receipt |
 | `src/app/dingtalk-notify.ts` | Notices about Codex Tickets sent from the operator's DWS account to their DingTalk self-chat, the map from a sent notice to its Ticket, and the operator's self-chat identity |
 | `src/app/ticket-waiting.ts` | What a Codex Ticket waits for from someone else, when to look again, and the messages since in its conversation |
 | `src/app/ticket-reminders.ts` | One reminder per waiting state for a Codex Ticket left with a person for four unchanged hours |
-| `src/app/codex-consumer.ts` | Per-thread Codex subscriptions, delivery records and scheduling |
-| `src/app/discovery-consumer.ts` | Connection-wide discovery checkpoints, trusted admissions, route dispositions and recovery |
-| `src/app/follow-consumer.ts` | Optional read-only follow-up consumption, authorized pagination, dispositions and old-path comparison |
-| `src/app/work-followup.ts` | Shared evidence helpers and non-runtime follow-up fixtures. No live planner or sender is registered here |
-| `src/app/work-steps.ts` | Says before it does: the step counting down on a piece of work, its hold by 「等等」 or Mate, and its delivery to the Ticket as a note or to the operator's own Codex chat |
+| `src/app/work-followup.ts` | Read-only history of previously recorded follow-ups |
+| `src/app/work-steps.ts` | Step state, countdown display, hold handling and veto checks |
 | `src/app/attribution.ts` | Which open ticket or matter a DingTalk message belongs to, from quotes, its conversation, text pasted from a Codex chat, and shared names, links or numbers |
 | `src/app/work-keys.ts` | The records tying messages and Codex chats to a piece of work, which a matter merge moves onto the surviving matter |
 | `src/app/evals/cases.ts` | The replay evaluation set in the state directory: case specs with expectations, and their DingTalk and Codex signals read for a time window |
@@ -89,16 +83,14 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
-| `src/app/review-agent.ts` | Runs isolated model sessions for DingTalk routing, matter review and Codex ticket acceptance |
+| `src/app/review-archive.ts` | Archives settled historical review sessions without running a model |
 | `src/app/main-delivery.ts` | Scoped Main notification attempts, entry, processing and turn timing |
 | `src/app/main-inbox.ts` | Main queue, session fencing, typed submission and application receipts |
 | `src/app/worker-inbox.ts` | Matter leases, batch delivery history and decisions |
 | `src/app/worker-runtime.ts` | Persistent DSH matter sessions |
-| `src/app/acceptance.ts` | Single-flight review of frozen delivery evidence |
 | `src/app/delivery-commands.ts` | Per-matter snapshot, event lease and transaction |
 | `src/core/matter-decisions.ts` | Mandates and authorized dispatch intents |
 | `src/core/scope.ts` | Per-action autonomy decisions |
-| `src/app/discovery-review.ts` | Read-only discovery contract |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Reads the main Session's model, which every DSH judgment uses, and seeds it onto a new review session |
@@ -150,7 +142,6 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/executor/codex-history.ts` | Verifies per-card delivery against local original Codex sessions and committed Git artifacts |
 | `src/executor/codex-activity.ts` | Reads the local Codex index and rollout lifecycle events for active short-term memory |
 | `src/executor/codex-thread-log.ts` | The turns of one Codex chat from its rollout: who started each (the operator's composer or an app tool such as DSH), what the operator typed, tool records and end state |
-| `src/infra/repository.ts` | Bounded assessment reads from the committed HEAD of the configured local Git worktree |
 | `src/infra/pilot-cli.ts` | Bounded DingTalk DWS CLI subprocess calls |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`, `lark` as the bot, and local `git`. `CliError` carries the code a command's output reports and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
@@ -164,14 +155,9 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/sources/dingtalk-listener.ts` | Managed DWS subscription that delivers verified DingTalk messages to the Runtime |
 | `src/app/dingtalk-image.ts` | Verified DWS download into a temporary directory and local Vision OCR for attributed follow-up evidence |
 | `src/app/dingtalk-origin.ts` | Cached, read-only DWS lookup of a ticket's conversation and verified original sender name |
-| `src/sources/feishu.ts` | Legacy Feishu adapter primitives used by compatibility fixtures |
 | `src/sources/dingtalk.ts` | Trusted DingTalk intake and request threading; automatic DingTalk replies are off |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
-| `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
-| `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
-| `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
-| `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -203,14 +189,13 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `matter.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-The bundle patch inserts the main plugin and its router and review presets. DingTalk and the Codex executor are assembled by the main plugin. Dreaming memory maintenance runs in the separate `dsh-dreaming` plugin. Migrate existing batches through that project before enabling it.
+The bundle patch inserts the main plugin and its Main and Worker presets. DingTalk and the Codex executor are assembled by the main plugin. Dreaming memory maintenance runs in the separate `dsh-dreaming` plugin. Migrate existing batches through that project before enabling it.
 
 ## Tests
 
 | Test | Covers |
 | --- | --- |
-| `tests/codex-acceptance.spec.ts` | Exact command results, native evidence extraction and acceptance citation coverage |
-| `tests/operator-review.spec.ts` | Mixed topics, scoped tool IDs, text-only updates and continuation batches |
+| `tests/codex-acceptance.spec.ts` | Native evidence extraction and redaction |
 | `tests/collection.spec.ts` | Isolated collection, restart deduplication, scope and Jenkins opt-in checks |
 | `tests/codex-activity.spec.ts` | Local Codex lifecycle, pending questions, workspace scope, stale state and completed-task cleanup |
 | `tests/codex-thread-log.spec.ts` | Telling the operator's composer turns from DSH's in a rollout, what the operator typed, and their last activity |
@@ -222,25 +207,21 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
-| `tests/sources.spec.ts` | Sources on a `SourceContext`: translation, polls, read positions and health |
+| `tests/sources.spec.ts` | Source context and historical event normalization |
 | `tests/authorize-feishu.spec.ts` | Private provisioning, owner challenge and SDK callback dispatch |
 | `tests/personal-feishu.spec.ts` | Read-only queries, scoped alerts, deduplication and lifecycle |
-| `tests/feishu-read.spec.ts` | Bounded reads of Feishu conversations |
-| `tests/repository.spec.ts` | Reads committed files and directories from a local Git checkout |
 | `tests/commands.spec.ts` | CLI transport and command error handling |
-| `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/message-assessment.spec.ts` | Activation boundary, reconciliation, source-neutral judgments and authorization |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
-| `tests/gmail-delivery.spec.ts` | Tests personal Gmail delivery, recovery, send deduplication and policy withdrawal |
 | `tests/mate.spec.ts` | The Mate snapshot's watched matters, stale folding and dismissal, observe-mode proposals and the next step of work in hand |
 | `tests/mate-icons.spec.ts` | Mate's generated `Icons.swift` matches the `ICONS` of `design-prototypes/mate/assets.js` |
 | `tests/mate-layout.spec.ts` | Mate panel anchoring and height limits with the companion visible or hidden on macOS |
 | `tests/dingtalk-notify.spec.ts` | Notice wording, one notice per person stage, skipped stale notices and no resend after a lost status |
 | `tests/ticket-waiting.spec.ts` | Parsing a reported wait, its due and extension, messages since, the overdue reminder and its mail |
-| `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, one reminder per waiting state, the Mate field and the Gmail reminder |
-| `tests/work-followup.spec.ts` | Which messages count for a piece of work, grounded and forgiving judgments, quiet windows and daily limits, the old ticket record, matter updates and folds, finding the operator's chat, and steps proposed only with a chat |
-| `tests/work-steps.spec.ts` | Hold replies, the countdown and its delivery to a Ticket or the operator's chat, holds, the reasons a step is dropped, and waiting for the operator or a running turn |
+| `tests/ticket-reminders.spec.ts` | Reminder timing, the daytime window, and the Mate field for the current waiting state |
+| `tests/work-followup.spec.ts` | Dispatch revalidation and uncertain receipts |
+| `tests/work-steps.spec.ts` | Hold message parsing |
 | `tests/evals.spec.ts` | A sandbox replay through the live judging code with stand-in model answers, judging right and wrong behaviour, and a saved run |
 | `tests/eval-score.spec.ts` | Per-message scoring: fields a confirmed label names, severe errors, the report's totals and confusion matrix, draft labels, and earlier expectations read as labels and checks |
 | `tests/attribution.spec.ts` | Placing a message by a quote, its conversation, a pasted Codex reply or a shared pipeline name, and what the intake card says about it |
@@ -277,7 +258,7 @@ The bundle patch inserts the main plugin and its router and review presets. Ding
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
-`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+`tests/fixtures/` holds shared fixtures including `feishu.ts` for the historical source contract, `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
 ## 隔离验收
 

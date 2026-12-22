@@ -4,16 +4,12 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { parse, stringify } from 'yaml'
 import { z } from 'zod'
-import { key, type Ticket } from '../core/index.ts'
-import { dingTalkMeta } from '../sources/dingtalk.ts'
+import { key } from '../core/index.ts'
 import type { Store } from './store.ts'
-import type { ConversationEvidence } from './store-read.ts'
-import { memorySignal } from './dingtalk-memory-signal.ts'
 import type { ArchivedMatter, Matter, MatterReference } from './matter-memory.ts'
 
 const MaxBytes = 24_000
 const CurrentMatterMarker = '<!-- superagent:current-matter -->'
-const ProgressLimit = 8
 const sentence = z.string().trim().min(1).max(500)
 const lines = z.array(sentence).max(5)
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/)
@@ -81,7 +77,6 @@ function parseMarkdown(file: string | undefined) {
   }
 }
 const section = (heading: string, text: string) => `## ${heading}\n${text}`
-const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
 const literal = (value: string) => value.replace(/[&<>\[\]`*_~]/g, character => `&#${character.codePointAt(0)};`)
 
 function sourceLabel(ref: MatterReference): string {
@@ -140,7 +135,7 @@ export class ObsidianMemory {
   private readonly short: string
   private readonly long: string
 
-  constructor(path: string, private readonly store: Pick<Store, 'tickets' | 'triggers' | 'read' | 'rememberTicketProgress'>) {
+  constructor(path: string, private readonly store: Pick<Store, 'tickets'>) {
     if (read(join(path, '.superagent-memory-v1'))?.trim() !== 'SuperAgent Memory v1') {
       throw new Error('Use a dedicated Obsidian vault initialized for SuperAgent Memory')
     }
@@ -256,34 +251,6 @@ export class ObsidianMemory {
         && saved?.body.startsWith('# 钉钉会话短期记忆\n')) rmSync(path, { force: true })
     }
     if (!readdirSync(folder).length) rmdirSync(folder)
-  }
-
-  matchPulledProgress(message: ConversationEvidence, authorized: (ticket: Ticket) => boolean): Ticket | undefined {
-    const meta = dingTalkMeta(message.meta)
-    if (!meta || !memorySignal(message.text) || this.store.triggers.get(message.id)) return
-    const candidates = this.store.read.openDingTalkTickets(meta.conversationId, message.at)
-    const parent = meta.quotedMessageId && this.store.triggers.get(key('dingtalk', meta.conversationId, meta.quotedMessageId))
-    const parentDisposition = parent && this.store.triggers.disposition(parent.id)
-    const byQuote = parent && parentDisposition && !parentDisposition.filtered ? candidates.filter(ticket =>
-      ticket.origin.triggerId === parent.id || (parentDisposition.fanout.includes(ticket.id)
-        && !parentDisposition.context?.includes(ticket.id))) : []
-    const matches = byQuote.length ? byQuote : this.matchByText(candidates, message.text)
-    const ticket = matches.length === 1 ? matches[0] : undefined
-    return ticket?.executionTarget === 'codex' && authorized(ticket) ? ticket : undefined
-  }
-
-  rememberPulledProgress(ticketId: string, message: ConversationEvidence): void {
-    this.store.rememberTicketProgress(ticketId, message, ProgressLimit)
-  }
-
-  private matchByText(candidates: readonly Ticket[], value: string): Ticket[] {
-    const text = normalize(value)
-    const tokens = new Set(text.match(/[a-z0-9_-]+/g))
-    const byId = candidates.filter(ticket => tokens.has(ticket.id))
-    return byId.length ? byId : candidates.filter(ticket => {
-      const title = normalize(ticket.title)
-      return (title.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 8 && text.includes(title)
-    })
   }
 
   private requireTicket(ticketId: string) {

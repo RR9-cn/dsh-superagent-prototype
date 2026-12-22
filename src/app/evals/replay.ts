@@ -29,7 +29,7 @@ import { MessageAssessmentConsumer } from '../message-assessment.ts'
 
 import { MatterMemory } from '../matter-memory.ts'
 import { Store } from '../store.ts'
-import { FollowDecision } from '../work-followup.ts'
+import type { FollowDecision } from '../work-followup.ts'
 import { workStep,vetoReason } from '../work-steps.ts'
 import type { CodexSignal, DingTalkSignal, EvalCase } from './cases.ts'
 
@@ -187,9 +187,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         }
         if(ref!==link.threadId || !projects.some(p=>p.path===link.workspace)) return
         const latest=turnsOf(link.threadId).at(-1)
-        if(!latest || latest.by==='other'||latest.status!=='completed'||!latest.endedAt ||
-          latest.endedAt>Date.parse(t.at)||!await assessment!.ownsTurn(link.threadId,latest.id,m.id)) return
-        return {workspace:link.workspace,threadId:link.threadId,operatorTurn:{id:latest.id,version:turnVersion(latest)}}
+        return assessment!.resumeTarget(link, latest, m.id, t.at)
       },
       schedule:t=>{
         const origin=dingTalkMeta(store.triggers.get(t.origin.triggerId)?.meta)

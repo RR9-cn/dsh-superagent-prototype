@@ -1,7 +1,6 @@
 /** Normalizes Feishu live events, chat history items, and topic replies into domain Triggers. */
 import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
-import type { FeishuMessage, FeishuRef } from './feishu-read.ts'
 
 export const SOURCE = 'feishu'
 /** Constructs a Feishu reply channel address; records `direct` explicitly because both group and direct chat IDs start with `oc_`. */
@@ -44,7 +43,7 @@ export function feishuTrigger(input: unknown, botId: string, botAppId: string): 
 }
 export const feishuParent = (trigger: Trigger): string | undefined =>
   trigger.source === SOURCE && typeof trigger.meta.parentId === 'string' ? feishuTriggerId(trigger.meta.parentId) : undefined
-export function feishuRef(trigger: Trigger): FeishuRef | undefined {
+export function feishuRef(trigger: Trigger) {
   const meta = trigger.meta as { chatId?: string; messageId?: string }
   if (trigger.source !== SOURCE || !meta.chatId || !meta.messageId) return undefined
   return { triggerId: trigger.id, chatId: meta.chatId, messageId: meta.messageId, at: trigger.at }
@@ -81,9 +80,3 @@ export function historyEvent(message: HistoricalMessage, chatId: string, direct:
  * Adapts a topic-page message into the live-event schema, falling back to `root` when Feishu omits `root_id` on replies;
  * an app's message carries its bot's `open_bot_id`, and a deleted message may have no content.
  */
-export function topicEvent(message: FeishuMessage, chatId: string, direct: boolean, root: string): unknown {
-  return { message_id: message.message_id, chat_id: chatId, chat_type: direct ? 'p2p' : 'group', create_time: message.create_time,
-    sender_id: message.sender.open_bot_id ?? message.sender.id, sender_type: message.sender.sender_type === 'user' ? 'user' : 'bot',
-    content: message.content ?? '', mentions: message.mentions ?? [], parent_id: message.parent_id, thread_id: message.thread_id,
-    root_id: message.root_id ?? (message.message_id === root ? undefined : root), message_app_link: message.message_app_link }
-}

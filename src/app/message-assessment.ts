@@ -1,3 +1,5 @@
+import type { ThreadTurn } from '../executor/codex-thread-log.ts'
+import { turnVersion } from './matter-return.ts'
 import {workerHistory} from './worker-inbox.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { enqueueFact } from '../core/matter-decisions.ts'
@@ -112,6 +114,13 @@ export class MessageAssessmentConsumer {
     const access=await this.collection.assessmentAccess('codex')
     return !!access && this.turnDisposition(scopeOf(access),thread,turn,matter)==='excluded'
   }
+  /** Both live dispatch and replay require the latest completed turn to belong to this matter. */
+  async resumeTarget(link: { workspace: string; threadId: string }, latest: ThreadTurn | undefined, matter: string, at: string) {
+    if (!latest || latest.by === 'other' || latest.status !== 'completed' || !latest.endedAt ||
+        latest.endedAt > Date.parse(at) || !await this.ownsTurn(link.threadId, latest.id, matter)) return
+    return { workspace: link.workspace, threadId: link.threadId, operatorTurn: { id: latest.id, version: turnVersion(latest) } }
+  }
+
   async ownsTurn(thread:string, turn:string, matter:string) {
     const access = await this.collection.assessmentAccess('codex')
     return !!access && this.turnDisposition(scopeOf(access),thread,turn,matter) === 'candidate'
@@ -213,11 +222,9 @@ export class MessageAssessmentConsumer {
       .map(f=>({...f,id:key('jenkins',ticket.id,f.version),source:'jenkins',ticketId:ticket.id,matter:ticket.matterId!}))
   }
   async evidence(id: string) {
-    if(this.store.matterMode){
-      const row=this.store.db.prepare("SELECT value->>'$.dependency' ticket FROM matter_event WHERE id=?").get(id)
-      const ticket=row?.ticket && this.store.tickets.get(String(row.ticket))
-      if(ticket) return this.dependencies(ticket,true).find(f=>f.id===id)
-    }
+    const row=this.store.db.prepare("SELECT value->>'$.dependency' ticket FROM matter_event WHERE id=?").get(id)
+    const ticket=row?.ticket && this.store.tickets.get(String(row.ticket))
+    if(ticket) return this.dependencies(ticket,true).find(f=>f.id===id)
     const r = this.store.db.prepare(`SELECT i.*,r.value FROM assessment_result r JOIN assessment_input i ON r.input=i.id
       WHERE r.id=? AND r.effective=1 AND r.policy=? AND i.status='done' AND i.historical=0`).get(id,assessmentPolicyVersion)
     if (!r) return
@@ -248,9 +255,8 @@ export class MessageAssessmentConsumer {
         }
       }
       if (this.publish) {
-        if(this.store.matterMode)
-          for(const ticket of this.store.tickets.open()) for(const f of this.dependencies(ticket))
-            enqueueFact(this.store.db,f.matter,f.id,{version:f.version,dependency:ticket.id},this.now())
+        for(const ticket of this.store.tickets.open()) for(const f of this.dependencies(ticket))
+          enqueueFact(this.store.db,f.matter,f.id,{version:f.version,dependency:ticket.id},this.now())
         await this.publish()
       }
     } finally {
@@ -733,7 +739,7 @@ export class MessageAssessmentConsumer {
           const handledControl = !!db
             .prepare('SELECT 1 FROM assessment_admission WHERE scope=? AND ref=? AND control=1')
             .get(scope, m.ref.id)
-          const covered=this.store.matterMode&&access.source==='codex'&&m.role==='assistant'&&m.turnId&&!m.partial&&!m.deleted&&
+          const covered=access.source==='codex'&&m.role==='assistant'&&m.turnId&&!m.partial&&!m.deleted&&
             m.parts.length===1&&m.parts[0]?.type==='text'&&db.prepare(`SELECT r.operation FROM codex_result r JOIN matter_dispatch d
               ON d.id=r.operation AND d.ticket=r.ticket AND d.assignment=r.assignment AND d.turn=r.turn AND d.matter=r.matter
               WHERE r.thread=? AND r.turn=? AND r.digest=? AND d.state='completed'`).get(m.conversationId,m.turnId,key(m.parts[0].text))
@@ -756,7 +762,7 @@ export class MessageAssessmentConsumer {
             covered?'已由执行回执覆盖 '+covered.operation:conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
           )
           // Fence old evidence and its pending operations in the same transaction as the new version.
-          if(this.publish && this.store.matterMode){
+          if(this.publish){
             const previous=db.prepare(`SELECT r.id,r.value->>'$.target' matter,i.historical FROM assessment_input i
               JOIN assessment_result r ON r.input=i.id WHERE i.scope=? AND i.ref=? AND i.seq<? AND i.status!='superseded'
               AND r.effective=1 AND r.value->>'$.target' IS NOT NULL`).all(scope,m.ref.id,m.seq)

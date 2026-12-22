@@ -372,14 +372,6 @@ export class Store implements Repositories {
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
 
-  /** Keeps only the most recent eligible DingTalk polling evidence for this ticket. */
-  rememberTicketProgress(ticketId: string, trigger: Pick<Trigger, 'id' | 'at'>, limit: number): void {
-    this.db.prepare('INSERT OR IGNORE INTO ticket_memory_link (ticket, trigger_id, at) VALUES (?, ?, ?)').run(ticketId, trigger.id, trigger.at)
-    this.db.prepare(`DELETE FROM ticket_memory_link WHERE ticket = ? AND trigger_id IN (
-      SELECT trigger_id FROM ticket_memory_link WHERE ticket = ? ORDER BY at DESC, trigger_id DESC LIMIT -1 OFFSET ?
-    )`).run(ticketId, ticketId, limit)
-  }
-
   forgetTicketProgress(ticketId: string): void {
     this.db.prepare('DELETE FROM ticket_memory_link WHERE ticket = ?').run(ticketId)
   }

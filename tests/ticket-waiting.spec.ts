@@ -1,25 +1,19 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Effects } from '../src/app/effects.ts'
-import { gmailDelivery } from '../src/app/gmail-delivery.ts'
+import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { ticketReminder, waitingKey } from '../src/app/ticket-reminders.ts'
 import { DEFAULT_WAIT_MS, currentWaiting, messagesSince, parseWaiting, ticketWaiting, waitLonger } from '../src/app/ticket-waiting.ts'
 import type { Ticket } from '../src/core/index.ts'
-import { HealthBoard } from '../src/infra/health.ts'
 
 /** 09:00 Beijing time. */
 const at = '2026-12-07T01:00:00.000Z'
 const until = '2026-12-07T10:00:00.000Z'
 let directory: string
 let store: Store
-let clock: number
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'ticket-waiting-'))
   store = new Store(join(directory, 'state.sqlite'))
-  clock = Date.parse(at)
 })
 afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
 
@@ -65,33 +59,4 @@ it('counts live and pulled messages in the original conversation since the wait 
     '2026-12-07T02:00:00.000Z', JSON.stringify({ id: 'pulled', text: '我下午给', at: '2026-12-07T02:00:00.000Z' }))
   expect(messagesSince(store, 'chat', at)).toEqual({ count: 2, latest: '样本发群里了' })
   expect(messagesSince(store, 'other', at)).toEqual({ count: 0 })
-})
-
-it('words the overdue reminder mail around the promise and new messages', async () => {
-  writeFileSync(join(directory, 'gmail-delivery.json'), JSON.stringify({
-    email: 'operator@example.com', dingTalkOwner: 'operator-open-id', clientId: 'id', clientSecret: 'secret', refreshToken: 'token',
-  }), { mode: 0o600 })
-  let sent = 0
-  const request = vi.fn<typeof fetch>(async url => new URL(String(url)).pathname === '/token'
-    ? Response.json({ access_token: 'stub' }) : Response.json({ id: `sent-${++sent}`, threadId: 'ticket-thread' }))
-  const effects = new Effects(store, new HealthBoard(), () => clock)
-  const deliver = gmailDelivery({ stateDir: directory, store, effects, authorized: () => true, paused: () => false,
-    lifetime: new AbortController().signal, request })
-  const ticket = waitingTicket()
-  store.triggers.save({ id: 'later', source: 'dingtalk', actor: { source: 'dingtalk', id: 'lixiang' }, threads: [], human: true,
-    at: '2026-12-07T03:00:00.000Z', text: '晚点给', meta: { conversationId: 'chat' } })
-  deliver(ticket, 'created')
-  effects.start()
-  await effects.idle()
-  clock = Date.parse(until)
-  store.set(ticketReminder(ticket.id),{key:waitingKey(store,ticket)!,at:until})
-  deliver(ticket,'reminder')
-  await effects.idle()
-  const bodies = request.mock.calls.filter(([url]) => String(url).endsWith('/messages/send')).map(([, options]) => {
-    const [, body = ''] = Buffer.from(JSON.parse(String(options?.body)).raw, 'base64url').toString().split('\r\n\r\n')
-    return Buffer.from(body, 'base64').toString()
-  })
-  expect(bodies).toHaveLength(2)
-  expect(bodies[1]).toContain('李想约定 12-07 18:00 前给导出样本，到现在没动静。原会话之后有 1 条新消息，请看一眼是否已经给了。')
-  await effects.drain()
 })

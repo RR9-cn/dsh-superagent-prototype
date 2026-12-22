@@ -10,8 +10,6 @@ export function storeReads(db: DatabaseSync) {
   return {
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
-  dingTalkPulledMessage: (id: string): ConversationEvidence | undefined =>
-    values<ConversationEvidence>('SELECT value FROM dingtalk_memory_pull WHERE id = ?', id)[0],
   dingTalkPulledProgress: (ticketId: string, limit: number): ConversationEvidence[] => values(`
     SELECT p.value FROM ticket_memory_link l JOIN dingtalk_memory_pull p ON p.id = l.trigger_id
     WHERE l.ticket = ? AND NOT EXISTS (SELECT 1 FROM trigger t WHERE t.id = p.id)
