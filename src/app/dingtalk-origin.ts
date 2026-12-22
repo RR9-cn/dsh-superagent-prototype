@@ -1,4 +1,5 @@
-/** Resolve human-readable DingTalk provenance for ticket details without changing stored triggers. */
+import { KV } from '../kv.ts'
+import type { Store } from './store.ts'
 import { z } from 'zod'
 import { readPilotJson, type PilotCommand } from '../infra/pilot-cli.ts'
 import type { DingTalkCli } from '../sources/dingtalk-listener.ts'
@@ -13,23 +14,41 @@ const messages = z.object({ messages: z.array(z.object({
 export interface DingTalkOrigin { conversationId: string; messageId: string; senderId: string }
 export interface DingTalkOriginLabels { conversationName?: string; senderName?: string }
 
-export function dingTalkOriginLabels(command: PilotCommand, config: DingTalkCli) {
+export function dingTalkConversationNames(command: PilotCommand, config: DingTalkCli, signal = new AbortController().signal) {
   let conversationCache: { expires: number; names: Map<string, string> } | undefined
   let pendingConversations: Promise<Map<string, string>> | undefined
-  const senderCache = new Map<string, string>()
-  const signal = new AbortController().signal
-  const run = async (args: string[]) => readPilotJson(await command(config.cli,
-    ['chat', ...args, '--profile', config.profile, '--format', 'json'], { signal, timeoutMs: 8_000 }), 'DWS ticket origin')
-  const names = async () => {
+  return async () => {
     if (conversationCache && conversationCache.expires > Date.now()) return conversationCache.names
-    pendingConversations ??= run(['+conversation-list', '--page-all']).then(value => {
-      const rows = conversations.parse(value)
-      const names = new Map(rows.conversations.map(row => [row.openConversationId, row.conversationName]))
+    pendingConversations ??= command(config.cli,
+      ['chat', '+conversation-list', '--page-all', '--profile', config.profile, '--format', 'json'],
+      { signal, timeoutMs: 8_000 }).then(result => {
+      const rows = conversations.parse(readPilotJson(result, 'DWS conversations'))
+      const names = new Map(rows.conversations.map(row => [row.openConversationId, row.conversationName.trim()]))
       conversationCache = { expires: Date.now() + 5 * 60_000, names }
+      return names
+    }).catch(() => {
+      // An incomplete directory cannot establish a match. Back off even during catch-up.
+      const names = new Map<string, string>()
+      conversationCache = { expires: Date.now() + 60_000, names }
       return names
     }).finally(() => { pendingConversations = undefined })
     return pendingConversations
   }
+}
+
+// Only automatic consumers use this list. Callers must separately confirm group type.
+export async function ignoredRooms(store: Store, lookup: ReturnType<typeof dingTalkConversationNames> | undefined, rooms: string[]) {
+  if (!lookup || !rooms.length || !store.get(KV.subscription.ignoredDingTalkGroups)?.length) return new Set<string>()
+  const names = await lookup()
+  const excluded = new Set(store.get(KV.subscription.ignoredDingTalkGroups))
+  return new Set(rooms.filter(room => excluded.has(names.get(room) ?? '')))
+}
+
+export function dingTalkOriginLabels(command: PilotCommand, config: DingTalkCli, names = dingTalkConversationNames(command, config)) {
+  const senderCache = new Map<string, string>()
+  const signal = new AbortController().signal
+  const run = async (args: string[]) => readPilotJson(await command(config.cli,
+    ['chat', ...args, '--profile', config.profile, '--format', 'json'], { signal, timeoutMs: 8_000 }), 'DWS ticket origin')
   return async (origin: DingTalkOrigin): Promise<DingTalkOriginLabels> => {
     if (!id.safeParse(origin.conversationId).success || !id.safeParse(origin.messageId).success
       || !id.safeParse(origin.senderId).success) return {}

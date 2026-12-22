@@ -1,4 +1,5 @@
 /** Scheduled readback of DingTalk messages for short-term memory. */
+import { ignoredRooms } from './dingtalk-origin.ts'
 import { isOwnNotice } from './dingtalk-notify.ts'
 import { z } from 'zod'
 import { key } from '../core/index.ts'
@@ -47,9 +48,10 @@ function dateOf(value: string | number): number {
   return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? value.replace(' ', 'T') + '+08:00' : value)
 }
 
-export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, retain, observe, now = Date.now }: {
+export function dingTalkMemoryPull({ store, effects, config, command, signal, enabled, retain, observe, conversationNames, now = Date.now }: {
   store: Store; effects: Effects; config: DingTalkCli; command: PilotCommand; signal: AbortSignal
   enabled: () => boolean; now?: () => number
+  conversationNames?: () => Promise<Map<string, string>>
   observe?: (value: unknown, from: number, to: number) => void
   retain?: (conversationId: string, direct: boolean, text: string) => boolean
 }) {
@@ -84,12 +86,16 @@ export function dingTalkMemoryPull({ store, effects, config, command, signal, en
     }
     if (!enabled() || signal.aborted) throw new PollAgain('DingTalk memory pull is paused', interval)
     observe?.(batch, start, end)
+    const ignored = await ignoredRooms(store, conversationNames,
+      batch.result.conversationMessagesList.filter(c => !c.singleChat).map(c => c.openConversationId))
+    if (!enabled() || signal.aborted) throw new PollAgain('DingTalk memory pull is paused', interval)
     store.atomic(() => {
       const insert = store.db.prepare('INSERT OR IGNORE INTO dingtalk_memory_pull (id, conversation, at, value) VALUES (?, ?, ?, ?)')
       const prune = store.db.prepare(`DELETE FROM dingtalk_memory_pull WHERE conversation = ? AND id NOT IN
         (SELECT id FROM dingtalk_memory_pull WHERE conversation = ? ORDER BY at DESC, id DESC LIMIT 20)`)
       for (const conversation of batch.result.conversationMessagesList) {
         const id = conversation.openConversationId
+        if (!conversation.singleChat && ignored.has(id)) continue
         let changed = false
         for (const value of conversation.messages) {
           const item = message.safeParse(value).data

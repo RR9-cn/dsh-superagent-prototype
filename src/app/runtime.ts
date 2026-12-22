@@ -40,7 +40,7 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { sourceTrigger } from './ticket-context.ts'
 import { CodexExecutor } from '../executor/codex-executor.ts'
-import { dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
+import { dingTalkConversationNames, dingTalkOriginLabels, messageSenders, type DingTalkOrigin, type DingTalkOriginLabels } from './dingtalk-origin.ts'
 import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
 import { DINGTALK, dingTalkKind, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
 import { family, KV } from '../kv.ts'
@@ -269,6 +269,7 @@ export class Runtime extends Service implements SourceHost {
         }, { limit: () => this.closing() ? 0 : 1 })
         if (!effects.pending('codex-relay-check', 'relay')) effects.enqueue('codex-relay-check', 'relay', {})
       }
+      let conversationNames: ReturnType<typeof dingTalkConversationNames> | undefined
       let dingTalkCollection: DingTalkCollection | undefined
       if (direct) {
         const scope = {}
@@ -284,10 +285,11 @@ export class Runtime extends Service implements SourceHost {
         const sharedRead = sharedDingTalkHistory(pilotCommand)
         if (machine.collectionEnabled !== false) dingTalkCollection = new DingTalkCollection(journal, dws, sharedRead, this.lifetime,
           () => !this.closing() && setup.configured() && sources.instance(DINGTALK)?.enabled === true)
-        this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws)
+        conversationNames = dingTalkConversationNames(pilotCommand, dws, this.lifetime)
+        this.dingTalkOriginLabels = dingTalkOriginLabels(pilotCommand, dws, conversationNames)
         this.messageSenders = messageSenders(pilotCommand, dws, this.lifetime)
         if (memory && machine.dingTalkMemoryPull !== false) {
-          dingTalkMemoryPull({ store, effects, config: dws, command: sharedRead, signal: this.lifetime,
+          dingTalkMemoryPull({ store, effects, conversationNames, config: dws, command: sharedRead, signal: this.lifetime,
             enabled: () => !this.closing() && !this.paused() && sources.instance(DINGTALK)?.enabled === true,
             observe: (value, from, to) => {
               try { dingTalkCollection?.memoryWindow(value, from, to) } catch (error) { report(error) }
@@ -417,6 +419,7 @@ export class Runtime extends Service implements SourceHost {
       if (machine.collectionEnabled !== false) {
         const assessment = new MessageAssessmentConsumer(store,this.collection,()=>!inbox.active()||this.paused()||this.closing(),
           Date.now,authorized)
+        assessment.conversationNames = conversationNames
         if (direct) assessment.readImage = imageReader({
           cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile,
         }, this.lifetime)

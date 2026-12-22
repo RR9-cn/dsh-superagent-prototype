@@ -271,6 +271,19 @@ export class Collection {
     return accounts.dingtalk === undefined ? undefined : { connection: connectionId('dingtalk', accounts.dingtalk), generation,
       waterline: this.journal.waterline() }
   }
+  // An at-me record may precede the all-group copy. Use confirmed chat type from
+  // the same account up to this waterline, without changing normalized evidence hashes.
+  confirmedDingTalkGroups(access: AssessmentAccess & { source: string; waterline: number }, candidates: string[]) {
+    const account = this.accounts(true).dingtalk
+    if (!account || access.source !== 'dingtalk' || connectionId('dingtalk', account) !== access.connection)
+      return new Set<string>()
+    const rows = this.journal.store.db.prepare(`SELECT c.value AS room FROM json_each(?) c WHERE
+      (SELECT r.value ->> '$.detail.direct' FROM collection_record r
+       WHERE r.source='dingtalk' AND r.account=? AND (r.value ->> '$.group')=c.value
+       AND r.seq<=? AND r.value ->> '$.detail.direct' IS NOT NULL ORDER BY r.seq DESC LIMIT 1)=0`)
+      .all(JSON.stringify(candidates), account, access.waterline)
+    return new Set(rows.map(row => String(row.room)))
+  }
   canReadDingTalkConversation(group: string) {
     return this.accounts(true).dingtalk !== undefined && this.adapters.dingtalk?.permitsConversation(group) === true
   }

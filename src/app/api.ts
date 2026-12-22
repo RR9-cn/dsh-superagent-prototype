@@ -53,6 +53,8 @@ export interface Api {
   'GET collection/changes': { query: Omit<ChangeQuery, 'limit'> & { limit?: number }; response: ReturnType<Collection['changes']> }
   'POST collection/check': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
   'POST collection/readback': { body: { source?: CollectionSource }; response: ReturnType<Collection['view']> }
+  'GET assessment/subscription': {response: string[]}
+  'POST assessment/subscription': {body: {action: 'add' | 'remove'; name: string}; response: string[]}
   'GET assessment/matters': {response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['matters']>>}
   'GET assessment': { query?: {source?: 'dingtalk'|'codex'; status?: string; before?: number; from?:number;q?:string;target?:string}; response: Awaited<ReturnType<import('./message-assessment.ts').MessageAssessmentConsumer['view']>> | null }
   'POST assessment/correct': {body: {inputId:string;resultId:string;target?:string;undo?:boolean;reason:string}; response: {corrected:boolean}}

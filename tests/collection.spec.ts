@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
 import { Collection } from '../src/app/collection/index.ts'
 import { CollectionCursorExpired, CollectionRead } from '../src/app/collection/read.ts'
 import { connectionId } from '../src/app/collection/normalize.ts'
@@ -852,6 +853,56 @@ describe('Codex delegation evidence', () => {
       const detail=workDetail({store} as Parameters<typeof workDetail>[0],mid)?.aggregate
       expect(detail?.execution.map(e=>e.text)).toEqual(['修复导出','已补验证'])
     }finally{f.index.close()}
+  })
+
+  it('filters group subscription before Main while preserving raw live and recovered records', async () => {
+    const f = nativeFixture(true)
+    try {
+      const { MainInbox } = await import('../src/app/main-inbox.ts')
+      const store = f.journal.store
+      const signal = new AbortController().signal
+      const ding = new DingTalkCollection(f.journal, { cli: 'fake', profile }, vi.fn(), signal, () => true)
+      const { service, codex } = f.start(true, false, ding)
+      await codex.pull(now)
+      const consumer = new MessageAssessmentConsumer(store, service, () => false, () => now)
+      const wake = vi.fn(async () => {})
+      const inbox = new MainInbox(store, 'main', wake, signal, () => 'policy', () => false, async () => [])
+      inbox.bind(consumer, {} as import('../src/app/delivery-commands.ts').DeliveryCommands, { now: () => now })
+      consumer.publish = () => inbox.publish(true)
+      consumer.conversationNames = vi.fn(async () => new Map([
+        ['room', '数据组'], ['other', '数据组'], ['dm', '数据组'], ['unknown', '数据组'], ['similar', '数据组二'],
+      ]))
+      await consumer.tick()
+      store.set(KV.subscription.ignoredDingTalkGroups, ['数据组'])
+      const send = (room: string, id: string, stream: string) => ding.live({
+        conversation_id: room, message_id: id, create_time: now, sender_open_dingtalk_id: 'person', content: id,
+      }, stream)
+      send('room', 'mention', 'at-me')
+      send('room', 'mention', 'all-group')
+      send('room', 'ordinary', 'all-group')
+      send('room', 'mention-again', 'at-me')
+      f.journal.put('dingtalk', ding.account, { id: key('other', 'past'), group: 'other', kind: 'message', at: old,
+        text: 'history', detail: { message: 'past', sender: 'u', direct: false } }, '', true)
+      await consumer.tick()
+      expect(wake).not.toHaveBeenCalled()
+      const view = await consumer.view('dingtalk')
+      expect(view.counts).toEqual({ filtered: 4 })
+      expect(view.items.map(i => i.text).sort()).toEqual(['history', 'mention', 'mention-again', 'ordinary'])
+      expect(await consumer.retry(view.items[0]!.id)).toBe(false)
+      expect(service.readDingTalkLatest(service.dingTalkAccess()!, 'room', 'ordinary')).toBeTruthy()
+      expect(store.db.prepare('SELECT * FROM change_event').all()).toHaveLength(0)
+      send('dm', 'direct', 'all-direct')
+      send('unknown', 'unconfirmed', 'at-me')
+      send('similar', 'different', 'all-group')
+      send('missing', 'unresolved', 'all-group')
+      await consumer.tick()
+      expect((await consumer.view('dingtalk')).counts).toEqual({ filtered: 4, pending: 4 })
+      store.set(KV.subscription.ignoredDingTalkGroups, [])
+      send('room', 'new', 'all-group')
+      await consumer.tick()
+      expect(consumer.conversationNames).toHaveBeenCalledTimes(2)
+      expect((await consumer.view('dingtalk')).counts).toEqual({ filtered: 4, pending: 5 })
+    } finally { f.index.close() }
   })
 
   it('collects Codex and DingTalk messages before turn completion without deciding matter attribution', async () => {

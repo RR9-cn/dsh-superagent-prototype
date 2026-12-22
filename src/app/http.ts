@@ -1,3 +1,4 @@
+import { KV } from '../kv.ts'
 import {scopeCurrent,holdDispatch} from './delivery-commands.ts'
 import { enqueueFact } from '../core/matter-decisions.ts'
 import { codexIdPattern } from './collection/codex-delegation.ts'
@@ -348,6 +349,19 @@ function routes(runtime: HttpHost): Routes {
     'GET collection/changes': ({ query }) => collection().changes(z.object({ ...messageScope, after: cursor }).strict().parse(query)),
     'POST collection/check': input => collectionAction(input, 'check'),
     'POST collection/readback': input => collectionAction(input, 'pull'),
+    'GET assessment/subscription': () => store.get(KV.subscription.ignoredDingTalkGroups) ?? [],
+    'POST assessment/subscription': async ({body}) => {
+      const { action, name } = z.object({
+        action: z.enum(['add', 'remove']), name: z.string().trim().min(1),
+      }).strict().parse(await body(8192))
+      return store.atomic(() => {
+        const names = new Set(store.get(KV.subscription.ignoredDingTalkGroups))
+        if (action === 'add') names.add(name)
+        else names.delete(name)
+        store.set(KV.subscription.ignoredDingTalkGroups, [...names])
+        return [...names]
+      })
+    },
     'GET assessment/matters': () => collection().assessment?.matters() ?? [],
     'GET assessment': ({query}) => {
       const scope=z.object({source:z.enum(['dingtalk','codex']).optional(),status:z.string().optional(),before:z.coerce.number().int().positive().optional(),from:z.coerce.number().int().nonnegative().optional(),q:z.string().max(200).optional(),target:z.string().optional()}).strict().parse(query)

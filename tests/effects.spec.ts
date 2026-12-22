@@ -1,3 +1,4 @@
+import { KV } from '../src/kv.ts'
 /** The durable effect queue: coalescing, per-kind limits, retries with backoff, health and shutdown. */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -233,6 +234,27 @@ it('pulls DingTalk into conversation memory on a five-minute schedule without cr
   clock += 1
   await effects.idle()
   expect(command).toHaveBeenCalledTimes(2)
+})
+
+it('observes the complete history window but skips ignored groups in automatic memory', async () => {
+  clock = Date.parse('2026-11-29T01:30:00Z')
+  store.set(KV.subscription.ignoredDingTalkGroups, ['同名'])
+  const observe = vi.fn()
+  const conversationMessagesList = ['group', 'dm'].map(id => ({
+    openConversationId: id, singleChat: id === 'dm', messages: [{
+      openConversationId: id, openMessageId: 'msg', senderOpenDingTalkId: 'sender',
+      createTime: clock - 1000, content: '已完成验证',
+    }],
+  }))
+  dingTalkMemoryPull({ store, effects, config: { cli: 'dws', profile: 'corp:user' }, observe,
+    command: async () => ({ code: 0, stderr: '', stdout: JSON.stringify({ success: true,
+      paging: { hasMore: false, truncated: false }, result: { conversationMessagesList } }) }),
+    conversationNames: async () => new Map([['group', '同名'], ['dm', '同名']]),
+    enabled: () => true, signal: new AbortController().signal, now: () => clock })
+  await effects.idle()
+  expect(observe.mock.calls[0]![0].result.conversationMessagesList).toEqual(conversationMessagesList)
+  expect(store.read.dingTalkConversation('group', 20)).toEqual([])
+  expect(store.read.dingTalkConversation('dm', 20)).toHaveLength(1)
 })
 
 it('keeps outbound direct messages in DingTalk memory alongside received ones', async () => {

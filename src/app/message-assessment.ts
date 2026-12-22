@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { enqueueFact } from '../core/matter-decisions.ts'
 import { dingTalkMeta, type DingTalkMessage } from '../sources/dingtalk.ts'
 import { imageMarker, type ImageReading } from './dingtalk-image.ts'
-import type { DingTalkOrigin } from './dingtalk-origin.ts'
+import { ignoredRooms, type DingTalkOrigin } from './dingtalk-origin.ts'
 import { family } from '../kv.ts'
 import { attribution } from './work-keys.ts'
 import { key, type Ticket, type Trigger } from '../core/index.ts'
@@ -42,6 +42,7 @@ const messageText = (m: NormalizedMessage) =>
   m.parts.flatMap((p) => (p.type === 'text' ? [p.text] : p.type === 'card' && p.preview ? [p.preview] : [])).join('\n') || (m.parts.some(p => p.type === 'image') ? '[图片]' : '')
 /** Owns assessment intake, scoped checkpoints, normalized decisions and attributable matter evidence. */
 export class MessageAssessmentConsumer {
+  conversationNames?: () => Promise<Map<string, string>>
   readImage?: (origin: DingTalkOrigin, version: string) => Promise<ImageReading>
   onCodexAssessment?: (threadId: string) => void
   private timer?: ReturnType<typeof setTimeout>
@@ -427,7 +428,7 @@ export class MessageAssessmentConsumer {
         FROM main_member m JOIN main_delivery d USING(request) WHERE m.event=? ORDER BY d.rowid DESC LIMIT 1`).get(row.id):undefined
       const operations=this.publish?db.prepare(`SELECT DISTINCT d.id,d.state,d.turn,d.reason FROM matter_dispatch d JOIN ticket t ON t.id=d.ticket
         JOIN json_each(t.value,'$.brief.evidence') e JOIN assessment_result r ON e.value=r.id WHERE r.input=?`).all(row.id):[]
-      const destination=row.status==='ignore'?'回声或回执覆盖':row.status==='receipt'?'执行器':row.status==='worker'||
+      const destination=row.status==='filtered'?'订阅已过滤':row.status==='ignore'?'回声或回执覆盖':row.status==='receipt'?'执行器':row.status==='worker'||
         results.some(r=>r.effective && r.id===key('candidate',row.id))?'事项 Worker':'Main 归属'
       return { ...row,destination, message, text: messageText(message), results, delivery,operations }
     })
@@ -769,6 +770,12 @@ export class MessageAssessmentConsumer {
     const snapshots=new Map<string,import('./collection/codex-turns.ts').CodexTurn[]>()
     while (after < access.waterline) {
       const page = await this.collection.normalizedChanges(access.source, access, after, access.waterline)
+      let ignored = new Set<string>()
+      if (access.source === 'dingtalk') {
+        const rooms = page.items.filter(m => m.addressed !== 'direct').map(m => m.conversationId)
+        const matches = await ignoredRooms(this.store, this.conversationNames, rooms)
+        if (matches.size) ignored = this.collection.confirmedDingTalkGroups(access, [...matches])
+      }
       const changes: {workspace:string;thread:string;affected:string[];turns:import('./collection/codex-turns.ts').CodexTurn[]}[] = []
       if(this.publish && access.source==='codex')for(const group of page.changed??[]){
         const {workspace,thread}=group,affected=[...group.turns]
@@ -789,6 +796,7 @@ export class MessageAssessmentConsumer {
           const handledControl = !!db
             .prepare('SELECT 1 FROM assessment_admission WHERE scope=? AND ref=? AND control=1')
             .get(scope, m.ref.id)
+          const filtered = m.addressed !== 'direct' && ignored.has(m.conversationId)
           const echo = m.sentBy === 'superagent' && !m.partial && m.parts.every(p=>p.type==='text')
           db.prepare(
             'INSERT OR IGNORE INTO assessment_input(id,source,scope,seq,historical,ref,version,conversation,turn_id,added,status,due,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -803,9 +811,9 @@ export class MessageAssessmentConsumer {
             m.conversationId,
             m.turnId ?? null,
             m.observedAt,
-            echo ? 'ignore' : 'pending',
+            echo ? 'ignore' : filtered ? 'filtered' : 'pending',
             this.now(),
-            conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
+            filtered && !echo ? '这个群在忽略名单中' : conflict ? '来源身份或正文发生冲突' : handledControl ? '控制路径已处理' : echo ? '回执或无可用正文' : null,
           )
           if(this.publish && access.source==='codex')indexInput(db,id,m)
           // Fence old evidence and its pending operations in the same transaction as the new version.

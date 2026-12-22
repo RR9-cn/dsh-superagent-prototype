@@ -52,6 +52,7 @@ type UnifiedView = NonNullable<ApiResponse<'GET assessment'>>
 type AssessmentItem = UnifiedView['items'][number]
 const outcomeLabels: Record<string, string> = {
   worker:'直达事项',receipt:'核对回执',
+  filtered: '订阅已过滤',
   pending: '待评估',
   running: '评估中',
   defer: '待补上下文',
@@ -84,6 +85,39 @@ function sender(item: AssessmentItem) {
         : (item.message.sender.name ?? item.message.sender.id ?? (item.message.attributionUncertain ? '发言人待确认' : '成员')),
   ].join(' · ')
 }
+function Subscription() {
+  const { call } = usePanel()
+  const groups = usePoll(() => call('GET assessment/subscription'), [])
+  const [draft, setDraft] = useState('')
+  const name = draft.trim()
+  const change = useAction(async (action: 'add' | 'remove', name: string) => {
+    await call('POST assessment/subscription', { body: { action, name } })
+    if (action === 'add') setDraft('')
+    await groups.reload()
+  })
+  const duplicate = groups.data?.includes(name)
+  return <section className="dt-assessment-section">
+    <h2>忽略群聊</h2>
+    <p className="dt-hint">我会跳过这些钉钉群的新消息，包括 @我。完整群名相同的群都会被忽略。仍可查历史、主动拉取消息。</p>
+    <LoadState error={groups.error} loading={!groups.data} />
+    {groups.data && <div className="dt-assessment-list">
+      <form className="dt-assessment-line" onSubmit={event => {
+        event.preventDefault()
+        if (name && !duplicate) void change.run('add', name)
+      }}>
+        <Input aria-label="完整群名" placeholder="输入完整群名" value={draft} disabled={change.busy}
+          onChange={event => setDraft(event.target.value)} />
+        <Button type="submit" variant="primary" disabled={!name || duplicate || change.busy}>{duplicate ? '已添加' : '添加'}</Button>
+      </form>
+      {!groups.data.length && <div className="dt-assessment-line"><p>还没有忽略的群聊</p></div>}
+      {groups.data.map(group => <div className="dt-assessment-line" key={group}>
+        <span>{group}</span>
+        <Button disabled={change.busy} aria-label={`移除 ${group}`} onClick={() => void change.run('remove', group)}>移除</Button>
+      </div>)}
+    </div>}
+  </section>
+}
+
 function UnifiedMessages() {
   const { call, navigate, t } = usePanel()
   const [tab, setTab] = useState('消息')
@@ -191,7 +225,7 @@ function UnifiedMessages() {
           : (view.outcomes[name] ?? 0)
   const tabs = (
     <div className="dt-subtabs dt-message-pages" role="tablist" aria-label="消息中心">
-      {['消息', '事项', '来源', '评估', '执行'].map((name) => (
+      {['消息', '事项', '来源', '订阅', '评估', '执行'].map((name) => (
         <button
           type="button"
           key={name}
@@ -227,6 +261,7 @@ function UnifiedMessages() {
     setQuery('')
     selectFilter(value)
   }
+  if (tab === '订阅') return <>{tabs}<Subscription /></>
   if (tab === '来源')
     return (
       <>

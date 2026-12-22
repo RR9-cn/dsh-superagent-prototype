@@ -84,6 +84,7 @@ export const MACHINE: SetupView['machine'] = { stateDir: '/srv/dsh-superagent', 
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
 export interface PanelServer {
+  ignoredGroups?: string[]
   assessment?: ApiResponse<'GET assessment'>
   assessmentMatters?: ApiResponse<'GET assessment/matters'>
   joined?: Record<string, string>; joining?: Record<string, string>
@@ -320,6 +321,13 @@ function changeListener(state: 'stopped' | 'listening') {
 }
 const collection = () => server.collection
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET assessment/subscription': { answer: () => server.ignoredGroups ?? [] },
+  'POST assessment/subscription': { body: true, answer: ({ body }) => {
+    const groups = new Set(server.ignoredGroups)
+    if (body.action === 'add') groups.add(body.name)
+    else groups.delete(body.name)
+    return server.ignoredGroups = [...groups]
+  } },
   'GET assessment/matters': { answer: () => server.assessmentMatters ?? [] },
   'GET assessment': { query: ['status', 'source', 'before', 'from', 'q', 'target'], answer: () => server.assessment ?? null },
   'POST assessment/correct': {body:true,answer:()=>({corrected:true})},

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { dingTalkOriginLabels, messageSenders } from '../src/app/dingtalk-origin.ts'
+import { dingTalkConversationNames, dingTalkOriginLabels, messageSenders } from '../src/app/dingtalk-origin.ts'
 import type { PilotCommand } from '../src/infra/pilot-cli.ts'
 
 it('resolves a ticket origin only from the matching DingTalk conversation and message sender', async () => {
@@ -51,4 +51,20 @@ it('caps batches at 50 senders, backs off after DWS failures and stops at shutdo
   controller.abort()
   expect(lookup(origins).pending).toBe(false)
   expect(calls).toHaveLength(1)
+})
+
+it('shares one complete directory per profile and backs off on incomplete results', async () => {
+  const calls: string[][] = []
+  const command: PilotCommand = async (_, args) => {
+    calls.push(args)
+    return { code: 0, stderr: '', stdout: JSON.stringify({ complete: args.includes('first'),
+      conversations: [{ openConversationId: 'room', conversationName: ' 数据组 ' }] }) }
+  }
+  const first = dingTalkConversationNames(command, { cli: 'dws', profile: 'first' })
+  const second = dingTalkConversationNames(command, { cli: 'dws', profile: 'second' })
+  await Promise.all([first(), first(), second()])
+  expect((await first()).get('room')).toBe('数据组')
+  expect((await second()).size).toBe(0)
+  expect(calls).toEqual(['first', 'second'].map(profile =>
+    ['chat', '+conversation-list', '--page-all', '--profile', profile, '--format', 'json']))
 })

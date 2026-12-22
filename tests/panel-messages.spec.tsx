@@ -2,7 +2,7 @@
 // The Messages page: what DSH did with each message, and the pages under it.
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, all, click, find, tab, text } from './fixtures/panel.tsx'
+import { usePanel, mount, all, click, type, field, find, tab, text } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 usePanel()
 const actor = { source: 'dingtalk', id: 'zhao', name: { zh: '赵工', en: 'Zhao' } }
@@ -71,7 +71,7 @@ it('uses one message center, drills down by target across sources and opens corr
   server.assessmentMatters = [{ id: 'mobile', title: '移动端助手', action: 'none', tracking: 'record', closed: false, progress: '仅展示主会话' }]
   await mount()
   await click(tab('消息中心'))
-  expect(all('.dt-message-pages .dt-subtab').map(el => el.textContent)).toEqual(['消息', '事项', '来源', '评估', '执行'])
+  expect(all('.dt-message-pages .dt-subtab').map(el => el.textContent)).toEqual(['消息', '事项', '来源', '订阅', '评估', '执行'])
   expect(all('#dt-tab-collection')).toHaveLength(0)
   expect(text()).toContain('消费去向 · 事项 Worker')
   expect(text()).toContain('明确展示范围')
@@ -90,4 +90,15 @@ it('uses one message center, drills down by target across sources and opens corr
   expect(text()).toContain('仅记录')
   await click(all('.dt-assessment-inspector .dt-assessment-row')[0]!)
   expect(text()).toContain('评估详情')
+  await click(tab('订阅'))
+  expect(text()).toContain('还没有忽略的群聊')
+  await type(field<HTMLInputElement>('完整群名'), '  数据组  ')
+  await click('添加')
+  expect(server.ignoredGroups).toEqual(['数据组'])
+  await click(tab('消息'))
+  await click(tab('订阅'))
+  await type(field<HTMLInputElement>('完整群名'), '数据组')
+  expect(find('已添加').hasAttribute('disabled')).toBe(true)
+  await click('移除')
+  expect(text()).toContain('还没有忽略的群聊')
 })

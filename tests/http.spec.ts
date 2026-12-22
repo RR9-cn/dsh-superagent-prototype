@@ -268,3 +268,24 @@ it('shares Mate preferences, holds pending steps on change and rejects bypassing
     expect((await call('POST','mate/steps/approve',{workId:'one',stepId:'proposal'})).status).toBe(400)
   }finally{ store.close();rmSync(directory,{recursive:true,force:true}) }
 })
+
+it('persists exact trimmed subscription names across restarts and rejects blank entries', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'subscription-'))
+  const db = join(directory, 'db.sqlite')
+  let store = new Store(db)
+  const path = 'assessment/subscription'
+  try {
+    const call = serve({ store })
+    expect((await call('GET', path)).body).toEqual([])
+    expect((await call('POST', path, { action: 'add', name: '   ' })).status).toBe(400)
+    for (const name of ['  数据组 ', '数据组'])
+      expect((await call('POST', path, { action: 'add', name })).body).toEqual(['数据组'])
+    store.close()
+    store = new Store(db)
+    expect((await serve({ store })('GET', path)).body).toEqual(['数据组'])
+    expect((await serve({ store })('POST', path, { action: 'remove', name: ' 数据组' })).body).toEqual([])
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
