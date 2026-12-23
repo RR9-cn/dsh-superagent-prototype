@@ -18,9 +18,12 @@ export function family<V, A extends unknown[] = [string]>(prefix: string, format
 }
 
 export const KV = {
-  subscription: { ignoredDingTalkGroups: record<string[]>('superagent-ignored-dingtalk-groups') },
+  subscription: {
+    ignoredDingTalkGroups: record<string[]>('superagent-ignored-dingtalk-groups'),
+    codexLinkedOnly: record<boolean>('superagent-codex-linked-only'),
+  },
   /** Store: current database schema version. */
-  store: { schema: record<number>('schema') },
+  store: { schema: record<number>('schema'), collectFrom: record<number>('collection-start-at') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
   settings: { revision: record<number>('settings-revision'),
     block: family<number, [block: SettingsSave]>('settings-block-revision:'),

@@ -1,9 +1,9 @@
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { turnVersion } from './matter-return.ts'
-import { recheckRoutes, resolveRoute, subscription, reconcileCopies } from './codex-routing.ts'
+import { filterIndependentCodex, recheckRoutes, resolveRoute, subscription, reconcileCopies } from './codex-routing.ts'
 import { acceptanceEvidence } from '../executor/codex-acceptance.ts'
-import { WorkerInbox, type Batch } from './worker-inbox.ts'
-import { enqueueFact, directExecution, ticketExecution, executionVersion } from '../core/matter-decisions.ts'
+import { WorkerInbox, type WorkerStep, type Batch } from './worker-inbox.ts'
+import { onMatterFact, enqueueFact, directExecution, ticketExecution, executionVersion } from '../core/matter-decisions.ts'
 import { scopeCurrent, holdDispatch } from './delivery-commands.ts'
 import { Action } from '../core/scope.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -202,26 +202,15 @@ const route = command.extend({
     .min(1)
     .max(32),
 })
-const advance = command.extend({
-  request: text,
-  changes: z
-    .array(
-      z.union([
-        update,
-        note,
-        lifecycle,
-        open,
-        revise,
-        supplement,
-        resolveTicket,
-        watch.required({ matter: true }),
-        notify,
-        cancel,
-        handback, confirm,
-      ]),
-    )
-    .max(32),
-})
+const advance = z.object({
+  reason:text,
+  changes:z.array(z.union([
+    update.omit({matter:true}),note.omit({matter:true}),lifecycle.omit({matter:true}),
+    open.omit({matter:true}),revise.omit({matter:true}),supplement.omit({matter:true}),
+    resolveTicket.omit({matter:true}),watch.omit({matter:true}),notify.omit({matter:true}),
+    cancel,handback.omit({matter:true}),confirm.omit({matter:true}),
+  ])).min(1).max(32),
+}).strict()
 type Command = z.infer<typeof command>
 type Input = NonNullable<Awaited<ReturnType<MessageAssessmentConsumer['read']>>>
 type Row = {
@@ -285,15 +274,23 @@ export class MainInbox {
       const cut = db.prepare('SELECT scope,session FROM worker_previous').get()
       const cutover = !previous && cut && cut.scope === this.scope && cut.session === master
       if (same && !reuse) {
-        db.prepare("UPDATE main_delivery SET ended=?,outcome='rotated' WHERE session=? AND scope=? AND ended IS NULL")
-          .run(this.now(), master!, this.scope!)
+        db.prepare(
+          "UPDATE main_delivery SET ended=?,outcome='rotated' WHERE session=? AND scope=? AND ended IS NULL",
+        ).run(this.now(), master!, this.scope!)
       }
-      if (((same && !reuse) || cutover) && db.prepare("SELECT 1 FROM sqlite_master WHERE name='assessment_input'").get()) {
+      if (
+        ((same && !reuse) || cutover) &&
+        db.prepare("SELECT 1 FROM sqlite_master WHERE name='assessment_input'").get()
+      ) {
         // A persisted native message can outlive its turn. Restore evidence visibility, never live authority.
-        db.prepare(`UPDATE assessment_input SET scope=?,status=CASE WHEN status='live' THEN 'pending' ELSE status END
-          WHERE source='superagent' AND scope=?`).run(this.nativeScope(), key('native', String(master), this.scope!))
-        db.prepare(`UPDATE change_event SET status='pending' WHERE status='live' AND id IN
-          (SELECT id FROM assessment_input WHERE source='superagent' AND scope=? AND status='pending')`).run(this.nativeScope())
+        db.prepare(
+          `UPDATE assessment_input SET scope=?,status=CASE WHEN status='live' THEN 'pending' ELSE status END
+          WHERE source='superagent' AND scope=?`,
+        ).run(this.nativeScope(), key('native', String(master), this.scope!))
+        db.prepare(
+          `UPDATE change_event SET status='pending' WHERE status='live' AND id IN
+          (SELECT id FROM assessment_input WHERE source='superagent' AND scope=? AND status='pending')`,
+        ).run(this.nativeScope())
         if (cutover) db.exec('DELETE FROM worker_previous')
       }
       this.remember()
@@ -523,9 +520,26 @@ export class MainInbox {
   private nativeScope() {
     return key('native', this.master, this.scope ?? '')
   }
+  private workerCalls = new Map<string, Set<string>>()
   observeWorker(session: string, event: SessionEvent) {
     if (!this.active() || !this.workers.binding(session)) return
     if (event.type === 'user/message') this.workers.entered(session, event.data.id)
+    if (event.type === 'tool/call' && event.data.name === 'matter_commit') {
+      const calls = this.workerCalls.get(session) ?? new Set<string>()
+      calls.add(event.data.callId)
+      this.workerCalls.set(session, calls)
+    }
+    if (
+      event.type === 'tool/result' &&
+      this.workerCalls.get(session)?.delete(event.data.message.toolCallId) &&
+      event.data.message.isError
+    )
+      this.workers.failed(session, '提交工具调用未成功')
+    if (event.type === 'turn/end') this.workerCalls.delete(session)
+    if (event.type === 'turn/end') {
+      const reason = event.data.reason
+      this.workers.end(session, reason.kind, reason.kind === 'error' ? reason.error.code : undefined)
+    }
     this.measure(session, event)
   }
   observe(session: string, event: SessionEvent) {
@@ -675,7 +689,6 @@ export class MainInbox {
  CREATE TABLE IF NOT EXISTS change_event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,source TEXT,matter TEXT,version TEXT,conversation TEXT,status TEXT DEFAULT 'pending');
  CREATE TABLE IF NOT EXISTS command_receipt(id TEXT PRIMARY KEY,digest TEXT,proposal TEXT,result TEXT,scope TEXT);
  CREATE TABLE IF NOT EXISTS main_watch(id TEXT PRIMARY KEY,scope TEXT,body TEXT,state TEXT,revision TEXT,after_seq INTEGER);
- CREATE TABLE IF NOT EXISTS route_dispute(fragment TEXT PRIMARY KEY,event TEXT,matter TEXT,reason TEXT,resolved TEXT);
  CREATE TABLE IF NOT EXISTS main_review(id TEXT PRIMARY KEY,ticket TEXT,revision TEXT,state TEXT,body TEXT);
  CREATE TABLE IF NOT EXISTS watch_match(event TEXT,watch TEXT,PRIMARY KEY(event,watch));`)
     db.exec(
@@ -692,6 +705,7 @@ export class MainInbox {
       store,
       () => this.now(),
       (mid) => this.current() && !this.paused() && this.visible(mid),
+      () => this.kick(),
     )
     this.ledger = new MainDelivery(db, () => this.now())
     db.function('topic_ref', { deterministic: true }, (source, scope, conversation) =>
@@ -702,6 +716,17 @@ export class MainInbox {
     )
   }
   bind(source: MessageAssessmentConsumer, delivery: DeliveryCommands, options: Options = {}) {
+    let scheduled = false
+    onMatterFact(this.store.db, () =>
+      this.store.afterCommit(() => {
+        if (scheduled || !this.workers.send) return
+        scheduled = true
+        queueMicrotask(() => {
+          scheduled = false
+          if (this.store.db.isOpen && this.active()) this.kick()
+        })
+      }),
+    )
     this.source = source
     source.nativeScope = () => this.nativeScope()
     this.delivery = delivery
@@ -733,9 +758,17 @@ export class MainInbox {
     return hash([
       db.prepare('SELECT max(revision) r FROM matter_change WHERE matter=?').get(id),
       db.prepare('SELECT value FROM ticket WHERE matter=? ORDER BY id').all(id),
-      db.prepare("SELECT ticket,value->>'$.threadId' thread,value->>'$.workspace' workspace,value->>'$.turnId' turn FROM codex_ticket_binding WHERE ticket IN (SELECT id FROM ticket WHERE matter=?) ORDER BY ticket").all(id),
-      db.prepare('SELECT id,ticket,assignment,state,turn,decision,target,parent_dispatch,reason FROM matter_dispatch WHERE matter=? ORDER BY id').all(id),
-      executionVersion(db,id),
+      db
+        .prepare(
+          "SELECT ticket,value->>'$.threadId' thread,value->>'$.workspace' workspace,value->>'$.turnId' turn FROM codex_ticket_binding WHERE ticket IN (SELECT id FROM ticket WHERE matter=?) ORDER BY ticket",
+        )
+        .all(id),
+      db
+        .prepare(
+          'SELECT id,ticket,assignment,state,turn,decision,target,parent_dispatch,reason FROM matter_dispatch WHERE matter=? ORDER BY id',
+        )
+        .all(id),
+      executionVersion(db, id),
     ])
   }
   private dispositions(id: string) {
@@ -744,8 +777,23 @@ export class MainInbox {
       .all(id)
       .map((r) => ({ id: r.id, ...JSON.parse(String(r.value)) }))
   }
+  private holdFragment(matter: string, fragment: string, reason: string) {
+    this.store.db
+      .prepare(`UPDATE matter_dispatch SET state='held',reason=?
+      WHERE matter=? AND state IN ('pending','queued') AND (
+        ticket IN (SELECT t.id FROM ticket t,json_each(t.value,'$.brief.evidence') f WHERE f.value=?)
+        OR decision IN (SELECT m.id FROM matter_decision m,json_each(m.value,'$.plan.evidence') f WHERE f.value=?)
+      )`)
+      .run(reason, matter, fragment, fragment)
+  }
+  private disputes(event: string) {
+    return this.store.db
+      .prepare('SELECT fragment,matter,reason FROM route_dispute WHERE event=? AND resolved IS NULL ORDER BY fragment')
+      .all(event)
+  }
   private stamp(r: Row) {
-    return hash([r.version, r.status, this.dispositions(r.id)])
+    // A second dispute can arrive while the event is already pending.
+    return hash([r.version, r.status, this.dispositions(r.id), ...this.disputes(r.id)])
   }
   private pending() {
     const db = this.store.db
@@ -769,8 +817,9 @@ export class MainInbox {
     }
     if (!this.active() || this.scope !== this.currentScope()) return
     this.store.atomic(() => {
-      reconcileCopies(db,this.now())
+      reconcileCopies(db, this.now())
       recheckRoutes(db)
+      if (this.store.get(KV.subscription.codexLinkedOnly)) filterIndependentCodex(db, this.scope!, this.now())
       db.exec(`INSERT OR IGNORE INTO change_event(id,source,version,conversation)
  SELECT id,source,version,topic_ref(source,scope,conversation) FROM assessment_input WHERE status='pending' ORDER BY rowid;
  UPDATE change_event SET status='superseded' WHERE id IN (SELECT id FROM assessment_input WHERE status='superseded');
@@ -881,6 +930,14 @@ export class MainInbox {
             retryRequest = retry
             const card = await this.card(v, p.water)
             events.push(card)
+            if (!refs.length && 'links' in card && JSON.stringify(envelope()).length > 5900) {
+              // Keep the quoted target and dispute revisions even with long ticket histories.
+              events[0] = {
+                ...card,
+                links: card.links.map(({ matter, revision, title, goal, origin }) => ({ matter, revision, title, goal, origin })),
+                linksCompact: true,
+              }
+            }
             if (JSON.stringify(envelope()).length > 5900) {
               events.pop()
               if (refs.length) break
@@ -1013,9 +1070,7 @@ export class MainInbox {
       ...base,
       text: input.text,
       history: !!input.row.historical,
-      disputes: this.store.db
-        .prepare('SELECT fragment,matter,reason FROM route_dispute WHERE event=? AND resolved IS NULL')
-        .all(r.id),
+      disputes: this.disputes(r.id),
       dispositions: this.dispositions(r.id),
       message: input.m,
       image: input.reading,
@@ -1060,7 +1115,7 @@ export class MainInbox {
             doneWhen: t.brief?.doneWhen,
             report: preview(t.assignments.at(-1)?.report?.summary ?? ''),
             questionId: t.attention?.id,
-            delivery: ticketExecution(db,t.id,t.assignments.at(-1)?.id??'').primary,
+            delivery: ticketExecution(db, t.id, t.assignments.at(-1)?.id ?? '').primary,
           }
         }),
     }
@@ -1068,9 +1123,10 @@ export class MainInbox {
   private links(topic: string, water: number) {
     return this.store.db
       .prepare(
-        `SELECT DISTINCT a.value->>'$.target' id FROM change_event e JOIN assessment_result a ON a.input=e.id
-      WHERE e.conversation=? AND e.seq<=? AND e.status!='superseded' AND a.effective=1 AND a.value->>'$.target' IS NOT NULL
-      ORDER BY e.seq DESC LIMIT 5`,
+        `SELECT a.value->>'$.target' id FROM visible_change e JOIN assessment_result a ON a.input=e.id
+      WHERE e.conversation=? AND e.seq<=? AND a.effective=1 AND a.value->>'$.target' IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=a.id AND resolved IS NULL)
+      GROUP BY a.value->>'$.target' ORDER BY max(e.seq) DESC LIMIT 5`,
       )
       .all(topic, water)
       .map((r) => String(r.id))
@@ -1080,19 +1136,28 @@ export class MainInbox {
     const { id, version, source, seq, conversationRef, matches, matter } = v
     const base = { id, version, source, seq, conversationRef, matches, matter }
     if (!('message' in v)) return { ...v, link: matter ? this.summary(matter) : undefined }
+    const reply = v.message.replyTo?.id ?? null
     const rows = this.store.db
       .prepare(
-        `SELECT e.* FROM change_event e JOIN assessment_input i ON e.id=i.id
-      WHERE e.conversation=? AND e.seq<? AND e.seq<=? AND e.status!='superseded'
+        `SELECT e.*,i.ref FROM visible_change e JOIN assessment_input i ON e.id=i.id
+      WHERE e.conversation=? AND (e.seq<? OR i.ref=?) AND e.seq<=? AND e.id!=?
       ORDER BY CASE WHEN i.ref=? THEN 0 WHEN i.turn_id=? THEN 1 ELSE 2 END,e.seq DESC LIMIT 2`,
       )
-      .all(conversationRef, seq, water, v.message.replyTo?.id ?? null, v.message.turnId ?? null) as Row[]
+      .all(conversationRef, seq, reply, water, id, reply, v.message.turnId ?? null) as (Row & { ref: string })[]
+    const priority = new Set(v.disputes.map((d) => String(d.matter)))
     const context = []
     const page = await this.source.page(rows.map((r) => r.id))
     for (const r of rows) {
       const x = await this.read(r, false, page)
-      if (x && 'message' in x)
+      if (x && 'message' in x) {
+        const quoted = r.ref === reply
+        const owners = x.dispositions
+          .filter((f) => f.target && this.visible(f.target) && !x.disputes.some((d) => d.fragment === f.id))
+          .map(({ target, start, end }) => ({ matter: target, start, end }))
+        if (quoted) for (const owner of owners) priority.add(owner.matter)
         context.push({
+          quoted: quoted || undefined,
+          owners,
           id: r.id,
           version: x.version,
           ...messageFacts(x.message),
@@ -1100,7 +1165,20 @@ export class MainInbox {
           status: r.status,
           waitingFor: x.dispositions.map((f) => f.waitingFor).filter(Boolean),
         })
+      }
     }
+    const links = [...new Set([...priority, ...this.links(conversationRef, water)])].slice(0, 5).flatMap((mid) => {
+      const summary = this.summary(mid)
+      if (!summary) return []
+      const first = this.store.db.prepare(
+        `SELECT a.id FROM assessment_result a JOIN visible_change e ON e.id=a.input
+         WHERE a.effective=1 AND a.value->>'$.target'=? AND e.seq<=? AND e.id!=?
+           AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=a.id AND resolved IS NULL)
+         ORDER BY e.seq,a.rowid LIMIT 1`,
+      ).get(mid, water, id)
+      const origin = first && this.store.get(item(mid))!.sources.find((s) => s.evidence === first.id)
+      return [{ ...summary, origin: origin && preview(origin.content) }]
+    })
     return {
       ...base,
       ...candidateCard(v.message, v.text),
@@ -1108,21 +1186,38 @@ export class MainInbox {
       context,
       disputes: v.disputes,
       dispositions: v.dispositions,
-      links: this.links(conversationRef, water).map((id) => this.summary(id)),
+      links,
     }
   }
-  private async directProof(mid:string,fragment:string,thread:string,turn:string,version:string){
-    const lookup=()=>directExecution(this.store.db,mid).find(x=>!x.candidate && x.fragment===fragment &&
-      x.thread===thread && x.turn===turn && x.version===version)
-    const ref=lookup()
-    const evidence=ref && await this.source.evidence(fragment)
-    if(!ref || !evidence || evidence.matter!==mid || evidence.version!==version || hash(ref)!==hash(lookup()??null))throw Error('片段版本或归属已变化')
-    const final=ref.status==='completed' && ref.role==='assistant' && ref.final===key(evidence.text) &&
-      !!this.store.db.prepare('SELECT 1 FROM codex_observation WHERE input=? AND digest=?').get(ref.event,ref.final)
-    return {...ref,text:evidence.text,final:final?evidence.text:undefined,
-      missing:final?'仅有归属正文，工单验收需另核原生验证依据':'缺少已归属的完整终态正文'}
+  private async directProof(mid: string, fragment: string, thread: string, turn: string, version: string) {
+    const lookup = () =>
+      directExecution(this.store.db, mid).find(
+        (x) =>
+          !x.candidate && x.fragment === fragment && x.thread === thread && x.turn === turn && x.version === version,
+      )
+    const ref = lookup()
+    const evidence = ref && (await this.source.evidence(fragment))
+    if (
+      !ref ||
+      !evidence ||
+      evidence.matter !== mid ||
+      evidence.version !== version ||
+      hash(ref) !== hash(lookup() ?? null)
+    )
+      throw Error('片段版本或归属已变化')
+    const final =
+      ref.status === 'completed' &&
+      ref.role === 'assistant' &&
+      ref.final === key(evidence.text) &&
+      !!this.store.db.prepare('SELECT 1 FROM codex_observation WHERE input=? AND digest=?').get(ref.event, ref.final)
+    return {
+      ...ref,
+      text: evidence.text,
+      final: final ? evidence.text : undefined,
+      missing: final ? '仅有归属正文，工单验收需另核原生验证依据' : '缺少已归属的完整终态正文',
+    }
   }
-  private async externalProof(mid: string, id: string, selected?:{thread:string;turn:string}) {
+  private async externalProof(mid: string, id: string, selected?: { thread: string; turn: string }) {
     const db = this.store.db,
       t = this.store.tickets.get(id)
     if (!t || t.ended || t.matterId !== mid || !t.codexTarget || !this.options.turns) throw Error('ticket unavailable')
@@ -1134,22 +1229,34 @@ export class MainInbox {
       AND d.parent_dispatch IS NULL AND b.value->>'$.current' IS NULL AND b.value->>'$.workspace'=? ORDER BY d.rowid DESC LIMIT 1`,
       )
       .get(id, assignment!, mid, t.codexTarget.workspace)
-    if (!bound?.thread || !bound.turn || ticketExecution(db,id,assignment??'').primary?.turn!==bound.turn) throw Error('no bound dispatch')
-    const thread = selected?.thread??String(bound.thread)
-    const turns = await this.options.turns(t.codexTarget.workspace,String(bound.thread),id)
-    const original=turns?.find(x=>x.id===bound.turn)
-    let evidenceTicket=id
-    let last=selected ? turns?.find(x=>x.id===selected.turn):turns?.at(-1)
-    if(thread!==bound.thread && selected){
-      const related=directExecution(db,mid).filter(x=>!x.candidate && x.thread===thread &&
-        x.workspace===t.codexTarget!.workspace && x.turn===selected.turn)
-      const other=db.prepare(`SELECT b.ticket FROM codex_ticket_binding b JOIN ticket t ON t.id=b.ticket
-        WHERE t.matter=? AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=? AND t.value->>'$.ended' IS NULL`)
-        .get(mid,t.codexTarget.workspace,thread)
-      if(!other || !related.some(x=>x.trusted))throw Error('缺少跨会话已授权绑定或本人输入，只能作为事项进展')
-      evidenceTicket=String(other.ticket)
-      last=(await this.options.turns(t.codexTarget.workspace,thread,evidenceTicket))?.find(x=>x.id===selected.turn)
-      if(!last?.final || !acceptanceEvidence(last.items).length || !related.some(x=>x.role==='assistant' && x.final===key(last!.final!)))
+    if (!bound?.thread || !bound.turn || ticketExecution(db, id, assignment ?? '').primary?.turn !== bound.turn)
+      throw Error('no bound dispatch')
+    const thread = selected?.thread ?? String(bound.thread)
+    const turns = await this.options.turns(t.codexTarget.workspace, String(bound.thread), id)
+    const original = turns?.find((x) => x.id === bound.turn)
+    let evidenceTicket = id
+    let last = selected ? turns?.find((x) => x.id === selected.turn) : turns?.at(-1)
+    if (thread !== bound.thread && selected) {
+      const related = directExecution(db, mid).filter(
+        (x) =>
+          !x.candidate && x.thread === thread && x.workspace === t.codexTarget!.workspace && x.turn === selected.turn,
+      )
+      const other = db
+        .prepare(
+          `SELECT b.ticket FROM codex_ticket_binding b JOIN ticket t ON t.id=b.ticket
+        WHERE t.matter=? AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=? AND t.value->>'$.ended' IS NULL`,
+        )
+        .get(mid, t.codexTarget.workspace, thread)
+      if (!other || !related.some((x) => x.trusted)) throw Error('缺少跨会话已授权绑定或本人输入，只能作为事项进展')
+      evidenceTicket = String(other.ticket)
+      last = (await this.options.turns(t.codexTarget.workspace, thread, evidenceTicket))?.find(
+        (x) => x.id === selected.turn,
+      )
+      if (
+        !last?.final ||
+        !acceptanceEvidence(last.items).length ||
+        !related.some((x) => x.role === 'assistant' && x.final === key(last!.final!))
+      )
         throw Error('跨会话缺少可核实的终态或验证依据')
     }
     if (
@@ -1163,21 +1270,33 @@ export class MainInbox {
       !(await this.source.ownsTurn(thread, last.id, mid))
     )
       throw Error('missing verified operator result')
-    const checks=acceptanceEvidence(last.items)
-    if(!checks.length)throw Error('缺少可核实的验证依据，只能记录进展')
-    const associated=directExecution(db,mid).filter(x=>!x.candidate && x.thread===thread && x.turn===last.id && x.workspace===t.codexTarget!.workspace)
-    const complete=associated.some(x=>x.role==='assistant' && x.status==='completed' && x.final===key(last!.final!) &&
-      db.prepare(`SELECT 1 FROM assessment_result r JOIN codex_observation o ON o.input=r.input
-        WHERE r.id=? AND r.effective=1 AND r.value->>'$.start'=0 AND r.value->>'$.end'=? AND o.digest=?`)
-        .get(x.fragment,last!.final!.length,x.final))
-    if(!associated.some(x=>x.role==='user' && x.trusted && x.status==='completed') || !complete)
+    const checks = acceptanceEvidence(last.items)
+    if (!checks.length) throw Error('缺少可核实的验证依据，只能记录进展')
+    const associated = directExecution(db, mid).filter(
+      (x) => !x.candidate && x.thread === thread && x.turn === last.id && x.workspace === t.codexTarget!.workspace,
+    )
+    const complete = associated.some(
+      (x) =>
+        x.role === 'assistant' &&
+        x.status === 'completed' &&
+        x.final === key(last!.final!) &&
+        db
+          .prepare(
+            `SELECT 1 FROM assessment_result r JOIN codex_observation o ON o.input=r.input
+        WHERE r.id=? AND r.effective=1 AND r.value->>'$.start'=0 AND r.value->>'$.end'=? AND o.digest=?`,
+          )
+          .get(x.fragment, last!.final!.length, x.final),
+    )
+    if (!associated.some((x) => x.role === 'user' && x.trusted && x.status === 'completed') || !complete)
       throw Error('本人输入或终态正文尚未核实')
     return {
       thread,
       turn: last.id,
       version: turnVersion(last),
       assignment,
-      original: bound.turn, originalThread:bound.thread,evidenceTicket,
+      original: bound.turn,
+      originalThread: bound.thread,
+      evidenceTicket,
       at: last.endedAt,
       final: last.final,
       checks,
@@ -1187,74 +1306,203 @@ export class MainInbox {
     void this.drainWorkers().catch((error) => this.diagnostics.failures.push(String(error)))
   }
   drainWorkers() {
-    this.store.atomic(()=>recheckRoutes(this.store.db))
+    this.store.atomic(() => recheckRoutes(this.store.db))
     return this.workers.drain((b) => this.workerCard(b))
   }
-  private workerCard(b: Batch, restore=false) {
+  private unseen(mid: string, step: WorkerStep) {
+    return this.store.db
+      .prepare(
+        `SELECT id,value->>'$.kind' kind,value->>'$.role' role,value->>'$.operatorAction' operatorAction FROM matter_event
+      WHERE matter=? AND handled IS NULL AND due<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY rowid`,
+      )
+      .all(mid, this.now(), JSON.stringify(step.events.map((e) => e.id)))
+  }
+  private workerFields(mid: string): Record<string, string> {
+    const m = this.store.get(item(mid))!
+    const db = this.store.db
+    return {
+      ...Object.fromEntries(Object.entries(m).map(([k, v]) => [k, hash(v)])),
+      ...Object.fromEntries(
+        db
+          .prepare('SELECT id,value FROM ticket WHERE matter=?')
+          .all(mid)
+          .map((row) => {
+            const ticket = String(row.id)
+            const assignment = this.store.tickets.get(ticket)?.assignments.at(-1)?.id ?? ''
+            return [
+              'ticket:' + ticket,
+              hash([
+                row.value,
+                ticketExecution(db, ticket, assignment),
+                db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(ticket),
+              ]),
+            ]
+          }),
+      ),
+      activeTickets: hash(
+        db.prepare("SELECT id FROM ticket WHERE matter=? AND value->>'$.ended' IS NULL ORDER BY id").all(mid),
+      ),
+      operator: hash(
+        directExecution(db, mid)
+          .filter((x) => x.role !== 'assistant')
+          .map(({ candidate, ...facts }) => facts),
+      ),
+      execution: hash([
+        executionVersion(db, mid),
+        db.prepare('SELECT value FROM ticket WHERE matter=? ORDER BY id').all(mid),
+        db
+          .prepare(
+            'SELECT value FROM codex_ticket_binding WHERE ticket IN (SELECT id FROM ticket WHERE matter=?) ORDER BY ticket',
+          )
+          .all(mid),
+        db
+          .prepare('SELECT id,state,turn,target,assignment,reason FROM matter_dispatch WHERE matter=? ORDER BY id')
+          .all(mid),
+      ]),
+    }
+  }
+  private workerCard(b: Batch, restore = false) {
     const db = this.store.db,
       mid = b.matter
     const m = this.store.get(item(mid))!
-    const incremental=!restore && !!db.prepare(`SELECT 1 FROM matter_worker w JOIN worker_delivery d
-      ON d.decision=w.checkpoint AND d.session=w.session AND d.generation=w.generation
-      WHERE w.matter=? AND w.session=? AND d.ended IS NOT NULL`).get(mid,b.session)
-    const delta=b.events.map(e=>({id:e.id,...JSON.parse(e.value)}))
-    const direct=directExecution(db,mid)
-    const unread=Number(db.prepare('SELECT count(*) n FROM matter_event WHERE matter=? AND handled IS NULL AND lease IS NOT ? AND due<=?').get(mid,b.request,this.now())?.n)
+    const previous =
+      !restore &&
+      !b.recovery &&
+      db
+        .prepare(
+          `SELECT snapshot FROM worker_delivery
+      WHERE session=? AND generation=? AND snapshot IS NOT NULL AND (visible IS NOT NULL OR decision IS NOT NULL)
+      ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(b.session, b.generation)
+    const incremental = !!previous
+    const fields = this.workerFields(mid)
+    const prior: Record<string, string> = previous ? JSON.parse(String(previous.snapshot)).fields : {}
+    const changed = (k: string) => !incremental || prior[k] !== fields[k]
+    const delta = b.events.map((e) => ({ ...JSON.parse(e.value), id: e.id }))
+    const ids = JSON.stringify(delta.map((e) => e.id))
+    const pending = new Set(
+      db
+        .prepare(
+          'SELECT id FROM matter_event WHERE matter=? AND handled IS NULL AND id NOT IN (SELECT value FROM json_each(?))',
+        )
+        .all(mid, ids)
+        .map((r) => r.id),
+    )
+    const direct = directExecution(db, mid).filter((x) => !pending.has(x.fragment))
+    const unread = Number(
+      db
+        .prepare('SELECT count(*) n FROM matter_event WHERE matter=? AND handled IS NULL AND lease IS NULL AND due<=?')
+        .get(mid, this.now())?.n,
+    )
     const evidence = db
       .prepare(
-        `SELECT r.id fragment,r.input,r.value,e.* FROM assessment_result r JOIN visible_change e ON e.id=r.input
-      WHERE r.effective=1 AND r.value->>'$.target'=? ORDER BY r.id IN (SELECT value FROM json_each(?)) DESC,e.seq DESC LIMIT 24`,
+        `SELECT r.id fragment,r.input,r.value,e.*,coalesce(d.resolved,prior.resolved) reviewed
+      FROM assessment_result r JOIN visible_change e ON e.id=r.input
+      LEFT JOIN route_dispute d ON d.fragment=r.id
+      LEFT JOIN route_dispute prior ON prior.fragment=r.supersedes
+      WHERE r.effective=1 AND (d.fragment IS NULL OR d.resolved IS NOT NULL) AND r.value->>'$.target'=? AND NOT EXISTS (
+        SELECT 1 FROM matter_event p WHERE p.id=r.id AND p.handled IS NULL AND p.id NOT IN (SELECT value FROM json_each(?)))
+        ORDER BY r.id IN (SELECT value FROM json_each(?)) DESC,e.seq DESC LIMIT 24`,
       )
-      .all(mid, JSON.stringify(delta.map(e=>e.fragment??e.id)))
+      .all(mid, ids, JSON.stringify(delta.map((e) => e.fragment ?? e.id)))
     const events: Record<string, string> = {}
-    for(const entry of delta){
-      if(entry.kind!=='candidate')continue
-      const row=db.prepare("SELECT * FROM visible_change WHERE id=? AND status='worker'").get(entry.event) as Row|undefined
-      if(!row || subscription(db,entry.location)!==mid)throw Error('订阅已变化')
-      events[row.id]=this.stamp(row)
+    for (const entry of delta) {
+      if (entry.kind !== 'candidate') continue
+      const row = db.prepare("SELECT * FROM visible_change WHERE id=? AND status='worker'").get(entry.event) as
+        | Row
+        | undefined
+      if (!row || subscription(db, entry.location) !== mid) throw Error('订阅已变化')
+      events[row.id] = this.stamp(row)
     }
     const fragments = evidence
-      .filter((row, i) => (!incremental && i < 8) || delta.some(e=>e.id===row.fragment||e.fragment===row.fragment))
+      .filter(
+        (row, i) => (!incremental && i < 8) || delta.some((e) => e.id === row.fragment || e.fragment === row.fragment),
+      )
       .map((row) => {
         const f = JSON.parse(String(row.value))
         events[String(row.input)] = this.stamp(row as Row)
         return {
           event: row.input,
           fragment: row.fragment,
+          reviewed: row.reviewed || undefined,
           start: f.start,
           end: f.end,
           ...m.sources.find((s) => s.evidence === row.fragment),
         }
       })
     return {
-      request: b.request,
-      expected: { policy: this.actionPolicy(), matters: { [mid]: this.revision(mid) }, events },
-      ...this.summary(mid),
-      goal: m.background||m.title,
-      incremental,unread,
-      direct:direct.filter(x=>!incremental || !['completed','interrupted'].includes(x.status) || delta.some(d=>d.fragment===x.fragment)),
-      entries: incremental?undefined:m.entries?.slice(-10),
-      progress: m.progress,
-      commitments: m.commitments,
-      next: m.next,
-      tickets: db
-        .prepare("SELECT id FROM ticket WHERE matter=? AND value->>'$.ended' IS NULL")
-        .all(mid)
-        .map((row) => {
-          const ticket = this.store.tickets.get(String(row.id))!,
-            last = ticket.assignments.at(-1)
-          const view=ticketExecution(db,ticket.id,last?.id??'')
-          return {
-            ticket: ticket.id,
-            targetRef:db.prepare("SELECT value->>'$.threadId' thread FROM codex_ticket_binding WHERE ticket=?").get(ticket.id)?.thread ?? ticket.codexTarget?.threadId,
-            goal: ticket.brief?.goal,
-            doneWhen: ticket.brief?.doneWhen,
-            assignment: last?.id,
-            report:incremental ? last?.report?.state : last?.report,
-            attention: ticket.attention,
-            delivery:view.primary, additions:view.additions,
+      fields,
+      candidates: delta.filter((e) => e.kind === 'candidate').map(({ event, fragment }) => ({ event, fragment })),
+      ...(b.malformed
+        ? {
+            formatHint:
+              '上轮响应格式错误。请重新判断，用自己的话概述变化，工具参数使用合法 JSON，字符串中的双引号必须转义。',
           }
-        }),
+        : {}),
+      recovery: b.recovery
+        ? {
+            instruction: '仅继续未完成的增量，先核对已有回执。',
+            receipts: db
+              .prepare(
+                'SELECT id,ticket,state,turn,reason FROM matter_dispatch WHERE matter=? ORDER BY rowid DESC LIMIT 16',
+              )
+              .all(mid),
+          }
+        : undefined,
+      expected: { policy: this.actionPolicy()!, matters: { [mid]: this.revision(mid) }, events },
+      ...(!incremental
+        ? this.summary(mid)
+        : {
+            matter: mid,
+            ...Object.fromEntries(
+              (['title', 'owner', 'blocker', 'action', 'closed', 'paused'] as const)
+                .filter(changed)
+                .map((k) => [k, k === 'closed' ? !!m.closed : (m[k] ?? null)]),
+            ),
+          }),
+      revision: undefined,
+      goal: changed('background') || changed('title')
+        ? m.background || m.title
+        : delta.some((e) => e.kind === 'attach' || e.kind === 'correct')
+          ? preview(m.background || m.title)
+          : undefined,
+      incremental,
+      unread,
+      direct: direct.filter(
+        (x) =>
+          !incremental ||
+          !['completed', 'interrupted'].includes(x.status) ||
+          delta.some((d) => d.fragment === x.fragment),
+      ),
+      entries: incremental ? undefined : m.entries?.slice(-10),
+      progress: changed('progress') ? m.progress : undefined,
+      commitments: changed('commitments') ? (m.commitments ?? []) : undefined,
+      next: changed('next') ? m.next : undefined,
+      tickets: !changed('execution')
+        ? undefined
+        : db
+            .prepare("SELECT id FROM ticket WHERE matter=? AND value->>'$.ended' IS NULL")
+            .all(mid)
+            .map((row) => {
+              const ticket = this.store.tickets.get(String(row.id))!,
+                last = ticket.assignments.at(-1)
+              const view = ticketExecution(db, ticket.id, last?.id ?? '')
+              return {
+                ticket: ticket.id,
+                targetRef:
+                  db
+                    .prepare("SELECT value->>'$.threadId' thread FROM codex_ticket_binding WHERE ticket=?")
+                    .get(ticket.id)?.thread ?? ticket.codexTarget?.threadId,
+                goal: ticket.brief?.goal,
+                doneWhen: ticket.brief?.doneWhen,
+                assignment: last?.id,
+                report: incremental ? last?.report?.state : last?.report,
+                attention: ticket.attention,
+                delivery: view.primary,
+                additions: view.additions,
+              }
+            }),
       delta,
       fragments,
     }
@@ -1405,9 +1653,11 @@ export class MainInbox {
                 .prepare(
                   `SELECT a.value->>'$.target' target,e.id,e.conversation,i.ref,a.value
             FROM visible_change e JOIN assessment_result a ON a.input=e.id JOIN assessment_input i ON i.id=e.id
-            WHERE a.effective AND (e.conversation=? OR i.ref=? OR e.id=?) ORDER BY e.seq DESC`,
+            WHERE a.effective AND (e.conversation=? OR i.ref=? OR e.id=?)
+              AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=a.id AND resolved IS NULL)
+            ORDER BY (i.ref=?) DESC,e.seq DESC`,
                 )
-                .all(anchor.conversation ?? null, reply ?? null, anchor.id)
+                .all(anchor.conversation ?? null, reply ?? null, anchor.id, reply ?? null)
             : []
           const rows = db
             .prepare(
@@ -1428,7 +1678,7 @@ export class MainInbox {
           return {
             guidance:
               anchor && rows.length
-                ? 'items 包括跨会话的已有目标。先对照目标、进展与冲突；同一目标用其 id 和 revision 继续，只有独立目标才 create。'
+                ? 'items 包括跨会话候选。对照对象、共同目标和完成标准，同目标用 id 和 revision 继续，独立目标另找匹配项或 create。'
                 : undefined,
             anchor: context,
             window: context && 'message' in context ? await this.card(context, water()) : undefined,
@@ -1581,8 +1831,7 @@ export class MainInbox {
       }),
       tool({
         name: 'operations_get',
-        description:
-          '用 operations[].operation 查回执。后续提交用返回的 matter、revision 填 expected.matters[matter]，assignment 为当前指派，operationAssignment 为本次投递的指派。',
+        description: '用 operations[].operation 查回执。assignment 为当前指派，operationAssignment 为本次投递的指派。',
         schema: z.object({ id: text }).strict(),
         execute: async ({ id }) => {
           const w = db.prepare('SELECT state,body FROM main_watch WHERE id=? AND scope=?').get(id, this.scope!)
@@ -1602,25 +1851,16 @@ export class MainInbox {
             const last = t?.assignments.at(-1)
             const matter = String(row.matter)
             const revision = this.revision(matter)
-            const execution=ticketExecution(db,String(row.ticket),last?.id??'')
-            const decision = db.prepare('SELECT value FROM matter_decision WHERE id=?').get(row.decision!)
-            const auth = decision && JSON.parse(String(decision.value)).authorization
-            const events: Record<string, string> = {}
-            for (const fact of auth?.facts ?? []) {
-              if (!fact.event) continue
-              const event = db
-                .prepare("SELECT * FROM visible_change WHERE id=? AND status!='superseded'")
-                .get(fact.event) as Row | undefined
-              if (event && event.version === fact.version) events[event.id] = this.stamp(event)
-            }
+            const execution = ticketExecution(db, String(row.ticket), last?.id ?? '')
             const receipt = {
-              expected: { policy: this.actionPolicy(), matters: { [matter]: revision }, events },
               matter,
               revision,
               assignment: last?.id,
-              execution,direct:directExecution(db,matter),
+              execution,
+              direct: directExecution(db, matter),
               operationAssignment: row.assignment,
-              parentOperation: row.parent_dispatch ?? (row.receipt ? JSON.parse(String(row.receipt)).parent : undefined),
+              parentOperation:
+                row.parent_dispatch ?? (row.receipt ? JSON.parse(String(row.receipt)).parent : undefined),
               delivery: row.receipt ? JSON.parse(String(row.receipt)).delivery : undefined,
               operation: row.id,
               ticket: row.ticket,
@@ -1653,7 +1893,7 @@ export class MainInbox {
               doneWhen: t.brief?.doneWhen,
               evidence,
               guidance:
-                '核对目标与实际结果。若读取只是准备步骤，使用本次 expected 和 assignment 直接 revise 继续原单，不要提前 accept。',
+                '核对目标与实际结果。若读取只是准备步骤，使用本次 assignment 直接 revise 继续原单，不要提前 accept。',
             }
           }
           return (
@@ -1677,23 +1917,37 @@ export class MainInbox {
       workerTools.push(
         tool({
           name: 'operator_result',
-          description: '按 direct 的 fragment、thread、turn、version 补读事项证据。工单核验传 ticket，可指定 thread、turn，验收引用返回版本。',
-          schema: z.union([z.object({ticket:text,thread:text,turn:text}).strict(),z.object({ticket:text}).strict(),
-            z.object({fragment:text,thread:text,turn:text,version:text}).strict()]),
-          execute: async (a) => 'fragment' in a?this.directProof(mid,a.fragment,a.thread,a.turn,a.version):
-            this.externalProof(mid,a.ticket,'thread' in a?a:undefined),
+          description:
+            '仅核对 Codex 接管结果。无工单时必须引用 direct 中的 fragment、thread、turn、version。普通消息用 fragment_read。工单核验传 ticket，可指定 thread、turn，验收引用返回版本。',
+          schema: z.union([
+            z.object({ ticket: text, thread: text, turn: text }).strict(),
+            z.object({ ticket: text }).strict(),
+            z.object({ fragment: text, thread: text, turn: text, version: text }).strict(),
+          ]),
+          execute: async (a) =>
+            'fragment' in a
+              ? this.directProof(mid, a.fragment, a.thread, a.turn, a.version)
+              : this.externalProof(mid, a.ticket, 'thread' in a ? a : undefined),
         }),
         tool({
           name: 'fragment_read',
           description: '按本事项片段 ID 补读。省略 fragment 按 offset 列出历史片段。',
           schema: z.object({ ...page, fragment: text.optional(), image: z.boolean().optional() }).strict(),
-          execute: async ({ fragment, offset, image }) => {
+          execute: async ({ fragment, offset, image }, _signal, callId) => {
             const rows = db
               .prepare(
                 `SELECT a.id,a.input,a.value,e.version FROM assessment_result a JOIN visible_change e ON a.input=e.id
-          WHERE a.effective=1 AND a.value->>'$.target'=? AND (? IS NULL OR a.id=?) ORDER BY e.seq DESC,a.rowid LIMIT 21 OFFSET ?`,
+          WHERE a.effective=1 AND a.value->>'$.target'=? AND (? IS NULL OR a.id=?)
+            AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=a.id AND resolved IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM matter_event me WHERE me.id=a.id AND me.handled IS NULL AND me.id NOT IN (SELECT value FROM json_each(?))) ORDER BY e.seq DESC,a.rowid LIMIT 21 OFFSET ?`,
               )
-              .all(mid, fragment ?? null, fragment ?? null, offset)
+              .all(
+                mid,
+                fragment ?? null,
+                fragment ?? null,
+                JSON.stringify(this.workers.step(id).events.map((e) => e.id)),
+                offset,
+              )
             if (!fragment)
               return {
                 items: rows.slice(0, 20).map((r) => ({ fragment: r.id, event: r.input })),
@@ -1710,10 +1964,12 @@ export class MainInbox {
             if (
               !input ||
               input.row.version !== row.version ||
+              this.disputes(String(row.input)).some((d) => d.fragment === fragment) ||
               !this.dispositions(String(row.input)).some((f) => f.id === fragment && f.target === mid)
             )
               throw Error('stale fragment')
             const event = db.prepare('SELECT * FROM visible_change WHERE id=?').get(row.input!) as Row
+            if (callId) this.workers.read(id, callId, { [event.id]: this.stamp(event) })
             return {
               fragment,
               event: row.input,
@@ -1728,43 +1984,105 @@ export class MainInbox {
         }),
         tool({
           name: 'matter_commit',
-          description: '一次处理当前 request 全部增量。无动作时 changes 为空，reason 写依据。',
+          description:
+            '每次提交一组原子动作。同轮可以继续补读和提交。已记录不等于已送达，委托 Codex 需明确 open 或续办。证据使用 fragments 的 event。confirm 只接受 candidates 列表中的引用，空列表无需确认。订阅换题或已归属片段明确误归时，单独 handback，注明冲突和 event、fragment，等待 Main 重判。',
           schema: advance,
-          execute: async (args, signal) => {
-            const { request, ...c } = advance.parse(args)
-            return this.commit({ ...c, commandId: key(id, request, c.commandId) }, signal, {
-              session: id,
-              request,
-              mid,
-            })
+          execute: async (args, signal, callId) => {
+            const proposal = advance.parse(args)
+            const commandId = key(id, callId ?? randomUUID(), hash(proposal))
+            const prior = db
+              .prepare('SELECT result FROM command_receipt WHERE id=? AND scope=?')
+              .get(commandId, this.scope!)
+            if (prior) return JSON.parse(String(prior.result))
+            const step = this.workers.step(id)
+            const changes = proposal.changes.map((a) => (a.op === 'cancel' ? a : { ...a, matter: mid }))
+            const result = await this.commit(
+              command.parse({ commandId, reason: proposal.reason, expected: step.expected, changes }),
+              signal,
+              { session: id, mid, step },
+            )
+            // A cached receipt above is a replay, not a fresh retry of a failed action.
+            for (const a of proposal.changes) {
+              const refs =
+                'event' in a
+                  ? [a.event]
+                  : 'ticket' in a
+                    ? [a.ticket]
+                    : 'evidence' in a
+                      ? a.evidence.flatMap((e) => ('event' in e ? [e.event] : 'report' in e ? [e.report] : []))
+                      : a.op === 'watch'
+                        ? a.related
+                        : []
+              const action = hash([
+                a.op,
+                refs,
+                'fragment' in a ? a.fragment : undefined,
+                'goal' in a ? [a.targetRef, a.goal] : undefined,
+                a.op === 'update' ? [Object.keys(a).sort(), a.clear] : undefined,
+                a.op === 'cancel' ? a.operation : undefined,
+              ])
+              if (result.state === 'rejected') this.workers.failed(id, String(result.reason), action, refs)
+              if (result.state === 'applied') this.workers.resolved(id, action)
+            }
+            return result
           },
         }),
         tool({
           name: 'matter_read',
-          description: '恢复当前批次、版本和证据。',
+          description: '缺少上下文或冲突时恢复已送达的事项信息，不领取新输入。',
           schema: z.object({}).strict(),
-          execute: async () => {
-            const request = String(this.workers.binding(id)?.lease)
-            return this.workerCard({
-              session: id,
-              matter: mid,
-              generation: Number(binding?.generation),
-              request,
-              events: db
-                .prepare('SELECT id,value FROM matter_event WHERE lease=? AND handled IS NULL')
-                .all(request) as Batch['events'],
-            },true)
+          execute: async (_args, _signal, callId) => {
+            const step = this.workers.step(id)
+            this.workers.checkStep(id, step)
+            if (this.unseen(mid, step).some((e) => e.kind !== 'candidate' && e.kind !== 'timer')) {
+              // The live summary can already contain an undelivered supplement or report.
+              // Restore the exact delivered projection without refreshing its versions.
+              const cards = step.requests.map((request) =>
+                JSON.parse(
+                  String(
+                    db.prepare('SELECT notice FROM worker_delivery WHERE session=? AND request=?').get(id, request)!
+                      .notice,
+                  ),
+                ),
+              )
+              return {
+                ...Object.assign({}, ...cards),
+                delta: cards.flatMap((c) => c.delta).filter((d) => step.events.some((e) => e.id === d.id)),
+                candidates: cards
+                  .flatMap((c) => c.candidates ?? [])
+                  .filter((d) => step.events.some((e) => e.id === d.fragment)),
+                fragments: cards
+                  .flatMap((c) => c.fragments)
+                  .filter(
+                    (f) =>
+                      this.dispositions(f.event).some((d) => d.id === f.fragment && d.target === mid) &&
+                      !this.disputes(f.event).some((d) => d.fragment === f.fragment),
+                  ),
+                pending: '还有未读增量，请等下一步核对。',
+              }
+            }
+            const { fields, expected, ...card } = this.workerCard(
+              {
+                session: id,
+                matter: mid,
+                generation: Number(binding?.generation),
+                request: step.requests.at(-1)!,
+                events: step.events,
+              },
+              true,
+            )
+            if (callId) this.workers.read(id, callId, expected.events, { fields, expected })
+            return card
           },
         }),
       )
       return workerTools.map((t) => ({
         ...t,
-        execute: async (args: unknown, signal: AbortSignal) => {
+        execute: async (args: unknown, signal: AbortSignal, callId?: string) => {
           await this.authorize()
-          const request = String(this.workers.binding(id)?.lease)
           if (!this.workers.binding(id) || !this.visible(mid) || epoch !== this.epoch)
             throw Error('expired Worker generation')
-          if (t.name !== 'matter_commit') this.workers.check(id, request)
+          this.workers.check(id)
           const parsed = t.schema.parse(args) as { id: string }
           if (
             t.name === 'operations_get' &&
@@ -1776,26 +2094,20 @@ export class MainInbox {
           )
             throw Error('operation outside matter')
           this.diagnostics.tools[t.name] = (this.diagnostics.tools[t.name] ?? 0) + 1
-          const result = await t.execute(parsed, signal)
           if (
-            t.name === 'matter_commit' &&
-            result &&
-            typeof result === 'object' &&
-            'state' in result &&
-            result.state === 'rejected' &&
-            'reason' in result
+            t.name === 'operator_result' &&
+            'fragment' in parsed &&
+            db.prepare('SELECT 1 FROM matter_event WHERE id=? AND handled IS NULL').get(String(parsed.fragment)) &&
+            !this.workers.step(id).events.some((e) => e.id === parsed.fragment)
           )
-            db.prepare('UPDATE worker_delivery SET error=? WHERE session=? AND request=? AND decision IS NULL').run(
-              String(result.reason),
-              id,
-              advance.parse(parsed).request,
-            )
+            throw Error('尚未收到该片段')
+          const result = await t.execute(parsed, signal, callId)
           // Match Main's wire format. DSH rejects nested undefined fields, even on optional evidence.
           const wire = JSON.stringify(result ?? { unavailable: true })
           this.diagnostics.returnedChars += wire.length
           await this.refresh()
           this.check()
-          if (t.name !== 'matter_commit') this.workers.check(id, request)
+          this.workers.check(id)
           return JSON.parse(wire)
         },
       }))
@@ -1870,7 +2182,7 @@ export class MainInbox {
     if (start < Math.max(1, length)) ranges.push([start, Math.max(1, length)])
     return ranges
   }
-  private async commit(c: Command, signal: AbortSignal, worker?: { session: string; request: string; mid: string }) {
+  private async commit(c: Command, signal: AbortSignal, worker?: { session: string; step: WorkerStep; mid: string }) {
     const epoch = this.epoch
     const { store } = this,
       db = store.db,
@@ -1896,7 +2208,7 @@ export class MainInbox {
       proofs = new Map<object, Awaited<ReturnType<MainInbox['externalProof']>>>(),
       targets = new Map<object, PreparedTarget>(),
       locals = new Map<string, string>()
-    const candidates=new Map<string,{fragment:string;location:Parameters<typeof subscription>[1]}>()
+    const candidates = new Map<string, { fragment: string; location: Parameters<typeof subscription>[1] }>()
     const resolve = (id: string) => locals.get(id) ?? id
     const current = (id: string) => {
       const row = db.prepare("SELECT * FROM change_event WHERE id=? AND status!='superseded'").get(id) as
@@ -1904,6 +2216,8 @@ export class MainInbox {
         | undefined
       if (!row || (row.matter && !this.visible(row.matter))) throw Error('event unavailable ' + id)
       const version = this.stamp(row)
+      if (worker && version !== c.expected.events?.[id])
+        throw Error('证据已变化或未读取 ' + id + '，请用 fragment_read 核对有效片段')
       if (version !== c.expected.events?.[id])
         throw Error(
           (c.expected.events?.[id] ? 'stale' : 'missing') +
@@ -1917,6 +2231,65 @@ export class MainInbox {
     }
     const guard = (id: string) => {
       if (!this.visible(id) || !store.get(item(id))) throw Error('matter unavailable ' + id)
+      if (worker) {
+        const fields = this.workerFields(id)
+        const touched = new Set(['paused', 'closed', 'dismissed', 'planState'])
+        const unseen = this.unseen(id, worker.step)
+        for (const a of c.changes) {
+          if (a.op === 'update') {
+            for (const k of [...Object.keys(a), ...(a.clear ?? [])]) touched.add(k)
+          }
+          if ('ticket' in a) touched.add('ticket:' + a.ticket)
+          if ('evidence' in a) {
+            for (const e of a.evidence) {
+              if ('report' in e) touched.add('ticket:' + e.report)
+              if ('commitment' in e) touched.add('commitments')
+            }
+            if (a.op === 'open') touched.add('activeTickets')
+          }
+          if (a.op === 'close') {
+            for (const k of ['commitments', 'entries', 'execution']) touched.add(k)
+            if (
+              worker.step.events.some(
+                (e) =>
+                  JSON.parse(e.value).kind === 'candidate' &&
+                  !c.changes.some((x) => x.op === 'confirm' && x.fragment === e.id),
+              )
+            )
+              throw Error('请先核对未处置候选')
+          }
+          if ('evidence' in a || 'ticket' in a || ['close', 'ask', 'remind', 'resume'].includes(a.op)) {
+            const pending = unseen.filter(
+              (e) =>
+                a.op === 'close' ||
+                e.operatorAction ||
+                ['correction', 'withdrawn', 'supplement', 'confirmed'].includes(String(e.kind)) ||
+                (['candidate', 'attach', 'correct'].includes(String(e.kind)) && e.role !== 'assistant'),
+            )
+            if (pending.length) throw Error('有新输入，请先核对后续增量 ' + JSON.stringify(pending.slice(0, 16)))
+            for (const k of ['title', 'background', 'allowed', 'workspaces', 'operator', 'tracking']) touched.add(k)
+          }
+        }
+        const changed = [...touched].filter((k) => fields[k] !== worker.step.fields[k])
+        if (changed.length)
+          throw Error(
+            '事项字段已变化 ' +
+              JSON.stringify(
+                Object.fromEntries(
+                  changed.map((k) => [
+                    k,
+                    k === 'execution' || k.startsWith('ticket:') || k === 'activeTickets' || k === 'operator'
+                      ? '工单、投递或执行目标变化'
+                      : k === 'entries'
+                        ? '事项记录变化'
+                        : (this.store.get(item(id))![k as keyof Matter] ?? null),
+                  ]),
+                ),
+              ) +
+              '，请用 matter_read 核对',
+          )
+        return fields
+      }
       const revision = this.revision(id)
       if (revision !== c.expected.matters?.[id])
         throw Error(
@@ -1934,7 +2307,7 @@ export class MainInbox {
       if (worker) {
         if (c.changes.some((x) => x.op === 'handback') && c.changes.length !== 1)
           throw Error('handback must be independent')
-        this.workers.check(worker.session, worker.request)
+        this.workers.checkStep(worker.session, worker.step)
         for (const a of c.changes) {
           if ('matter' in a && a.matter !== worker.mid) throw Error('outside Worker matter')
           if (
@@ -1968,23 +2341,29 @@ export class MainInbox {
         ),
       )
       if (worker) {
-        for(const row of db.prepare("SELECT value FROM matter_event WHERE lease=? AND handled IS NULL AND value->>'$.kind'='candidate'").all(worker.request)){
-          const entry=JSON.parse(String(row.value))
-          candidates.set(entry.event,entry)
-          if(!c.changes.some(a=>a.op==='handback') && !c.changes.some(a=>a.op==='confirm' && a.event===entry.event && a.fragment===entry.fragment))
-            throw Error('直达消息需要逐条 confirm 或单独 handback')
+        for (const row of worker.step.events) {
+          const entry = JSON.parse(row.value)
+          if (entry.kind === 'candidate') candidates.set(entry.event, entry)
         }
-        for(const a of c.changes)if(a.op==='confirm' && candidates.get(a.event)?.fragment!==a.fragment)throw Error('仅能确认当前订阅消息')
-        for (const id of refs)
-          if (!candidates.has(id) && !this.dispositions(id).some((f) => f.target === worker.mid)) throw Error('outside Worker evidence')
-        for (const row of db
-          .prepare("SELECT value->>'$.event' event FROM matter_event WHERE lease=? AND handled IS NULL")
-          .all(worker.request))
-          if (row.event) refs.add(String(row.event))
+        for (const a of c.changes)
+          if (a.op === 'confirm' && candidates.get(a.event)?.fragment !== a.fragment)
+            throw Error('只能确认当前候选，已归属证据请直接使用')
+        for (const id of refs) {
+          if (candidates.has(id)) {
+            if (!c.changes.some((a) => (a.op === 'confirm' || a.op === 'handback') && a.event === id))
+              throw Error('请先确认候选归属再引用')
+            continue
+          }
+          const owned = this.dispositions(id).filter((f) => f.target === worker.mid)
+          if (!owned.length) throw Error('outside Worker evidence')
+          const pending = this.disputes(id)
+          if (owned.every((f) => pending.some((d) => d.fragment === f.id)))
+            throw Error('片段归属待 Main 核对，重判前不能引用')
+        }
       }
       for (const id of refs) {
         const r = current(id)
-        if(r.status==='worker'&&!candidates.has(id))throw Error('消息已交事项 Worker')
+        if (r.status === 'worker' && !candidates.has(id)) throw Error('消息已交事项 Worker')
         if (['codex', 'dingtalk', 'superagent'].includes(r.source)) {
           const input = await this.source.read(id)
           if (!input) throw Error('source unavailable')
@@ -2008,7 +2387,7 @@ export class MainInbox {
         if ((await this.source.read(id))?.row.version !== input.row.version) throw Error('evidence changed')
       for (const a of c.changes)
         if (a.op === 'accept' && a.external && !store.tickets.get(a.ticket)?.ended) {
-          const proof = await this.externalProof(a.matter, a.ticket,a.external)
+          const proof = await this.externalProof(a.matter, a.ticket, a.external)
           if (
             proof.thread !== a.external.thread ||
             proof.turn !== a.external.turn ||
@@ -2025,18 +2404,25 @@ export class MainInbox {
         this.check()
         const prior = receipt()
         if (prior) return prior
+        let before: Record<string, string> | undefined
         if (worker) {
-          this.workers.check(worker.session, worker.request)
-          guard(worker.mid)
-          for(const [event,entry] of candidates){
-            if(subscription(db,entry.location)!==worker.mid || current(event).status!=='worker' ||
-              !db.prepare('SELECT 1 FROM matter_event WHERE id=? AND handled IS NULL AND lease=?').get(entry.fragment,worker.request))
-              throw Error('订阅或租约已变化，重新分流')
+          this.workers.checkStep(worker.session, worker.step)
+          before = guard(worker.mid)
+          for (const [event, entry] of candidates) {
+            if (!refs.has(event)) continue
+            if (
+              subscription(db, entry.location) !== worker.mid ||
+              current(event).status !== 'worker' ||
+              !db
+                .prepare('SELECT 1 FROM matter_event WHERE id=? AND handled IS NULL AND matter=?')
+                .get(entry.fragment, worker.mid)
+            )
+              throw Error('候选归属或订阅已变化，交 Main 重新分流')
           }
         }
         for (const id of refs) current(id)
         for (const a of c.changes) {
-          if ('matter' in a && a.matter && !locals.has(a.matter)) guard(a.matter)
+          if (!worker && 'matter' in a && a.matter && !locals.has(a.matter)) guard(a.matter)
           if (a.op === 'correct') {
             const old = this.dispositions(a.event).find((f) => f.id === a.supersedes)
             if (!old) throw Error('stale disposition')
@@ -2046,15 +2432,23 @@ export class MainInbox {
         const operations: unknown[] = [],
           at = new Date(this.now()).toISOString()
         const decisionId = key(worker?.session ?? this.master, c.commandId)
-        const routed=new Set<string>()
+        const routed = new Set<string>()
         for (const [i, change] of c.changes.entries()) {
-          const direct=worker && change.op==='confirm'
-          const a:Command['changes'][number]=direct ? {op:'attach',matter:change.matter,event:change.event}:change
+          const direct = worker && change.op === 'confirm'
+          const a: Command['changes'][number] = direct
+            ? { op: 'attach', matter: change.matter, event: change.event }
+            : change
           const id = direct ? change.fragment : key(decisionId, String(i))
           if (a.op === 'handback' || a.op === 'confirm') {
             const f = this.dispositions(a.event).find((x) => x.id === a.fragment && x.target === a.matter)
-            if (!f && candidates.get(a.event)?.fragment!==a.fragment) throw Error('fragment changed')
+            if (!f && candidates.get(a.event)?.fragment !== a.fragment) throw Error('fragment changed')
             if (a.op === 'handback') {
+              // A correction creates a fresh fragment ID for the same adjudicated range.
+              if (f && db.prepare(
+                `SELECT 1 FROM assessment_result r JOIN route_dispute d ON d.fragment=r.supersedes
+                 WHERE r.id=? AND d.resolved IS NOT NULL`,
+              ).get(a.fragment))
+                throw Error('already disputed: Main 已订正该片段，请按重判结果处理')
               if (
                 !db
                   .prepare('INSERT OR IGNORE INTO route_dispute VALUES(?,?,?,?,NULL)')
@@ -2062,10 +2456,11 @@ export class MainInbox {
               )
                 throw Error('already disputed')
               db.prepare("UPDATE change_event SET status='pending' WHERE id=?").run(a.event)
-              db.prepare(
-                "UPDATE matter_dispatch SET state='held',reason='归属待核对' WHERE matter=? AND state IN ('pending','queued') AND ticket IN (SELECT t.id FROM ticket t,json_each(t.value,'$.brief.evidence') f WHERE f.value=?)",
-              ).run(a.matter, a.fragment)
-              db.prepare("UPDATE assessment_input SET status='pending',reason=? WHERE id=?").run('Worker 退回 Main · '+c.reason,a.event)
+              this.holdFragment(a.matter, a.fragment, '归属待核对')
+              db.prepare("UPDATE assessment_input SET status='pending',reason=? WHERE id=?").run(
+                'Worker 退回 Main · ' + c.reason,
+                a.event,
+              )
             } else {
               if (
                 !db
@@ -2201,26 +2596,21 @@ export class MainInbox {
                   this.workers.rotate(f.target)
                   db.prepare("UPDATE matter_event SET handled='corrected' WHERE id=? AND handled IS NULL").run(f.id)
                   enqueueFact(db, f.target, key(id, 'correction'), { kind: 'correction', removed: f.id }, this.now())
-                  for (const t of store.tickets.list())
-                    if (t.matterId === f.target && t.brief?.evidence.includes(f.id))
-                      db.prepare(
-                        "UPDATE matter_dispatch SET state='held',reason='归属已订正' WHERE ticket=? AND state IN ('pending','queued')",
-                      ).run(t.id)
+                  this.holdFragment(f.target, f.id, '归属已订正')
                   const old = store.get(item(f.target))!
                   store.set(item(old.id), {
                     ...old,
-                    sources: old.sources.filter(
-                      (s) =>
-                        s.reference !== (input.m.nativeId ?? input.m.ref.id) ||
-                        s.group !== input.m.conversationId ||
-                        s.content !== input.text.slice(start, end),
-                    ),
+                    sources: old.sources.filter((s) => s.evidence !== f.id),
                   })
                 }
                 db.prepare('UPDATE route_dispute SET resolved=? WHERE fragment=? AND resolved IS NULL').run(
                   c.reason,
                   f.id,
                 )
+                if (f.outcome === 'defer')
+                  db.prepare(
+                    "UPDATE main_watch SET state='cancelled' WHERE id=? AND state='active' AND body->>'$.op'='defer'",
+                  ).run(f.id)
                 supersedes = f.id
                 db.prepare('UPDATE assessment_result SET effective=0 WHERE id=?').run(f.id)
               }
@@ -2246,7 +2636,7 @@ export class MainInbox {
               )
               const parts = this.dispositions(a.event)
               db.prepare('UPDATE assessment_input SET submitted=1 WHERE id=?').run(a.event)
-              if(!worker)routed.add(a.event)
+              if (!worker) routed.add(a.event)
               const state =
                 this.remaining(a.event, input.text.length)?.length ||
                 db.prepare('SELECT 1 FROM route_dispute WHERE event=? AND resolved IS NULL').get(a.event)
@@ -2267,7 +2657,7 @@ export class MainInbox {
                   conversationRef: currentTopic,
                   role: m.closed ? 'ended' : 'reference',
                   evidence: id,
-                  by: direct?'Worker':'Main',
+                  by: direct ? 'Worker' : 'Main',
                   group: x.conversationId,
                   reference: x.nativeId ?? x.ref.id,
                   at: when,
@@ -2288,7 +2678,8 @@ export class MainInbox {
                       fragment: id,
                       start,
                       end,
-                      ...messageFacts(x), attachments:x.parts.filter(p=>p.type!=='text').map(p=>({type:p.type,ref:p.ref})),
+                      ...messageFacts(x),
+                      attachments: x.parts.filter((p) => p.type !== 'text').map((p) => ({ type: p.type, ref: p.ref })),
                     },
                     this.now(),
                   )
@@ -2422,6 +2813,8 @@ export class MainInbox {
               const parts = this.dispositions(e.event).filter(
                 (f) => f.target === mid && (!e.fragment || e.fragment === f.id),
               )
+              if (this.disputes(e.event).some((d) => parts.some((f) => f.id === d.fragment)))
+                throw Error('片段归属待 Main 核对，请仅引用其他有效片段或等重判后再提议')
               if (!input || !parts.length)
                 throw Error('先 attach 到此事项。evidence 只需填 {event}，单独选取时 fragment 填已归属片段 ID。')
               return parts.map((part) => ({
@@ -2467,20 +2860,37 @@ export class MainInbox {
               t.undelivered.length
             )
               throw Error('unresolved delivery')
-            const currentExecution=ticketExecution(db,t.id,last.id).primary
-            const proofVersion=a.external?.version
-            const resultVersion=hash([last.id,t.brief,currentExecution?.id,currentExecution?.turn,currentExecution?.result,
-              a.external?.thread,a.external?.turn,proofVersion])
-            if(currentExecution?.conflict)throw Error('结果版本冲突，请核对原会话')
-            const existing=db.prepare('SELECT decision,outcome FROM result_decision WHERE ticket=? AND assignment=? AND version=?')
-              .get(t.id,last.id,resultVersion)
-            if(existing){
-              if(existing.outcome!==a.op)throw Error('该版本已有不同验收决定')
-              operations.push({ticket:t.id,priorDecision:existing.decision,state:'already_decided'})
+            const currentExecution = ticketExecution(db, t.id, last.id).primary
+            const proofVersion = a.external?.version
+            const resultVersion = hash([
+              last.id,
+              t.brief,
+              currentExecution?.id,
+              currentExecution?.turn,
+              currentExecution?.result,
+              a.external?.thread,
+              a.external?.turn,
+              proofVersion,
+            ])
+            if (currentExecution?.conflict) throw Error('结果版本冲突，请核对原会话')
+            const existing = db
+              .prepare('SELECT decision,outcome FROM result_decision WHERE ticket=? AND assignment=? AND version=?')
+              .get(t.id, last.id, resultVersion)
+            if (existing) {
+              if (existing.outcome !== a.op) throw Error('该版本已有不同验收决定')
+              operations.push({ ticket: t.id, priorDecision: existing.decision, state: 'already_decided' })
               continue
             }
-            if(t.ended)throw Error('stale ticket')
-            db.prepare('INSERT INTO result_decision VALUES(?,?,?,?,?,?,?)').run(t.id,last.id,resultVersion,decisionId,c.reason,a.op,at)
+            if (t.ended) throw Error('stale ticket')
+            db.prepare('INSERT INTO result_decision VALUES(?,?,?,?,?,?,?)').run(
+              t.id,
+              last.id,
+              resultVersion,
+              decisionId,
+              c.reason,
+              a.op,
+              at,
+            )
             // Worker judges the result. The host only checks the current delivery and authority.
             if (a.op === 'accept') {
               const receipt = currentExecution
@@ -2500,13 +2910,25 @@ export class MainInbox {
                 throw Error('missing current completed delivery')
               const proof = proofs.get(a)
               if (proof) {
-                const binding=db.prepare("SELECT value FROM codex_ticket_binding WHERE ticket=?").get(t.id)
-                const current=binding && JSON.parse(String(binding.value))
-                if(!current || current.current || current.threadId!==proof.originalThread || current.workspace!==t.codexTarget?.workspace || current.turnId!==proof.original)
+                const binding = db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(t.id)
+                const current = binding && JSON.parse(String(binding.value))
+                if (
+                  !current ||
+                  current.current ||
+                  current.threadId !== proof.originalThread ||
+                  current.workspace !== t.codexTarget?.workspace ||
+                  current.turnId !== proof.original
+                )
                   throw Error('operator result binding changed')
-                if(!db.prepare(`SELECT 1 FROM codex_ticket_binding b JOIN ticket t ON t.id=b.ticket
-                  WHERE t.matter=? AND b.ticket=? AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=? AND t.value->>'$.ended' IS NULL`)
-                  .get(mid,proof.evidenceTicket,current.workspace,proof.thread))throw Error('验证来源绑定已变化')
+                if (
+                  !db
+                    .prepare(
+                      `SELECT 1 FROM codex_ticket_binding b JOIN ticket t ON t.id=b.ticket
+                  WHERE t.matter=? AND b.ticket=? AND b.value->>'$.workspace'=? AND b.value->>'$.threadId'=? AND t.value->>'$.ended' IS NULL`,
+                    )
+                    .get(mid, proof.evidenceTicket, current.workspace, proof.thread)
+                )
+                  throw Error('验证来源绑定已变化')
                 if (receipt?.turn !== proof.original) throw Error('operator result binding changed')
                 db.prepare('INSERT INTO external_result VALUES(?,?,?,?,?,?,?)').run(
                   t.id,
@@ -2550,21 +2972,43 @@ export class MainInbox {
           }
         }
         // One full range may be attached to multiple owners in this transaction.
-        for(const event of routed){
-          if(this.remaining(event,inputs.get(event)?.text.length)?.length || this.dispositions(event).some(f=>f.outcome==='defer'))continue
-          if(!resolveRoute(db,event,c.reason))continue
-          if(!db.prepare('SELECT 1 FROM route_dispute WHERE event=? AND resolved IS NULL').get(event))
-            for(const table of ['assessment_input','change_event'])db.prepare("UPDATE "+table+" SET status='done' WHERE id=?").run(event)
+        for (const event of routed) {
+          if (
+            this.remaining(event, inputs.get(event)?.text.length)?.length ||
+            this.dispositions(event).some((f) => f.outcome === 'defer')
+          )
+            continue
+          if (!resolveRoute(db, event, c.reason)) continue
+          if (!db.prepare('SELECT 1 FROM route_dispute WHERE event=? AND resolved IS NULL').get(event))
+            for (const table of ['assessment_input', 'change_event'])
+              db.prepare('UPDATE ' + table + " SET status='done' WHERE id=?").run(event)
         }
         store.afterCommit(() => {
           if (this.active() && epoch === this.epoch) this.healthy = true
         })
         if (worker) {
           const handback = c.changes.find((a) => a.op === 'handback')
-          this.workers.finish(worker.session, worker.request, decisionId, handback?.fragment)
-          if(handback){
+          this.workers.committed(
+            worker.session,
+            worker.step,
+            decisionId,
+            c.changes,
+            before!,
+            this.workerFields(worker.mid),
+            Object.fromEntries(
+              c.changes.flatMap((a) =>
+                a.op === 'confirm' || a.op === 'handback'
+                  ? [[a.event, this.stamp(db.prepare('SELECT * FROM change_event WHERE id=?').get(a.event) as Row)]]
+                  : [],
+              ),
+            ),
+            this.revision(worker.mid),
+          )
+          if (handback) {
             recheckRoutes(db)
-            store.afterCommit(()=>{void this.source.publish?.().catch(e=>this.diagnostics.failures.push(String(e)))})
+            store.afterCommit(() => {
+              void this.source.publish?.().catch((e) => this.diagnostics.failures.push(String(e)))
+            })
           }
         } else {
           for (const event of refs) this.ledger.progress(event)
@@ -2578,7 +3022,7 @@ export class MainInbox {
         return save({
           revisions: Object.fromEntries([...ids].map((id) => [id, this.revision(id)])),
           state: 'applied',
-          execution: operations.length ? 'check_operation_receipts' : 'no_execution_started',
+          execution: operations.length ? (worker ? 'operations_recorded' : 'check_operation_receipts') : 'no_execution_started',
           decisionId,
           locals: Object.fromEntries(locals),
           operations,

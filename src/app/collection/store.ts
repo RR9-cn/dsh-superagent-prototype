@@ -1,3 +1,4 @@
+import { KV } from '../../kv.ts'
 import { correctDeletion } from './codex-correction.ts'
 import type { SQLInputValue } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
@@ -95,7 +96,9 @@ export class CollectionStore {
     })
   }
   private verifiedScopes = new Map<string, boolean>()
+  private readonly collectFrom: number | undefined
   constructor(readonly store: Store) {
+    this.collectFrom = store.get(KV.store.collectFrom)
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS collection_record (
         seq INTEGER PRIMARY KEY, source TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL,
@@ -144,7 +147,10 @@ export class CollectionStore {
       .get(source, account, id)
     return row && (scope === undefined || row.scope === scope) ? JSON.parse(String(row.value)) as CollectedRecord : undefined
   }
+  beforeStart(at: number) { return this.collectFrom !== undefined && at < this.collectFrom }
   put(source: CollectionSource, account: string, record: CollectedRecord, scope = '', recovered = false, now = Date.now()) {
+    // A reset starts a new journal even when upstream sources replay their history.
+    if (this.beforeStart(record.at)) return false
     const value = JSON.stringify(record)
     const last = this.store.db.prepare('SELECT value,scope FROM collection_record WHERE source=? AND account=? AND id=? ORDER BY seq DESC LIMIT 1')
       .get(source, account, record.id)

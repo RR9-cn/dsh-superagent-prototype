@@ -31,6 +31,8 @@ export interface NormalizedMessage extends Base {
   conversationId: string
   sender: { id?: string; name?: string; type: 'person' | 'bot' | 'agent' | 'unknown' }
   self: boolean | null
+  /** Current account display name for reasoning only, never a credential or message identifier. */
+  accountName?: string
   sentBy?: 'operator' | 'superagent' | 'tool'
   role?: 'user' | 'assistant'
   parts: Part[]

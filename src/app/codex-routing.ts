@@ -6,6 +6,31 @@ import type { CodexTurn } from './collection/codex-turns.ts'
 import { messageFacts } from './links.ts'
 
 type Location = { scope: string; workspace: string; thread: string; seq: number; at: number }
+
+// Run after receipt reconciliation and Worker routing. Only gate new automatic Main
+// deliveries, never a handback, retry, explicit backfill or the underlying evidence.
+export function filterIndependentCodex(db: DatabaseSync, scope: string, now: number) {
+  db.prepare(`UPDATE assessment_input AS i SET status='filtered',reason='Codex 仅跟进已关联会话'
+    WHERE i.source='codex' AND i.status='pending'
+      AND (i.historical=0 OR EXISTS (SELECT 1 FROM codex_observation WHERE input=i.id))
+      AND NOT EXISTS (SELECT 1 FROM change_event e WHERE e.id=i.id)
+      AND NOT EXISTS (
+        SELECT 1 FROM main_watch w WHERE w.scope=? AND w.state='active'
+          AND w.body->>'$.conversationRef'=topic_ref(i.source,i.scope,i.conversation)
+          AND (w.body->>'$.until' IS NULL OR julianday(w.body->>'$.until')>julianday(?)))
+      AND NOT EXISTS (
+        SELECT 1 FROM change_event e JOIN assessment_result r ON r.input=e.id AND r.effective=1
+        JOIN matter m ON m.id=r.value->>'$.target'
+        WHERE e.conversation=topic_ref(i.source,i.scope,i.conversation) AND e.status!='superseded'
+          AND coalesce(m.value->>'$.closed',0)=0 AND coalesce(m.value->>'$.dismissed',0)=0)
+      AND NOT EXISTS (
+        SELECT 1 FROM codex_observation o JOIN codex_ticket_binding b ON b.value->>'$.workspace'=o.workspace
+        JOIN ticket t ON t.id=b.ticket JOIN matter m ON m.id=t.matter
+        WHERE o.input=i.id AND b.value->>'$.threadId'=i.conversation
+          AND coalesce(m.value->>'$.closed',0)=0 AND coalesce(m.value->>'$.dismissed',0)=0)`)
+    .run(scope, new Date(now).toISOString())
+}
+
 export function subscription(db: DatabaseSync, p: Location) {
   const rows = db
     .prepare(

@@ -64,7 +64,7 @@ it('uses one message center, drills down by target across sources and opens corr
       message: { kind: 'message', ref: { source: 'codex', connection: 'local', id: 'source' }, seq: 1, self: true,
         occurredAt: at, observedAt: at, partial: false, conversationId: 'thread', sender: { type: 'person' },
         parts: [{ type: 'text', text: '手机只看主会话' }], deleted: null },
-      results: [{ worker:{id:'r',at:new Date(at).toISOString(),state:'已决定',reason:'等待复核材料',next:'明天检查',attempts:0,actions:['update']},id: 'r', batch: 'a', at, policy: 'test', effective: true, supersedes: undefined,
+      results: [{ worker:{id:'r',input:'新消息',entered:undefined,visible:undefined,decided:undefined,ticket:undefined,fragment:undefined,at:new Date(at).toISOString(),state:'已决定',reason:'等待复核材料',next:'明天检查',attempts:0,actions:['update']},id: 'r', batch: 'a', at, policy: 'test', effective: true, supersedes: undefined,
         fragment: { input: 'input', start: 0, end: 7, outcome: 'new', target: 'mobile', reason: '明确展示范围', references: [] } }],
     }],
   }

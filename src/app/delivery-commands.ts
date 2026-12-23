@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { family } from '../kv.ts'
 import { key, type Policy, type Ticket, type Trigger } from '../core/index.ts'
 import { evaluateScope, type Action, type Authorization } from '../core/scope.ts'
-import { queueDispatch, enqueueFact, executionCurrent } from '../core/matter-decisions.ts'
+import { queueDispatch, enqueueFact, executionCurrent, dispatchInputVersion } from '../core/matter-decisions.ts'
 import type { Matter } from './matter-memory.ts'
 import type { Store } from './store.ts'
 
@@ -92,7 +92,8 @@ export function scopeCurrent(store: Store, t: Ticket, a = t.mandate.authorizatio
       return !!store.db
         .prepare(
           `SELECT 1 FROM assessment_result r JOIN assessment_input i ON i.id=r.input
-      WHERE r.id=? AND r.effective AND r.value->>'$.target'=? AND i.version=? AND i.status!='superseded'`,
+      WHERE r.id=? AND r.effective AND r.value->>'$.target'=? AND i.version=? AND i.status!='superseded'
+      AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=r.id AND resolved IS NULL)`,
         )
         .get(f.id, m.id, f.version)
     })
@@ -288,6 +289,7 @@ export class DeliveryCommands {
       action.kind,
       JSON.stringify({
         plan,
+        inputVersion: dispatchInputVersion(db,claim),
         policy,
         deferred,
         revision,

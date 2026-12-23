@@ -26,11 +26,12 @@ root,dsh=sys.argv[1:]
 with socket.socket() as s:
     s.bind(('127.0.0.1',0))
     port=s.getsockname()[1]
-run=subprocess.run([dsh,'--profile','web','--no-open','--port',str(port)],cwd=root,
-    env=dict(HOME=root,WORKER_SMOKE='offline',DSH_HOME=root+'/.dsh',PATH=os.environ['PATH']),
+for probe in ["first","restart",""]:
+ run=subprocess.run([dsh,'--profile','web','--no-open','--port',str(port)],cwd=root,
+    env=dict(PROBE=probe,HOME=root,WORKER_SMOKE='offline',DSH_HOME=root+'/.dsh',PATH=os.environ['PATH']),
     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=45)
-for line in run.stdout.splitlines():
-    if 'token=' not in line: print(line)
-run.check_returncode()
-assert 'OFFLINE ' in run.stdout
+ for line in run.stdout.splitlines():
+     if 'token=' not in line: print(line)
+ run.check_returncode()
+ assert 'OFFLINE ' in run.stdout
 PY

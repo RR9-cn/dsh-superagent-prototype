@@ -24,6 +24,7 @@ export function repliedTo(
 export function messageFacts(m: NormalizedMessage) {
   return {
     addressed: m.addressed,
+    accountName: m.accountName,
     firstOperatorInput: m.firstOperatorInput,
     historical: m.historical,
     issues: m.issues,

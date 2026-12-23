@@ -1,4 +1,5 @@
-import { drive } from './worker-driver.ts'
+import {enqueueFact} from '../src/core/matter-decisions.ts'
+import { drive,modelInput } from './worker-driver.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -75,7 +76,7 @@ function fixture() {
   }
 }
 import { MainInbox } from '../src/app/main-inbox.ts'
-import type { DeliveryCommands } from '../src/app/delivery-commands.ts'
+import { dispatchScope, scopeCurrent, type DeliveryCommands } from '../src/app/delivery-commands.ts'
 async function setup() {
   const f = fixture(),
     source = new MessageAssessmentConsumer(f.store, f.collection, () => false, f.clock)
@@ -524,13 +525,16 @@ it('keeps a bound handback pending until Worker commits, without reopening work'
     guard()
     accepted()
     expect(f.store.db.prepare("SELECT handled FROM matter_event WHERE id='back'").get()?.handled).toBeNull()
-    const { expected, request, delta } = JSON.parse(notice)
+    modelInput(f.inbox,b,notice)
+    const {delta}=JSON.parse(notice)
     expect(delta[0]).toMatchObject({ kind: 'handback', reason: 'outside scope' })
     const tool = f.inbox.tools(b.session).find((t) => t.name === 'matter_commit')!
-    const command = { request, expected, changes: [], reason: 'reviewed', commandId: 'ack' }
-    const receipt = await tool.execute(command, new AbortController().signal)
+    const command = { changes: [{op:'update',progress:'reviewed'}], reason: 'reviewed' }
+    const receipt = await tool.execute(command, new AbortController().signal,'ack')
     expect(receipt).toMatchObject({ state: 'applied' })
-    expect(await tool.execute(command, new AbortController().signal)).toEqual(receipt)
+    expect(await tool.execute(command, new AbortController().signal,'ack')).toEqual(receipt)
+    expect(f.store.db.prepare("SELECT handled FROM matter_event WHERE id='back'").get()?.handled).toBeNull()
+    f.inbox.workers.end(b.session,'completed')
   }
   await f.source.tick()
   expect(f.store.db.prepare("SELECT handled FROM matter_event WHERE id='back'").get()?.handled).toBeTruthy()
@@ -654,13 +658,14 @@ it('retains worker identity across restart and controls which role can commit', 
       a()
       sessions.push(b.session)
       const ts = inbox.tools(b.session)
-      const { expected, request } = JSON.parse(n)
+      modelInput(inbox,b,n)
       const result = await ts
         .find((t) => t.name === 'matter_commit')!
         .execute(
-          { request, expected, reason: 'registered', commandId: request, changes: [] },
+          {reason:'registered',changes:[{op:'update',progress:'registered'}]},
           new AbortController().signal,
         )
+      inbox.workers.end(b.session,'completed')
       responses.push([ts.some((t) => t.name === 'route_commit'), result])
     }
   }
@@ -694,9 +699,9 @@ it('retains worker identity across restart and controls which role can commit', 
   expect(db.prepare('SELECT count(*) n FROM matter_event WHERE handled IS NULL').get()?.n).toBe(0)
 })
 
-async function routed(split: boolean | 'shared' = false) {
+async function routed(split: boolean | 'shared' = false, source: 'dingtalk' | 'codex' = 'dingtalk') {
   const f = await setup()
-  f.add('dingtalk', 'alpha beta')
+  f.add(source, 'alpha beta')
   await f.source.tick()
   const [e] = (await f.call('changes_list')).items
   f.inbox.recovery()
@@ -752,11 +757,11 @@ it('recovers the same Worker on restart and fences a successful commit from miss
     g()
     a()
     sessions.push(b.session)
-    const { expected, request } = JSON.parse(n)
+    modelInput(restored,b,n)
     const t = restored.tools(b.session).find((t) => t.name === 'matter_commit')!
     answers.push(
       await t.execute(
-        { expected, request, changes: [], commandId: 'one', reason: 'tracked' },
+        {changes:[{op:'update',progress:'tracked'}],reason:'tracked'},
         new AbortController().signal,
       ),
     )
@@ -766,7 +771,8 @@ it('recovers the same Worker on restart and fences a successful commit from miss
   await restored.drainWorkers()
   expect(sessions).toEqual([f.rows[0]!.session])
   expect(answers).toMatchObject([{ state: 'applied' }])
-  expect(f.db.prepare('SELECT * FROM worker_retry').all()).toHaveLength(0)
+  expect(f.db.prepare('SELECT event FROM worker_retry').all()).toEqual([{event:f.rows[0]!.id}])
+  expect(f.db.prepare("SELECT value->>'$.progress' progress FROM matter WHERE id=?").get(f.mid)?.progress).toBe('tracked')
 })
 it('rejects cross-matter reads, operation ids and updates even with valid foreign keys', async () => {
   const f = await routed(true)
@@ -778,19 +784,17 @@ it('rejects cross-matter reads, operation ids and updates even with valid foreig
         .tools(b.session)
         .find((t) => t.name === name)!
         .execute(args, new AbortController().signal)
-    const { expected, request, fragments } = JSON.parse(n)
+    modelInput(f.inbox,b,n)
+    const {fragments}=JSON.parse(n)
     answers.push([
       fragments[0].fragment,
       fragments[0].content,
       await call('fragment_read', { fragment: other.id }).catch((e) => String(e)),
       await call('operations_get', { id: 'unbound' }).catch((e) => String(e)),
       await call('matter_commit', {
-        request,
-        expected,
-        commandId: 'foreign',
         reason: 'test',
         changes: [{ op: 'close', matter: other.matter }],
-      }),
+      }).catch(e=>String(e)),
     ])
   }
   await f.inbox.drainWorkers()
@@ -799,7 +803,7 @@ it('rejects cross-matter reads, operation ids and updates even with valid foreig
     expect(content).toBe(f.rows.find((x) => x.id === fragment)!.matter === f.mid ? 'alpha ' : 'beta')
     expect(read).toContain('outside')
     expect(receipt).toContain('outside')
-    expect(commit).toMatchObject({ state: 'rejected', reason: expect.stringContaining('outside Worker') })
+    expect(commit).toContain('matter')
   }
   expect(f.db.prepare('SELECT * FROM matter_event WHERE handled IS NULL').all()).toHaveLength(2)
 })
@@ -807,18 +811,16 @@ it('returns a dispute once and requires Main to explain confirmation', async () 
   const f = await routed()
   const answers: any[] = []
   f.inbox.workers.send = async (b, n) => {
-    const { expected, request, fragments } = JSON.parse(n)
+    modelInput(f.inbox,b,n)
+    const {fragments}=JSON.parse(n)
     answers.push(
       await f.inbox
         .tools(b.session)
         .find((t) => t.name === 'matter_commit')!
         .execute(
           {
-            expected,
-            request,
-            commandId: 'dispute',
             reason: 'conflicting artifact',
-            changes: [{ op: 'handback', event: f.e.id, fragment: fragments[0].fragment, matter: b.matter }],
+            changes: [{ op: 'handback', event: f.e.id, fragment: fragments[0].fragment }],
           },
           new AbortController().signal,
         ),
@@ -957,6 +959,7 @@ it('reads an older authorized attachment on demand without expanding the first c
   db.prepare("INSERT INTO matter_event(id,matter,value,due) VALUES('timer',?,'{}',0)").run(mid)
   const observed: any[] = []
   f.inbox.workers.send = async (b, n) => {
+    modelInput(f.inbox,b,n)
     observed.push(JSON.parse(n).fragments)
     observed.push(
       await f.inbox
@@ -984,7 +987,7 @@ it('fences a replaced source version and tells each prior target once without tr
   }
   expect((await f.call('changes_list')).count).toBe(1)
 })
-it('rejects an expired Worker turn before it can consume the pending event', async () => {
+it('keeps a slow delivery valid without treating it as consumed', async () => {
   const f = await routed()
   let error = ''
   f.inbox.workers.send = async (_b, _n, g) => {
@@ -996,7 +999,7 @@ it('rejects an expired Worker turn before it can consume the pending event', asy
     }
   }
   await f.inbox.drainWorkers()
-  expect(error).toContain('expired')
+  expect(error).toBe('')
   expect(f.db.prepare('SELECT handled FROM matter_event').get()).toEqual({ handled: null })
 })
 it('wakes a newly eligible matter while another Worker is waiting on its transport', async () => {
@@ -1074,10 +1077,11 @@ it('retains paused candidates across restart, rejects revoked confirmation and f
   const restored=f.start()
   const results:any[]=[]
   restored.workers.send=async(b,n)=>{
-    const {request,expected,delta}=JSON.parse(n)
+    modelInput(restored,b,n)
+    const {delta}=JSON.parse(n)
     f.db.exec('DELETE FROM codex_ticket_binding')
     results.push(await restored.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
-      request,expected,commandId:'stale',reason:'continued',changes:[{op:'confirm',matter:f.mid,event:delta[0].event,fragment:delta[0].fragment}]},
+      reason:'continued',changes:[{op:'confirm',event:delta[0].event,fragment:delta[0].fragment}]},
       new AbortController().signal))
   }
   await f.source.tick()
@@ -1093,10 +1097,11 @@ it.each(['split','original-first','other-first','original-only'])('decides subsc
   const f=await subscribed()
   const results:any[]=[]
   f.inbox.workers.send=async(b,n)=>{
-    const {request,expected,delta}=JSON.parse(n)
+    modelInput(f.inbox,b,n)
+    const {delta}=JSON.parse(n)
     if(!delta[0]?.event)return
     results.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
-      request,expected,commandId:'return',reason:'mixed',changes:[{op:'handback',matter:f.mid,event:delta[0].event,fragment:delta[0].fragment}]},
+      reason:'mixed',changes:[{op:'handback',event:delta[0].event,fragment:delta[0].fragment}]},
       new AbortController().signal))
   }
   await f.addCodex('A-B')
@@ -1123,11 +1128,13 @@ it('keeps unread changes separate, trims stable cards and restores full context 
   for(let i=0;i<16;i++)enqueue(i)
   const notices:any[]=[],commits:any[]=[]
   f.inbox.workers.send=async(b,n)=>{
+    modelInput(f.inbox,b,n)
     const card=JSON.parse(n)
     notices.push(card)
     if(notices.length===1)enqueue(16)
     commits.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
-      request:b.request,expected:card.expected,commandId:b.request,changes:[],reason:'等待'},new AbortController().signal))
+      changes:[{op:'update',progress:'等待'}],reason:'等待'},new AbortController().signal))
+    f.inbox.workers.end(b.session,'completed')
   }
   await f.inbox.drainWorkers()
   expect(notices.map(n=>[n.incremental,n.delta.length,n.unread,n.fragments.length])).toEqual([[false,16,1,1],[true,2,0,0]])
@@ -1146,11 +1153,12 @@ it.each(['handback','confirmed'])('reconciles a late receipt after candidate %s 
   const {reconcileCopies}=await import('../src/app/codex-routing.ts')
   const decisions:any[]=[]
   f.inbox.workers.send=async(b,n)=>{
-    const {request,expected,delta}=JSON.parse(n)
+    modelInput(f.inbox,b,n)
+    const {delta}=JSON.parse(n)
     const candidate=delta.find((x:any)=>x.kind==='candidate')
     decisions.push(await f.inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
-      request,expected,commandId:'candidate',reason:'核对',changes:[{op:mode==='handback'?'handback':'confirm',
-        matter:f.mid,event:candidate.event,fragment:candidate.fragment}]},new AbortController().signal))
+      reason:'核对',changes:[{op:mode==='handback'?'handback':'confirm',
+        event:candidate.event,fragment:candidate.fragment}]},new AbortController().signal))
   }
   f.advance()
   const m=f.add('codex','collected','late','first')
@@ -1173,4 +1181,527 @@ it.each(['handback','confirmed'])('reconciles a late receipt after candidate %s 
     expect(f.db.prepare("SELECT id FROM matter_event WHERE value->>'$.kind'='conflict'").all()).toHaveLength(1)
     expect(executionVersion(f.db,f.mid,'first')).not.toBe(version)
   }
+})
+
+it('keeps independent Codex evidence out of Main while retaining DingTalk and subsequent opt-in', async () => {
+  const f = await setup()
+  f.store.set(KV.subscription.codexLinkedOnly, true)
+  const message = f.add('codex', 'independent', 'independent')
+  await f.source.tick()
+  expect(f.wake).not.toHaveBeenCalled()
+  expect((await f.source.view('codex')).items[0]).toMatchObject({ status: 'filtered', text: 'independent' })
+  expect(f.store.db.prepare('SELECT count(*) n FROM change_event').get()?.n).toBe(0)
+  f.add('dingtalk', 'other source')
+  await f.source.tick()
+  expect((await f.call('changes_list')).count).toBe(1)
+  f.store.set(KV.subscription.codexLinkedOnly, false)
+  f.add('codex', 'new input')
+  await f.source.tick()
+  expect((await f.call('changes_list')).count).toBe(2)
+  expect(f.store.db.prepare('SELECT status FROM assessment_input WHERE seq=?').get(message.seq)?.status).toBe('filtered')
+})
+
+it('preserves Worker delivery and bound sessions without receipts in linked-only mode', async () => {
+  const f = await subscribed()
+  f.store.set(KV.subscription.codexLinkedOnly, true)
+  expect((await f.addCodex('attached')).status).toBe('worker')
+  f.db.exec('UPDATE matter_dispatch SET receipt=NULL')
+  expect((await f.addCodex('legacy')).status).toBe('pending')
+  const other = f.add('codex', 'unrelated', 'other')
+  other.workspace = f.root + '/other'
+  await f.source.tick()
+  expect(f.db.prepare("SELECT status FROM assessment_input WHERE ref='other'").get()?.status).toBe('filtered')
+})
+
+it('keeps direct Codex follow-up for an active matter only', async () => {
+  const f = await routed(false, 'codex')
+  f.store.set(KV.subscription.codexLinkedOnly, true)
+  f.add('codex', 'follow', 'continued')
+  await f.source.tick()
+  expect(f.db.prepare("SELECT status FROM assessment_input WHERE ref='continued'").get()?.status).toBe('pending')
+  f.db.exec("UPDATE matter SET value=json_set(value,'$.closed',1)")
+  f.add('codex', 'new', 'later')
+  await f.source.tick()
+  expect(f.db.prepare("SELECT status FROM assessment_input WHERE ref='later'").get()?.status).toBe('filtered')
+})
+
+it('shows only the current matter Worker and waits for delivery after rotation', async () => {
+  const { workDetail } = await import('../src/app/views/works.ts')
+  const f = await routed(true)
+  const host = { store: f.store } as Parameters<typeof workDetail>[0]
+  const read = (id: string) => workDetail(host, id)?.aggregate?.worker
+  const first = read(f.mid)!
+  expect(first).toEqual({ sessionId: f.rows.find(r => r.matter === f.mid)?.session, delivered: false })
+  f.db.prepare('INSERT INTO worker_delivery(request,matter,session,generation,accepted) VALUES(?,?,?,1,123)').run('sent', f.mid, first.sessionId)
+  expect(read(f.mid)?.delivered).toBe(true)
+  const other = String(f.rows.find(r => r.matter !== f.mid)?.matter)
+  expect(read(other)?.sessionId).not.toBe(first.sessionId)
+  expect(read(other)?.delivered).toBe(false)
+  f.inbox.workers.rotate(f.mid)
+  expect(read(f.mid)?.sessionId).not.toBe(first.sessionId)
+  expect(read(f.mid)?.delivered).toBe(false)
+})
+
+it('retires only the old defer timer when a retried fragment is assigned', async () => {
+  const f = await setup()
+  f.add('dingtalk', 'clarified scope')
+  await f.source.tick()
+  const { events: [e], policy } = JSON.parse(f.wake.mock.calls[0]![0])
+  const expected = { policy, events: { [e.id]: e.version } }
+  const until = new Date(Date.now() + 3600000).toISOString()
+  const wait = await f.call('route_commit', { commandId: 'wait-for-context', expected, reason: 'context',
+    changes: [{ op: 'defer', event: e.id, missing: 'target', until }] })
+  expect(wait.state, wait.reason).toBe('applied')
+  expect(await f.source.retry(e.id)).toBe(true)
+  expected.events[e.id] = (await f.call('changes_list')).items[0].version
+  const route = await f.call('route_commit', { commandId: 'target-found', expected, reason: 'confirmed scope',
+    changes: [{ op: 'create', local: 'a', title: 'scope' }, { op: 'attach', matter: 'a', event: e.id }] })
+  expect(route.state, route.reason).toBe('applied')
+  expect(f.store.db.prepare("SELECT state FROM main_watch WHERE body->>'$.event'=?").get(e.id)?.state).toBe('cancelled')
+  expect(f.store.db.prepare('SELECT count(*) n FROM matter_event').get()?.n).toBe(1)
+})
+
+function capture(f:Awaited<ReturnType<typeof routed>>, inbox=f.inbox) {
+  const sent:{session:string;request:string;native:string;notice:string}[]=[]
+  inbox.workers.send=async (b,notice,guard,accepted)=>{
+    guard()
+    accepted()
+    const {native}=f.db.prepare('SELECT native FROM worker_delivery WHERE request=?').get(b.request)!
+    sent.push({session:b.session,request:b.request,native:String(native),notice})
+  }
+  const model=(count=sent.length,reads:string[]=[])=>inbox.workers.model(sent[0]!.session,
+    new Map(sent.slice(0,count).map(r=>[r.native,r.notice])),new Set(reads))
+  const tool=(name:string,args:object,call=crypto.randomUUID() as string)=>inbox.tools(sent[0]!.session).find(t=>t.name===name)!
+    .execute(args,new AbortController().signal,call) as Promise<any>
+  const commit=(changes:object[],call?:string)=>tool('matter_commit',{reason:'checked',changes},call)
+  const pending=()=>f.db.prepare('SELECT id FROM matter_event WHERE handled IS NULL ORDER BY rowid').all().map(r=>r.id)
+  return {sent,model,tool,commit,pending}
+}
+
+it('limits active matters to three through idle while steering the oldest and rolling back unsent inserts',async()=>{
+  const f=await routed()
+  const {sent}=capture(f)
+  for(const id of ['b','c','d']){
+    f.db.prepare('INSERT INTO matter(key,value) SELECT ?,json_set(value,\'$.id\',?) FROM matter WHERE id=?').run('matter:'+id,id,f.mid)
+    enqueueFact(f.db,id,id,{kind:'timer'},0)
+  }
+  await f.inbox.drainWorkers()
+  expect(sent).toHaveLength(3)
+  expect(()=>f.store.atomic(()=>{
+    enqueueFact(f.db,f.mid,'rollback',{kind:'timer'},0)
+    throw Error('abort')
+  })).toThrow()
+  enqueueFact(f.db,f.mid,'new',{kind:'timer'},0)
+  await f.inbox.drainWorkers()
+  expect(sent).toHaveLength(4)
+  expect(sent[3]!.session).toBe(sent[0]!.session)
+  expect(JSON.parse(sent[3]!.notice).delta.map((e:any)=>e.id)).toEqual(['new'])
+  const second=sent[1]!
+  f.inbox.workers.model(second.session,new Map([[second.native,second.notice]]))
+  f.inbox.workers.end(second.session,'error')
+  f.inbox.workers.idle(second.session)
+  await f.inbox.drainWorkers()
+  expect(sent).toHaveLength(5)
+  expect(JSON.parse(sent[4]!.notice).delta[0].id).toBe('d')
+})
+
+it('allows a second write and historical reads without a pending delivery', async () => {
+  const f = await routed()
+  const c = capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  expect(await c.commit([{ op: 'update', progress: 'reviewed' }])).toMatchObject({ state: 'applied' })
+  c.model()
+  expect(await c.tool('targets_list', {})).toHaveProperty('items')
+  expect(await c.tool('targets_inspect', { targetRef: 'absent' })).toEqual({ unavailable: true })
+  expect(await c.commit([{ op: 'update', progress: 'second' }])).toMatchObject({state:'applied'})
+  expect(c.pending()).toHaveLength(1)
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect((await c.tool('fragment_read',{fragment:f.rows[0]!.id})).text).toBe('alpha beta')
+  await c.tool('matter_read',{},'restore')
+  c.model(0,['restore'])
+  expect(await c.commit([{op:'update',progress:'third'}])).toMatchObject({state:'applied'})
+  expect(c.pending()).toEqual([])
+  const read = f.inbox.tools(c.sent[0]!.session).find(t => t.name === 'targets_list')!
+  f.inbox.workers.rotate(f.mid)
+  await expect(read.execute({}, new AbortController().signal)).rejects.toThrow()
+})
+
+it('consumes 5+2 only as actually visible across compaction and scopes call retries to arguments',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  for(let i=1;i<5;i++)enqueueFact(f.db,f.mid,String(i),{kind:'timer'},0)
+  await f.inbox.drainWorkers()
+  c.model()
+  const session=c.sent[0]!.session
+  for(let i=5;i<7;i++)enqueueFact(f.db,f.mid,String(i),{kind:'timer'},0)
+  await f.inbox.drainWorkers()
+  expect(c.sent.map(r=>JSON.parse(r.notice).delta.length)).toEqual([5,2])
+  expect(c.sent.map(r=>JSON.parse(r.notice).candidates)).toEqual([[],[]])
+  expect(c.sent[1]!.session).toBe(session)
+  f.inbox.workers.entered(session,c.sent[1]!.native)
+  expect(c.pending()).toHaveLength(7)
+  expect((await c.tool('matter_read',{})).delta).toHaveLength(5)
+  c.model(0)
+  const changes=[{op:'update',progress:'first'}]
+  const result=await c.commit(changes,'same')
+  expect(result).toMatchObject({state:'applied'})
+  expect(await c.commit(changes,'same')).toEqual(result)
+  expect(c.pending()).toHaveLength(7)
+  f.inbox.workers.end(session,'completed')
+  expect(c.pending()).toEqual(['5','6'])
+  c.model()
+  f.inbox.workers.end(session,'completed')
+  await f.inbox.drainWorkers()
+  expect(c.pending()).toEqual([])
+  expect(c.sent).toHaveLength(2)
+  expect(f.db.prepare("SELECT count(*) n FROM command_receipt WHERE proposal->>'$.reason'='checked'").get()?.n).toBe(1)
+  expect(f.store.tickets.list()).toEqual([])
+})
+
+it('keeps own versions through late steering and ignores failed optional lookups',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {session}=c.sent[0]!
+  enqueueFact(f.db,f.mid,'appended',{kind:'timer'},0)
+  await f.inbox.drainWorkers()
+  expect(await c.commit([{op:'update',progress:'first'}])).toMatchObject({state:'applied'})
+  c.model()
+  expect(await c.commit([{op:'update',progress:'second'}])).toMatchObject({state:'applied'})
+  f.inbox.observeWorker(session,{type:'tool/call',data:{name:'targets_inspect',callId:'optional'}} as any)
+  f.inbox.observeWorker(session,{type:'tool/result',data:{message:{isError:true,toolCallId:'optional'}}} as any)
+  c.model(0)
+  f.inbox.workers.end(session,'completed')
+  expect(c.pending()).toEqual([])
+})
+
+it('never acknowledges replacement content under a previously issued request',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  f.db.prepare("UPDATE matter_event SET value=json_set(value,'$.version','replacement') WHERE id=?").run(f.rows[0]!.id!)
+  c.model()
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect(c.pending()).toEqual([f.rows[0]!.id])
+})
+
+it('keeps update → watch independent of an unrelated edit and never advances that edit implicitly',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  await c.tool('matter_read',{},'old')
+  f.db.prepare("UPDATE matter SET value=json_set(value,'$.owner','another') WHERE id=?").run(f.mid)
+  expect(await c.commit([{op:'update',progress:'started'}])).toMatchObject({state:'applied'})
+  c.model(0,['old'])
+  const watch=[{op:'watch',until:new Date(f.clock()+60000).toISOString(),related:[f.e.id]}]
+  const applied=await c.commit(watch,'watch')
+  expect(applied).toMatchObject({state:'applied'})
+  expect(await c.commit(watch,'watch')).toEqual(applied)
+  expect(f.db.prepare('SELECT id FROM main_watch').all()).toHaveLength(1)
+  expect(await c.commit([{op:'update',progress:'waiting'}])).toMatchObject({state:'applied'})
+  expect(await c.commit([{op:'update',owner:'mine'}])).toMatchObject({state:'rejected',reason:expect.stringContaining('another')})
+  expect(await c.commit([{op:'update',next:'later'}])).toMatchObject({state:'applied'})
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect(c.pending()).toEqual([f.rows[0]!.id])
+})
+
+it('allows a ticket check past unseen assistant evidence but blocks user corrections and closure',async()=>{
+  const f=await subscribed()
+  enqueueFact(f.db,f.mid,'ordinary',{kind:'timer'},0)
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  f.advance()
+  const m=f.add('codex','additional evidence','copy','other-turn')
+  Object.assign(m,{workspace:f.root,role:'assistant',self:false})
+  await f.source.tick()
+  expect(c.sent).toHaveLength(2)
+  const accept=[{op:'accept',ticket:'first',assignment:'wrong'}]
+  expect(await c.commit(accept)).toMatchObject({state:'rejected',reason:expect.stringContaining('stale ticket')})
+  expect(await c.commit([{op:'close'}])).toMatchObject({state:'rejected',reason:expect.stringContaining('新输入')})
+  await f.addCodex('please stop')
+  expect(await c.commit(accept)).toMatchObject({state:'rejected',reason:expect.stringContaining('新输入')})
+  expect(await c.commit([{op:'update',progress:'reviewing'}])).toMatchObject({state:'applied'})
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect(c.pending()).toHaveLength(3)
+})
+
+it('carries refreshed field versions only with the actual read result and rejects a second concurrent edit',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const set=(value:string)=>f.db.prepare("UPDATE matter SET value=json_set(value,'$.progress',?) WHERE id=?").run(value,f.mid)
+  const changes=[{op:'update',progress:'reviewed'}]
+  set('elsewhere')
+  expect(await c.commit(changes)).toMatchObject({state:'rejected',reason:expect.stringContaining('elsewhere')})
+  await c.tool('matter_read',{},'read')
+  c.model()
+  expect(await c.commit(changes)).toMatchObject({state:'rejected'})
+  c.model(1,['read'])
+  set('later')
+  expect(await c.commit(changes)).toMatchObject({state:'rejected',reason:expect.stringContaining('later')})
+  await c.tool('matter_read',{},'again')
+  c.model(1,['read','again'])
+  expect(await c.commit(changes)).toMatchObject({state:'applied'})
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect(c.pending()).toEqual([])
+})
+
+it('binds an older fragment only after the next model step sees its tool result',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {session}=c.sent[0]!
+  f.inbox.workers.end(session,'completed')
+  enqueueFact(f.db,f.mid,'later',{kind:'timer'},0)
+  await f.inbox.drainWorkers()
+  c.model()
+  const changes=[{op:'note',type:'fact',event:f.e.id,text:'older evidence'}]
+  await c.tool('fragment_read',{fragment:f.rows[0]!.id},'fragment')
+  c.model()
+  expect(await c.commit(changes)).toMatchObject({state:'rejected'})
+  c.model(2,['fragment'])
+  expect(await c.commit(changes)).toMatchObject({state:'applied'})
+})
+
+it('links ordinary input to the update when the same commit confirms a candidate',async()=>{
+  const f=await subscribed()
+  await f.addCodex('additional evidence')
+  enqueueFact(f.db,f.mid,'ordinary',{kind:'timer'},0)
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {candidates}=JSON.parse(c.sent[0]!.notice)
+  const result=await c.commit([{op:'confirm',...candidates[0]},{op:'update',progress:'checked both inputs'}])
+  expect(result.state).toBe('applied')
+  expect(c.pending()).toEqual(['ordinary'])
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  expect(f.db.prepare("SELECT handled FROM matter_event WHERE id='ordinary'").get()?.handled).toBe(result.decisionId)
+})
+
+it('preserves ordinary no-op consumption with a candidate handback in the same delivery',async()=>{
+  const f=await subscribed()
+  await f.addCodex('different goal')
+  enqueueFact(f.db,f.mid,'ordinary',{kind:'timer'},0)
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {candidates}=JSON.parse(c.sent[0]!.notice)
+  expect(candidates).toHaveLength(1)
+  expect(await c.commit([{op:'handback',...candidates[0]}])).toMatchObject({state:'applied'})
+  expect(c.pending()).toEqual(['ordinary'])
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  await f.inbox.drainWorkers()
+  expect(c.pending()).toEqual([])
+  expect(c.sent).toHaveLength(1)
+  expect(f.db.prepare('SELECT event FROM route_dispute').get()?.event).toBe(candidates[0].event)
+})
+
+it.each(['error','aborted','tool','candidate','unproven'])('keeps unresolved input after %s',async failure=>{
+  const f=await routed()
+  if(failure==='candidate')enqueueFact(f.db,f.mid,'outside',{kind:'timer'},0)
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  const {session,native}=c.sent[0]!
+  f.inbox.workers.entered(session,native)
+  if(failure!=='unproven')c.model()
+  if(failure==='tool')f.inbox.workers.failed(session,'error')
+  if(failure==='candidate')expect(await c.commit([{op:'confirm',fragment:f.rows[0]!.id,event:f.e.id}])).toMatchObject({state:'rejected'})
+  f.inbox.workers.end(session,['error','aborted'].includes(failure)?failure:'completed')
+  expect(c.pending()).toContain(f.rows[0]!.id)
+})
+
+it('reconciles an interrupted delivery before resending, and only resumes history without a receipt',async()=>{
+  const f=await routed()
+  const first=capture(f)
+  await f.inbox.drainWorkers()
+  const original=first.sent[0]!
+  const restored=f.start()
+  await f.source.tick()
+  const c=capture(f,restored)
+  await restored.drainWorkers()
+  expect(c.sent).toEqual([original])
+  const again=f.start()
+  await f.source.tick()
+  const recovery=capture(f,again)
+  const send=again.workers.send!
+  again.workers.send=async(b,...args)=>b.prior?'resume':send(b,...args)
+  await again.drainWorkers()
+  expect(recovery.sent).toHaveLength(1)
+  expect(recovery.sent[0]!.request).not.toBe(original.request)
+  expect(JSON.parse(recovery.sent[0]!.notice).recovery.receipts).toEqual([])
+  recovery.model()
+  again.workers.rotate(f.mid)
+  again.observeWorker(original.session,{type:'turn/end',data:{reason:{kind:'completed'}}} as any)
+  expect(recovery.pending()).toEqual([f.rows[0]!.id])
+})
+
+it('restores the delivered projection without exposing an unseen supplement or lifting its version',async()=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const revision=Number(f.db.prepare('SELECT max(revision) rev FROM matter_change WHERE matter=?').get(f.mid)?.rev)
+  expect(new MatterMemory(f.store).change(f.mid,revision,'supplement','later material','fact')).toBe(true)
+  enqueueFact(f.db,f.mid,'later',{operatorAction:'supplement',internal:'later material'},0)
+  await f.inbox.drainWorkers()
+  expect(JSON.stringify(await c.tool('matter_read',{},'before'))).not.toContain('later material')
+  expect(await c.commit([{op:'close'}])).toMatchObject({state:'rejected',reason:expect.stringContaining('新输入')})
+  c.model(2,['before'])
+  expect(JSON.stringify(await c.tool('matter_read',{},'after'))).toContain('later material')
+  expect(await c.commit([{op:'update',progress:'checked'}])).toMatchObject({state:'applied'})
+})
+
+it('retries only the undecided candidate after an ordinary no-op and does not confirm ordinary inputs',async()=>{
+  const f=await subscribed()
+  await f.addCodex('new candidate')
+  enqueueFact(f.db,f.mid,'ordinary',{kind:'timer'},0)
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {session,notice}=c.sent[0]!
+  const [{fragment}]=JSON.parse(notice).candidates
+  f.inbox.workers.end(session,'completed')
+  expect(c.pending()).toEqual([fragment])
+  expect(f.db.prepare('SELECT event FROM worker_retry').all()).toEqual([{event:fragment}])
+  f.advance()
+  f.advance()
+  await f.inbox.drainWorkers()
+  expect(JSON.parse(c.sent[1]!.notice).delta.map((e:any)=>e.id)).toEqual([fragment])
+  expect(f.store.tickets.list()).toHaveLength(1)
+})
+
+it.each(['MALFORMED_RESPONSE','UNKNOWN'])('retries %s without leaking arguments or completing a failed call',async code=>{
+  const f=await routed()
+  const c=capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const {session}=c.sent[0]!
+  f.inbox.observeWorker(session,{type:'turn/end',data:{turn:1,reason:{kind:'error',error:{code,message:'sensitive MALFORMED_RESPONSE arguments'}}}} as any)
+  expect(c.pending()).toHaveLength(1)
+  f.advance()
+  f.advance()
+  await f.inbox.drainWorkers()
+  const retry=JSON.parse(c.sent[1]!.notice)
+  expect(!!retry.formatHint).toBe(code==='MALFORMED_RESPONSE')
+  expect(JSON.stringify(retry)).not.toContain('sensitive')
+  expect(JSON.stringify(f.db.prepare('SELECT error FROM worker_retry').all())).not.toContain('sensitive')
+  expect(c.pending()).toHaveLength(1)
+  expect(f.db.prepare('SELECT id FROM matter_dispatch').all()).toEqual([])
+  c.model()
+  f.inbox.workers.end(session,'completed')
+  expect(c.pending()).toEqual([])
+})
+
+it('keeps the original objective behind short replies and prioritizes the quoted owner beyond recent links', async () => {
+  const f = await setup()
+  const next = async (text: string, reply?: string) => {
+    const m = f.add('dingtalk', text)
+    if (reply) m.replyTo = { ...m.ref, id: reply }
+    await f.source.tick()
+    return JSON.parse(f.wake.mock.calls.at(-1)![0]).events[0]
+  }
+  const decide = async (e: any, title?: string) => {
+    const result = await f.call('route_commit', {
+      commandId: e.id, reason: 'fixture', expected: { policy: 'policy', events: { [e.id]: e.version } },
+      changes: title ? [{ op: 'create', local: 'a', title }, { op: 'attach', event: e.id, matter: 'a' }]
+        : [{ op: 'ignore', event: e.id }],
+    })
+    expect(result.state).toBe('applied')
+    return result.locals.a
+  }
+  const original = '青竹门店的员工名额调至五十个，以后台上限为准'
+  const quota = await decide(await next(original), '提高员工名额')
+  for (const text of ['收到', '好的']) await decide(await next(text))
+  const independent = await next('请停用离职人员的子账号，确认不能登录')
+  expect(independent).toMatchObject({ matches: [], matter: null, links: [{ matter: quota, origin: original }] })
+  expect(independent.context.map((x: any) => x.preview)).toEqual(['好的', '收到'])
+  expect(independent.replyTo).toBeUndefined()
+  const disable = await decide(independent, '停用子账号')
+  for (let i = 0; i < 5; i++) await decide(await next('其他工作' + i), '其他工作' + i)
+  const reminder = await next('@同事 这件事怎么样了？', '4')
+  expect(reminder.context[0]).toMatchObject({ quoted: true, id: independent.id, owners: [{ matter: disable }] })
+  expect(reminder.links[0]).toMatchObject({ matter: disable, origin: independent.text })
+  const { window } = await f.call('matters_search', { event: reminder.id })
+  expect(window.context).toEqual(reminder.context)
+  expect(window.links[0].matter).toBe(disable)
+})
+
+it('returns a forced wrong ordinary attachment to Main, retains siblings and settles exactly once', async () => {
+  const f = await subscribed()
+  const text = '甲区季报按新表头验收。乙区的导出故障请另查。'
+  const split = text.indexOf('乙')
+  f.add('dingtalk', text)
+  await f.source.tick()
+  const [e] = (await f.call('changes_list')).items
+  const expected = (event: any) => ({
+    policy: 'policy', events: { [event.id]: event.version }, matters: { [f.mid]: f.inbox['revision'](f.mid) },
+  })
+  const initial = await f.call('route_commit', {
+    commandId: 'wrong', reason: '同类工作', expected: expected(e),
+    changes: [{ op: 'attach', matter: f.mid, event: e.id, end: split },
+      { op: 'attach', matter: f.mid, event: e.id, start: split }],
+  })
+  expect(initial.state).toBe('applied')
+  const c = capture(f)
+  await f.inbox.drainWorkers()
+  c.model()
+  const card = JSON.parse(c.sent[0]!.notice)
+  expect(card.candidates).toEqual([])
+  const [valid, wrong] = card.delta
+  expect(wrong.kind).toBe('attach')
+  f.bind(f.mid, 'queued')
+  f.db.prepare("UPDATE matter_decision SET value=json_set(value,'$.plan',json(?)) WHERE id='queued'")
+    .run(JSON.stringify({ evidence: [wrong.fragment] }))
+  f.db.exec("UPDATE matter_dispatch SET state='queued',kind='supply' WHERE id='queued'")
+  const scope = dispatchScope(f.store, f.root, f.mid)
+  const current = (part: typeof wrong) => scopeCurrent(f.store, f.store.tickets.get('queued')!, {
+    ...scope.request, ...scope.result, matter: f.mid,
+    facts: [{ id: part.id, version: part.version, event: e.id, text: text.slice(part.start, part.end) }],
+  })
+  expect(current(wrong)).toBe(true)
+  const reason = '乙区故障恢复可独立验收'
+  const proposal = { reason, changes: [{ op: 'handback', event: e.id, fragment: wrong.fragment }] }
+  const result = await c.tool('matter_commit', proposal, 'dispute')
+  expect(result).toMatchObject({ state: 'applied' })
+  expect(await c.tool('matter_commit', proposal, 'dispute')).toEqual(result)
+  expect(c.pending()).toEqual([valid.id])
+  expect(current(wrong)).toBe(false)
+  expect(current(valid)).toBe(true)
+  expect(f.db.prepare("SELECT state FROM matter_dispatch WHERE id='queued'").get()?.state).toBe('held')
+  c.model()
+  await expect(c.tool('fragment_read', { fragment: wrong.fragment })).rejects.toThrow('outside')
+  const restored = await c.tool('matter_read', {}, 'restore')
+  expect(restored.fragments.map((x: any) => x.fragment)).not.toContain(wrong.fragment)
+  c.model(1, ['restore'])
+  expect(await c.commit([{ op: 'update', progress: '甲区验收标准已变更' }])).toMatchObject({ state: 'applied' })
+  f.inbox.workers.end(c.sent[0]!.session,'completed')
+  const [pending] = (await f.call('changes_list')).items
+  const { window } = await f.call('matters_search', { event: e.id })
+  expect(window).toMatchObject({ text, disputes: [{ reason, fragment: wrong.id, matter: f.mid }] })
+  expect(window.links[0].revision).toBe(expected(pending).matters[f.mid])
+  f.inbox.workers.send = undefined
+  const command = {
+    commandId: 'move', reason, expected: expected(pending),
+    changes: [{ op: 'create', title: '乙区导出故障', local: 'b' },
+      { op: 'correct', event: e.id, start: split, supersedes: wrong.id, matter: 'b' }],
+  }
+  const moved = await f.call('route_commit', command)
+  expect(moved).toMatchObject({ state: 'applied' })
+  expect(await f.call('route_commit', command)).toEqual(moved)
+  expect(current(wrong)).toBe(false)
+  expect(current(valid)).toBe(true)
+  expect((await f.call('changes_list')).count).toBe(0)
+  expect(f.db.prepare('SELECT resolved FROM route_dispute').all()).toEqual([{ resolved: reason }])
+  expect(f.db.prepare("SELECT value->>'$.kind' kind FROM matter_event WHERE handled IS NULL ORDER BY rowid").all())
+    .toEqual([{ kind: 'correction' }, { kind: 'correct' }])
+  const matters = new MatterMemory(f.store).list()
+  expect(matters.find(m => m.id === f.mid)?.sources.map(s => s.content)).toEqual(['alpha ', text.slice(0, split)])
+  expect(matters.find(m => m.id === moved.locals.b)?.sources.map(s => s.content)).toEqual([text.slice(split)])
+  expect((await f.addCodex('原会话继续')).status).toBe('worker')
 })

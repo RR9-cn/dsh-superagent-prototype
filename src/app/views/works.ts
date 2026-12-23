@@ -1,5 +1,5 @@
 import {directExecution,ticketExecution} from '../../core/matter-decisions.ts'
-import {workerHistory} from '../worker-inbox.ts'
+import {currentWorker, workerHistory} from '../worker-inbox.ts'
 /**
  * Work views: every Ticket and every matter not started as a Ticket in one list, grouped by whom it waits on, and one piece
  * of work's course: the DingTalk messages that belong to it with what DSH did with each, its follow-up judgments, its step,
@@ -306,7 +306,10 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
   }
   const main=primaryTickets(store,children.filter(t=>!t.ended))[0]
   return { ...(ticket?.matterId?{parent:ticket.matterId}:{}), ...(aggregate ? { aggregate: { version:matterProtocol, id:aggregate.id, title:aggregate.title, sources:[...linked.values()],
-    execution:executionTimeline(store,aggregate,children),workers:workerHistory(store,aggregate.id),primary:main?.id,mine:operatorWorking(store,main),
+    execution:executionTimeline(store,aggregate,children),worker:currentWorker(store,aggregate.id),workers:workerHistory(store,aggregate.id).map(w=>{
+      const source=aggregate.sources.find(s=>s.evidence===(w.fragment??w.id))
+      return {...w,...(source?.content && w.state!=='已失效'?{excerpt:preview(safeBody(source.content),160)}:{})}
+    }),primary:main?.id,mine:operatorWorking(store,main),
     revision:Number(store.db.prepare('SELECT max(revision) AS rev FROM matter_change WHERE matter=?').get(owner!)?.rev),
     progress:aggregate.progress, ...(!main && !aggregate.closed && aggregate.tracking==='record' ? { recordOnly: true } : {}), next:nextForMatter(store,aggregate,main),paused:!!aggregate.paused,closed:!!aggregate.closed,
     entries:(aggregate.entries??[]).map(e=>({id:e.id,type:e.type,...{latest:e.versions[0]}})),

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { key } from '../../core/index.ts'
 import { readPilotJson, type PilotCommand } from '../../infra/pilot-cli.ts'
 import type { DingTalkCli } from '../../sources/dingtalk-listener.ts'
+import { connectionId, normalize, type NormalizedMessage } from './normalize.ts'
 import { CollectionPermissionError } from './jenkins.ts'
 import { minute, type CollectedRecord, type CollectionStore } from './store.ts'
 
@@ -9,6 +10,10 @@ const id = z.string().regex(/^[\w:@.+=/-]{1,160}$/)
 const maxBody = 128_000
 const object = z.record(z.string(), z.unknown())
 const identity = z.object({ corp_id: id, user_id: id })
+// The event profile uses a corporate user ID. Chat authors use openDingTalkId.
+const selfProfile = z.object({ success: z.literal(true), result: z.array(z.object({
+  orgEmployeeModel: z.object({ corpId: id, userId: id, openDingTalkId: id, orgUserName: z.string().optional() }),
+})) })
 const batch = z.object({ success: z.literal(true), paging: z.object({ hasMore: z.boolean(), truncated: z.boolean() }),
   result: z.object({ conversationMessagesList: z.array(z.object({ openConversationId: id, singleChat: z.boolean(),
     messages: z.array(z.unknown()) })) }) })
@@ -47,110 +52,64 @@ export function sharedDingTalkHistory(command: PilotCommand): PilotCommand {
 export class DingTalkCollection {
   readonly account: string
   private verifiedAt = -Infinity
-  private ownSender?: string
-  private identityReconciled = false
+  private current?: { sender: string; name?: string }
   constructor(private journal: CollectionStore, private config: DingTalkCli, private command: PilotCommand,
     private signal: AbortSignal, private allowed: () => boolean, private conversation?: string) {
     this.account = key(config.profile, conversation ?? '*')
   }
   enabled() { return this.allowed() }
   permitsConversation(group: string) { return this.enabled() && (!this.conversation || this.conversation === group) }
-  private async read(args: string[]) {
+  private async read(args: string[], timeoutMs?: number) {
     this.signal.throwIfAborted()
     if (!this.enabled()) throw new Error('DingTalk collection is disabled')
     const output = await this.command(this.config.cli, [...args, '--profile', this.config.profile, '--format', 'json'],
-      { signal: this.signal })
+      { signal: this.signal, timeoutMs })
     this.signal.throwIfAborted()
     if (!this.enabled()) throw new Error('DingTalk collection is disabled')
     return readPilotJson(output, 'DWS collection')
   }
   async check() {
     this.verifiedAt = -Infinity
+    this.current = undefined
     const response = object.safeParse(await this.read(['event', 'status', '--event', 'user_im_message_receive_at'])).data
     const who = identity.safeParse(response?.identity).data
     if (!who || `${who.corp_id}:${who.user_id}` !== this.config.profile) throw new CollectionPermissionError('DWS collection profile could not be verified')
-    const ownSender = this.resolveOwnSender()
-    if (!this.identityReconciled || ownSender !== this.ownSender) {
-      this.reconcileIdentity(ownSender)
-      this.ownSender = ownSender
-      this.identityReconciled = true
+    // Failure to enrich the sender must not disable an independently verified feed.
+    try {
+      const data = selfProfile.safeParse(await this.read(['contact', 'user', 'get-self'], 4000)).data
+      const matches = data?.result.filter(({ orgEmployeeModel: m }) => m.corpId === who.corp_id && m.userId === who.user_id)
+      if (matches?.length === 1) {
+        const { openDingTalkId, orgUserName } = matches[0]!.orgEmployeeModel
+        this.current = { sender: openDingTalkId, name: orgUserName?.trim().slice(0, 100) || undefined }
+      }
+    } catch {
+      this.signal.throwIfAborted()
+      if (!this.enabled()) throw new Error('DingTalk collection is disabled')
     }
     this.verifiedAt = Date.now()
-    return 'DWS profile verified'
+    return this.current ? 'DWS profile verified' : 'DWS profile verified; sender mapping unavailable'
   }
-  private resolveOwnSender() {
-    // The notice and trigger tables are global. Only use them to corroborate a delivery
-    // already recorded in this profile's partition, with the exact notice and conversation IDs.
-    const candidates = this.journal.store.db.prepare(`
-      WITH deliveries AS (
-        SELECT DISTINCT r.value ->> '$.group' AS room, r.value ->> '$.detail.sender' AS sender
-        FROM collection_record r JOIN kv n
-          ON n.key='dingtalk-notice:' || (r.value ->> '$.detail.message')
-          AND n.value ->> '$.conversationId'=r.value ->> '$.group'
-        WHERE r.source='dingtalk' AND r.account=? AND r.value ->> '$.detail.direct'=1
-          AND r.seq=(SELECT max(seq) FROM collection_record WHERE source=r.source AND account=r.account AND id=r.id)
-          AND r.value ->> '$.detail.senderConflict' IS NOT 1
-          AND EXISTS (SELECT 1 FROM json_each(r.value, '$.detail.channels') WHERE value='receipt')
-      )
-      SELECT DISTINCT d.sender FROM deliveries d
-      WHERE (SELECT count(DISTINCT t.value ->> '$.actor.id') FROM trigger t
-        WHERE t.value ->> '$.source'='dingtalk' AND t.value ->> '$.meta.conversationId'=d.room)=1
-        AND EXISTS (SELECT 1 FROM trigger t WHERE t.value ->> '$.source'='dingtalk'
-          AND t.value ->> '$.meta.conversationId'=d.room AND t.value ->> '$.actor.id'=d.sender)
-      LIMIT 2`).all(this.account)
-    return candidates.length === 1 ? id.safeParse(candidates[0]?.sender).data : undefined
+  verifiedAccount() {
+    return this.enabled() && this.current ? { id: this.current.sender, name: this.current.name } : {}
   }
-  private reconcileIdentity(ownSender: string | undefined) {
-    const db = this.journal.store.db
-    this.journal.store.atomic(() => {
-      const rows = db.prepare(`SELECT r.value FROM collection_record r WHERE r.source='dingtalk' AND r.account=?
-        AND r.seq=(SELECT max(seq) FROM collection_record WHERE source=r.source AND account=r.account AND id=r.id)`).all(this.account)
-      const onset = db.prepare(`SELECT value,
-        (SELECT p.value FROM collection_record p WHERE p.source=r.source AND p.account=r.account AND p.id=r.id AND p.seq<r.seq
-          ORDER BY p.seq DESC LIMIT 1) AS prior
-        FROM collection_record r WHERE source='dingtalk' AND account=? AND id=? AND value ->> '$.detail.identityConflict'=1
-        ORDER BY seq LIMIT 1`)
-      const exactNotice = db.prepare("SELECT 1 FROM kv WHERE key=? AND value ->> '$.conversationId'=?")
-      for (const { value } of rows) {
-        const record = JSON.parse(String(value)) as CollectedRecord
-        const detail = record.detail
-        if (record.kind !== 'message' || !detail || !Array.isArray(detail.channels)) continue
-        const sender = id.safeParse(detail.sender).data
-        const receipt = detail.channels.includes('receipt')
-        let legacyConflict = !!detail.identityConflict && detail.senderConflict === undefined
-        if (legacyConflict && ownSender && sender === ownSender && receipt && detail.direct === true) {
-          const first = onset.get(this.account, record.id)
-          const conflict = first && JSON.parse(String(first.value)) as CollectedRecord
-          const prior = first?.prior ? JSON.parse(String(first.prior)) as CollectedRecord : undefined
-          const channels = prior?.detail?.channels
-          const flaggedChannels = conflict?.detail?.channels
-          if (conflict?.detail?.sender === ownSender && Array.isArray(channels) && Array.isArray(flaggedChannels)) {
-            const receiptFirst = channels.length === 1 && channels[0] === 'receipt' && prior?.detail?.sender === undefined
-            const room = id.safeParse(record.group).data
-            const message = id.safeParse(detail.message).data
-            // A receipt adds no sender. If the flag first appeared when only the
-            // receipt channel was added, that transition could not disagree on sender.
-            const receiptLast = prior?.detail?.sender === ownSender && prior.direction === 'in' && conflict.direction === 'out' &&
-              prior.detail.direct === true && conflict.detail.direct === true &&
-              !channels.includes('receipt') && flaggedChannels.includes('receipt') &&
-              flaggedChannels.length === channels.length + 1 && channels.every(channel => flaggedChannels.includes(channel)) &&
-              room && message && record.id === key(room, message) && prior.group === room && conflict.group === room &&
-              prior.detail.message === message && conflict.detail.message === message &&
-              exactNotice.get(`dingtalk-notice:${message}`, room)
-            if (receiptFirst || receiptLast) legacyConflict = false
-          }
-        }
-        const { conflict, direction } = deliveryIdentity(ownSender, sender, receipt,
-          legacyConflict || detail.senderConflict === true, !!detail.identityConflict)
-        if (direction === record.direction && conflict === !!detail.identityConflict) continue
-        const partial = conflict || (detail.identityConflict && !conflict
-          ? !!(detail.conflict || detail.quoteConflict || detail.truncated || detail.partsTruncated || detail.unsupported ||
-            !record.text && !(Array.isArray(detail.forward) && detail.forward.length) && !(Array.isArray(detail.attachments) && detail.attachments.length))
-          : !!record.partial)
-        this.journal.put('dingtalk', this.account, { ...record, direction, partial,
-          detail: { ...detail, identityConflict: conflict || undefined, senderConflict: legacyConflict ? undefined : !!detail.senderConflict } })
-      }
-    })
+  /** Evaluation reads the same partition and mention/quote semantics as the live feed. */
+  liveFacts(group: string, message: string) {
+    if (!this.permitsConversation(group)) return
+    const record = this.journal.latest('dingtalk', this.account, key(group, message))
+    const channels = record?.detail?.channels
+    if (!record || !Array.isArray(channels) || !channels.some(c => ['at-me', 'all-direct', 'all-group'].includes(c))) return
+    const item = normalize({ ...record, source: 'dingtalk', seq: 0, added: record.at }, this.account)
+    if (item?.kind !== 'message') return
+    return { addressed: item.addressed, quotedMessageId: item.replyTo ? String(record.detail?.quote) : undefined,
+      self: this.accountFacts(item).self }
+  }
+  /** Enrich only the current connection, after evidence verification. Never rewrite the journal on login. */
+  accountFacts(message: NormalizedMessage): NormalizedMessage {
+    const profile = this.current
+    if (!profile || message.ref.source !== 'dingtalk' || message.ref.connection !== connectionId('dingtalk', this.account)
+      || !this.permitsConversation(message.conversationId)) return message
+    const self = message.sender.id && !message.sentBy ? message.sender.id === profile.sender : message.self
+    return { ...message, self, accountName: profile.name }
   }
   live(event: unknown, stream: string) {
     if (!this.enabled() || this.signal.aborted) return
@@ -178,7 +137,7 @@ export class DingTalkCollection {
     if (range && (at < range.from || at >= range.to)) return false
     const stableId = key(group, message)
     const old = this.journal.latest('dingtalk', this.account, stableId)
-    const ownId = this.ownSender
+    const ownId = this.current?.sender
     const previousSender = id.safeParse(old?.detail?.sender).data
     const incomingSender = channel === 'receipt' ? undefined : id.safeParse(raw.sender_open_dingtalk_id ?? raw.senderOpenDingTalkId).data
     const sender = previousSender ?? incomingSender
@@ -217,8 +176,11 @@ export class DingTalkCollection {
     const receipt = channels.includes('receipt')
     const legacyConflict = !!old?.detail?.identityConflict && old?.detail?.senderConflict === undefined
     const senderConflict = !!(old?.detail?.senderConflict || previousSender && incomingSender && previousSender !== incomingSender)
-    const { conflict: identityConflict, direction } = deliveryIdentity(ownId, sender, receipt,
+    const { conflict: identityConflict, direction: observedDirection } = deliveryIdentity(ownId, sender, receipt,
       legacyConflict || senderConflict, !!old?.detail?.identityConflict)
+    // An overlapping history pull must not requeue an unchanged message just because
+    // the profile became available (or unavailable) after it was first collected.
+    const direction = old && !receipt && !identityConflict && previousSender === sender ? old.direction : observedDirection
     const previous = old?.text
     const incoming = text ? text.slice(0, maxBody) : undefined
     // An exact match to the locally clipped prefix corroborates the preview. Prefix similarity alone does not.

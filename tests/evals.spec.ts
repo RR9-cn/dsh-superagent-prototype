@@ -53,8 +53,7 @@ function host(overrides: Partial<ReplayHost> = {}): ReplayHost {
   return {sandboxRoot:directory,sources,settings,signal:new AbortController().signal,projects:async()=>[],
     transport:async(notice,tools,signal)=>{
       const call=async(name:string,args:object)=>(await tools.find(t=>t.name===name)!.execute(args,signal) as any).result
-      const {request,expected}=JSON.parse(notice)
-      if(request){await call('matter_commit',{request,expected,commandId:'track',reason:'no action',changes:[]});return}
+      if(JSON.parse(notice).delta)return
       const changes=await call('changes_list',{})
       const existing=(await call('matters_search',{})).items[0]
       const matter=existing?.id??'local'
@@ -147,22 +146,93 @@ it.each(['historical','quoted','unaddressed','wrong-target','authorized','defaul
  const message={...d,seenLive:mode!=='historical',quotedMessageId:mode==='quoted'?'other':undefined,addressed:mode==='unaddressed'?undefined:d.addressed}
  const replay=await replayCase(host({settings:SettingsSchema.parse({executor:{autonomy:{version:1,ceiling:'direct',rules:mode==='default'?[]:[{workspace:'/work/a',action:'dispatch',environment:'local',level:'announce'}]}}}),projects:async()=>[{path:'/work/a',label:'a'}],transport:async(notice,tools,signal)=>{
  const card=JSON.parse(notice)
- if(card.request){
-   const {request,expected,matter,delta}=card
+ if(card.delta){
+   const {delta}=card
    const commit=tools.find(t=>t.name==='matter_commit')!
-   const changes=delta[0].event?[{op:'open',matter,evidence:[{event:delta[0].event}],targetRef:mode==='wrong-target'?'/other':'/work/a',goal:'inspect',doneWhen:['report']}]:[]
-   const result=await commit.execute({request,expected,commandId:'plan',reason:'independent request',changes},signal) as any
-   if(result.state==='rejected')await commit.execute({request,expected,commandId:'record',reason:'refused',changes:[]},signal)
+   const changes=delta[0].event?[
+     {op:'update',progress:'已收到异常反馈，原因待核实'},
+     {op:'open',evidence:[{event:delta[0].event}],targetRef:mode==='wrong-target'?'/other':'/work/a',
+       goal:'核实异常发生的环节和原因',doneWhen:['给出可复核的依据和未确认项']},
+   ]:[]
+   if(changes.length){
+     const result=await commit.execute({reason:'independent request',changes},signal) as any
+     if(result.state==='rejected')await commit.execute({reason:'record refusal',changes:[{op:'update',blocker:result.reason}]},signal)
+   }
    return
  }
  const {policy,events:[e]}=card
  await tools.find(t=>t.name==='route_commit')!.execute({commandId:'request',reason:'independent request',expected:{policy,events:{[e.id]:e.version}},changes:[
  {op:'create',local:'x',title:'task'},{op:'attach',event:e.id,matter:'x'}]},signal)
  } }),{...kase,signals:[message]})
- expect(replay.error).toBeUndefined()
+ expect(replay.error).toBe(mode==='wrong-target'?'pending changes: 1':undefined)
  expect(replay.receipts?.[0]).toMatchObject({state:'applied'})
  if(mode==='historical')expect(replay.receipts).toHaveLength(1)
  else expect(replay.receipts?.[1]).toMatchObject({state:mode==='wrong-target'?'rejected':'applied'})
  expect(replay.works).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?2:1)
  expect(replay.events.filter(e=>e.type==='codex_start')).toHaveLength(['authorized','quoted','unaddressed','default'].includes(mode)?1:0)
+})
+
+it('replays a wrong ordinary assignment through Worker handback, Main correction and quoted follow-up', async () => {
+  const quota = '将门店员工账号名额提高到五十个，以后台上限为准'
+  const disable = '请停用离职员工的子账号，确认不能登录'
+  const signals = [
+    message(0, 'capacity', quota), message(1, 'disable', disable),
+    { ...message(2, 'reminder', '这件事今天能办好吗？'), quotedMessageId: 'disable' },
+  ]
+  const steps: string[] = []
+  const result = await replayCase(host({
+    transport: async (notice, tools, signal) => {
+      const card = JSON.parse(notice)
+      const call = (name: string, args: object) => tools.find(t => t.name === name)!.execute(args, signal) as Promise<any>
+      if (card.delta) {
+        const [entry] = card.delta
+        steps.push(entry.kind)
+        if (entry.kind === 'attach' && card.fragments[0].content === disable) {
+          expect(card.candidates).toEqual([])
+          expect(card.goal).toBe(quota)
+          const response = await call('matter_commit', {
+            reason: '登录状态不属于名额验收',
+            changes: [{ op: 'handback', event: entry.event, fragment: entry.fragment }],
+          })
+          expect(response.state).toBe('applied')
+        }
+        if (entry.kind === 'correct') {
+          expect(card.fragments[0]).toMatchObject({ content: disable, reviewed: '独立验收' })
+          if (card.recovery) return
+          const duplicate = await call('matter_commit', {
+            reason: '重复退回', changes: [{ op: 'handback', event: entry.event, fragment: entry.fragment }],
+          })
+          expect(duplicate).toMatchObject({ state: 'rejected', reason: expect.stringContaining('already disputed') })
+          await call('matter_commit', { reason: '接收改归', changes: [{ op: 'update', progress: '等待停用' }] })
+        }
+        return
+      }
+      const { policy, events: [e] } = card
+      const [link] = e.links
+      const [dispute] = e.disputes
+      if (e.replyTo) {
+        expect(e.context[0]).toMatchObject({ quoted: true, preview: disable, owners: [{ matter: link.matter }] })
+        expect(link.title).toBe(disable)
+      }
+      if (dispute) expect(dispute.reason).toBe('登录状态不属于名额验收')
+      const changes = dispute
+        ? [{ op: 'create', local: 'b', title: disable },
+          { op: 'correct', event: e.id, matter: 'b', supersedes: dispute.fragment }]
+        : [...(link ? [] : [{ op: 'create', local: 'a', title: quota }]),
+          { op: 'attach', event: e.id, matter: link?.matter ?? 'a' }]
+      const response = await call('route_commit', {
+        commandId: e.version, reason: dispute ? '独立验收' : 'fixture',
+        expected: { policy, events: { [e.id]: e.version }, matters: link ? { [link.matter]: link.revision } : {} },
+        changes,
+      })
+      expect(response.result.state).toBe('applied')
+    },
+  }), { ...zhongzhuan(), signals, codex: [], expect: [] })
+  // Recording progress cannot erase the rejected second handback. The retry can end naturally.
+  expect(result.error).toBeUndefined()
+  expect(steps.sort()).toEqual(['attach', 'attach', 'attach', 'correct', 'correct', 'correction'])
+  expect(result.works).toHaveLength(2)
+  expect(result.works.find(w => w.title === quota)?.messages).toEqual(['capacity'])
+  expect(result.works.find(w => w.title === disable)?.messages).toEqual(['disable', 'reminder'])
+  expect(result.diagnostics?.tickets).toBe(0)
 })

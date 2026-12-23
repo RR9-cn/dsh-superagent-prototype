@@ -81,7 +81,7 @@ export type CaseSpec = z.infer<typeof CaseSpec>
 
 export interface DingTalkSignal {
   kind: 'dingtalk'; at: string; conversationId: string; messageId: string; senderId: string; sender: string
-  messageType: string; text: string; operator: boolean; addressed?: 'mention' | 'direct'; quotedMessageId?: string; seenLive: boolean
+  messageType: string; text: string; operator: boolean; self?: boolean | null; addressed?: 'mention' | 'direct'; quotedMessageId?: string; seenLive: boolean
 }
 export interface CodexSignal {
   kind: 'codex'; at: string; threadId: string; workspace: string; role: 'operator' | 'dsh'; turnId: string; by: string; status: string
@@ -92,7 +92,7 @@ export const RecordedCodexReview=z.object({id:z.string(),threadId:z.string(),at:
   selected:z.array(z.string()),decision:AcceptanceDecision})
 export type RecordedCodexReview=z.infer<typeof RecordedCodexReview>
 export interface EvalCase extends CaseSpec {
-  operator: { selfChat?: string; id?: string }
+  operator: { selfChat?: string; id?: string; name?: string }
   builtAt: string
   signals: Signal[]
   codexReviews?: RecordedCodexReview[]
@@ -184,8 +184,8 @@ export interface CaseReads {
   /** One page of `dws chat +messages-list`, read backwards from `time`. */
   history(conversationId: string, time: string): Promise<{ messages: Record<string, string>[]; hasMore?: boolean; nextTime?: string }>
   /** What DSH stored live for a message, if it reached DSH. */
-  live(conversationId: string, messageId: string): { addressed?: 'mention' | 'direct'; quotedMessageId?: string } | undefined
-  operator(): { selfChat?: string; id?: string }
+  live(conversationId: string, messageId: string): { self?: boolean | null; addressed?: 'mention' | 'direct'; quotedMessageId?: string } | undefined
+  operator(): EvalCase['operator']
   turns(workspace: string, threadId: string, since: number): Promise<ThreadTurn[] | undefined>
   codexReviews?(workspace:string,threadId:string,from:number,to:number):Promise<RecordedCodexReview[]>
 }
@@ -221,7 +221,7 @@ export async function buildCase(directory: string, spec: CaseSpec, reads: CaseRe
       const live = reads.live(conversationId, row.messageId!)
       signals.push({ kind: 'dingtalk', at: new Date(localTime(row.createTime!)).toISOString(), conversationId, messageId: row.messageId!,
         senderId: row.senderId ?? '', sender: row.sender ?? '', messageType: row.messageType ?? row.msgType ?? '', text: row.text ?? '',
-        operator: !!me.id && row.senderId === me.id, ...(live?.addressed ? { addressed: live.addressed } : {}),
+        operator: live?.self === undefined ? !!me.id && row.senderId === me.id : live.self === true, ...(live?.self !== undefined ? { self: live.self } : {}), ...(live?.addressed ? { addressed: live.addressed } : {}),
         ...(live?.quotedMessageId ? { quotedMessageId: live.quotedMessageId } : {}), seenLive: !!live })
     }
   }

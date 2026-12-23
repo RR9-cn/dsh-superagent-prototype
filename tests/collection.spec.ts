@@ -1,3 +1,5 @@
+import {modelInput} from './worker-driver.ts'
+import { putEvidence } from '../src/app/collection/codex-evidence.ts'
 import { MessageAssessmentConsumer } from '../src/app/message-assessment.ts'
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, renameSync, symlinkSync, realpathSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -386,63 +388,62 @@ it('keeps DingTalk delivery evidence separate from sender and unconfirmed change
   expect(messages.find(message => message.ref.id === key(room, 'cross-room'))?.replyTo).toBeUndefined()
 })
 
-it('reconciles legacy DingTalk receipts using corroborated identity from the current partition', async () => {
-  const f = fixture()
+it('projects verified account facts for old and new evidence without a trigger or a replay', async () => {
+  const f = fixture(true)
   const journal = f.open()
-  const cli: PilotCommand = async () => ({ code: 0, stderr: '', stdout: JSON.stringify({
-    identity: { corp_id: 'corp', user_id: 'me' },
-  }) })
-  const ding = new DingTalkCollection(journal, { cli: 'fixture', profile }, cli, f.signal, () => true)
-  const { db } = journal.store
   const writer = 'open-me'
-  db.prepare('INSERT INTO trigger (id,value,at) VALUES (?,?,?)').run('writer', JSON.stringify({
-    source: 'dingtalk', actor: { id: writer }, meta: { conversationId: 'self' },
-  }), new Date(now).toISOString())
-  const record = (message: string) => ({ id: key('self', message), at: now, group: 'self', kind: 'message', text: 'body' })
-  const legacy = { ...record('legacy'), direction: 'out' as const, work: 'work', partial: false }
-  journal.put('dingtalk', ding.account, { ...legacy, detail: { message: 'legacy', channels: ['receipt'] } })
-  journal.put('dingtalk', ding.account, { ...legacy, partial: true, detail: { message: 'legacy', direct: true,
-    sender: writer, channels: ['all-direct', 'receipt'], identityConflict: true } })
-  const notice = db.prepare('INSERT INTO kv VALUES (?,?)')
-  notice.run('dingtalk-notice:legacy', JSON.stringify({ conversationId: 'self' }))
-  const earlier = { ...record('legacy-ambiguous'), direction: 'out' as const }
-  journal.put('dingtalk', ding.account, { ...earlier, detail: { message: 'legacy-ambiguous', direct: true,
-    sender: writer, channels: ['all-direct'] } })
-  journal.put('dingtalk', ding.account, { ...earlier, partial: true, detail: { message: 'legacy-ambiguous', direct: true,
-    sender: writer, channels: ['all-direct', 'receipt'], identityConflict: true } })
-  const seedReceiptLast = (message: string, receiptRoom: string, flaggedChannels: string[], sender = writer) => {
-    const base = record(message)
-    const detail = { message, direct: true, sender }
-    journal.put('dingtalk', ding.account, { ...base, direction: 'in', detail: { ...detail, channels: ['all-direct'] } })
-    journal.put('dingtalk', ding.account, { ...base, direction: 'out', work: 'work', partial: true,
-      detail: { ...detail, channels: flaggedChannels, identityConflict: true, conflict: true } })
-    journal.put('dingtalk', ding.account, { ...base, direction: 'out', work: 'work', partial: true,
-      detail: { ...detail, channels: ['all-direct', 'history', 'receipt'], identityConflict: true, conflict: true } })
-    notice.run(`dingtalk-notice:${message}`, JSON.stringify({ conversationId: receiptRoom }))
+  const employee = { corpId: 'corp', userId: 'me', openDingTalkId: writer, orgUserName: '小林', orgUserMobile: 'private' }
+  let accounts = [employee]
+  const cli: PilotCommand = async (_bin, args) => {
+    expect(args).toContain(profile)
+    if (args[0] === 'contact') expect(args.slice(0,3)).toEqual(['contact','user','get-self'])
+    return { code: 0, stderr: '', stdout: JSON.stringify(args[0] === 'event' ?
+      { identity: { corp_id: 'corp', user_id: 'me' } } :
+      { success: true, result: accounts.map(orgEmployeeModel => ({ orgEmployeeModel })) }) }
   }
-  seedReceiptLast('legacy-receipt-last', 'self', ['all-direct', 'receipt'])
-  seedReceiptLast('legacy-wrong-room', 'other-room', ['all-direct', 'receipt'])
-  seedReceiptLast('legacy-ambiguous-onset', 'self', ['all-direct', 'history', 'receipt'])
-  seedReceiptLast('legacy-other-sender', 'self', ['all-direct', 'receipt'], 'open-peer')
+  const ding = new DingTalkCollection(journal, { cli: 'fixture', profile }, cli, f.signal, () => true)
+  const service = new Collection(journal, { dingtalk: ding, codex: new CodexCollection(journal, [], f.signal),
+    jenkins: new JenkinsCollection(journal, undefined, f.signal) }, f.signal, () => ({ state: 'listening' }))
+  const consumer = new MessageAssessmentConsumer(journal.store,service,()=>false,()=>now)
+  const { db } = journal.store
   const event = (message: string, sender = writer) => ({ conversation_id: 'self', message_id: message,
     sender_open_dingtalk_id: sender, create_time: now, content: 'body' })
   const current = (message: string) => journal.latest('dingtalk', ding.account, key('self', message))
   const receiveReceipt = (message: string) => ding.receipt({ conversationId: 'self', messageId: message, at: now, work: 'work' })
 
+  await consumer.tick()
   ding.live(event('own-before-check'), 'all-direct')
   expect(current('own-before-check')?.direction).toBeUndefined()
+  ding.live({ ...event('mentioned', 'peer'), content: '@同名同事 @小林 请核对交付范围' }, 'at-me')
+  await consumer.tick()
+  const inputs = db.prepare('SELECT id FROM assessment_input ORDER BY seq').all().map(r=>String(r.id))
+  expect(inputs).toHaveLength(2)
+  const [own,mention] = inputs as [string,string]
+  expect((await consumer.read(own))?.m.self).toBeNull()
   await ding.check()
-  const view = new CollectionRead(journal, () => now)
-  expect(view.messages({ dingtalk: ding.account }, [], { limit: 10 }).items.find(item => item.ref.id === legacy.id))
-    .toMatchObject({ self: true, sentBy: 'superagent', workId: 'work', partial: false, sender: { id: writer } })
-  expect(current('own-before-check')?.direction).toBe('out')
-  expect(current('legacy-ambiguous')?.detail?.identityConflict).toBe(true)
-  expect(current('legacy-receipt-last')).toMatchObject({ partial: true, direction: 'out', text: 'body', work: 'work',
-    detail: { sender: writer, conflict: true, channels: ['all-direct', 'history', 'receipt'] } })
-  expect(current('legacy-receipt-last')?.detail?.identityConflict).toBeUndefined()
-  for (const message of ['legacy-wrong-room', 'legacy-ambiguous-onset', 'legacy-other-sender'])
-    expect(current(message)?.detail?.identityConflict).toBe(true)
-
+  expect(ding.liveFacts('self','mentioned')).toMatchObject({ addressed: 'mention', self: false })
+  expect(ding.liveFacts('self','own-before-check')?.self).toBe(true)
+  expect(ding.liveFacts('elsewhere','mentioned')).toBeUndefined()
+  const page = await consumer.page(inputs)
+  expect(page.get(own)?.m).toMatchObject({self:true,accountName:'小林'})
+  expect(page.get(mention)?.m).toMatchObject({self:false,addressed:'mention',accountName:'小林'})
+  expect((await consumer.read(mention))?.m).toEqual(page.get(mention)?.m)
+  expect(JSON.stringify(page.get(own))).not.toContain('private')
+  expect(db.prepare('SELECT count(*) n FROM collection_record').get()?.n).toBe(2)
+  const raw = (await consumer.read(mention))!.m
+  expect(ding.accountFacts({...raw, accountName:undefined,ref:{...raw.ref,connection:'other'}}).accountName).toBeUndefined()
+  for (const invalid of [[{...employee,corpId:'other'}],[{...employee,userId:'another'}],[employee,employee],[]]) {
+    accounts = invalid
+    await ding.check()
+    const unknown = (await consumer.read(mention))!.m
+    expect(unknown.self).toBeNull()
+    expect(unknown.accountName).toBeUndefined()
+    expect(unknown.addressed).toBe('mention')
+  }
+  accounts = [employee]
+  await ding.check()
+  ding.live(event('own-after-check'), 'all-direct')
+  expect(current('own-after-check')?.direction).toBe('out')
   ding.live(event('inbound', 'open-peer'), 'all-direct')
   expect(current('inbound')?.direction).toBe('in')
   ding.live(event('late-receipt'), 'all-direct')
@@ -838,11 +839,12 @@ describe('Codex delegation evidence', () => {
       expect(outcome).toMatchObject({state:'applied'})
       const observed:any[]=[]
       inbox.workers.send=async(b,n)=>{
-        const {direct,request,expected}=JSON.parse(n)
+        modelInput(inbox,b,n)
+        const {direct}=JSON.parse(n)
         const {fragment,version}=direct.find((x:any)=>x.role==='assistant')
         const tool=(name:string)=>inbox.tools(b.session).find(t=>t.name===name)!
         observed.push(n,await tool('operator_result').execute({thread,turn,fragment,version},signal),
-          await tool('matter_commit').execute({request,expected,reason:'已核验',commandId:'done',changes:[{op:'update',matter:mid,progress:'已补验证'}]},signal))
+          await tool('matter_commit').execute({reason:'已核验',changes:[{op:'update',progress:'已补验证'}]},signal))
       }
       await inbox.drainWorkers()
       expect(observed).toHaveLength(3)
@@ -1725,4 +1727,64 @@ it('does not cover an earlier identical reply when the user added another input 
   }))
   expect(foldCodexTurns(records)).toMatchObject([{status:'completed',finalRef:'item3'}])
   expect(foldCodexTurns(records.filter(r=>r.seq!==4))).toMatchObject([{finalRef:'item4'}])
+})
+
+it('keeps replay before the reset outside the new journal', () => {
+  const f = fixture(true)
+  const first = f.open()
+  first.store.set(KV.store.collectFrom, 42)
+  f.close(first)
+  const journal = f.open()
+  expect(journal.put('codex', 'a', { id: 'old', kind: 'user-message', at: 41 }, '', true)).toBe(false)
+  expect(journal.put('dingtalk', 'b', { id: 'new', kind: 'message', at: 42 })).toBe(true)
+  expect(journal.store.db.prepare('SELECT id FROM collection_record').all()).toEqual([{ id: 'new' }])
+  putEvidence(journal, 'p', 'thread', 'scope', 'file', [
+    { native: 'old', at: 41, turn: 'a', kind: 'turn' },
+    { native: 'new', at: 42, turn: 'b', kind: 'turn' },
+  ], 43)
+  expect(journal.store.db.prepare('SELECT owner_turn FROM collection_codex_evidence').all()).toEqual([{ owner_turn: 'b' }])
+})
+
+it('keeps account and mention facts on seven separate messages across three conversations and a profile outage', async () => {
+  const f = fixture(true)
+  const journal = f.open()
+  let unavailable = false
+  const cli: PilotCommand = async (_bin, args) => {
+    if (args[0] === 'contact' && unavailable) throw Error('unavailable')
+    return { code: 0, stderr: '', stdout: JSON.stringify(args[0] === 'event'
+      ? { identity: { corp_id: 'corp', user_id: 'me' } }
+      : { success: true, result: [{ orgEmployeeModel: { corpId: 'corp', userId: 'me', openDingTalkId: 'writer', orgUserName: '小周' } }] }) }
+  }
+  const ding = new DingTalkCollection(journal, { cli: 'fixture', profile }, cli, f.signal, () => true)
+  const service = new Collection(journal, { dingtalk: ding, codex: new CodexCollection(journal, [], f.signal),
+    jenkins: new JenkinsCollection(journal, undefined, f.signal) }, f.signal, () => ({ state: 'listening' }))
+  const consumer = new MessageAssessmentConsumer(journal.store, service, () => false, () => now)
+  await consumer.tick()
+  const cases = [
+    ['terms','@小赵 @小周 首期比例生效时间怎么设？'],
+    ['returns','退款查询次数已达上限 @小周 @小赵'],
+    ['returns','@小周 看下这笔退款'],
+    ['seats','@小周 客户席位扩到八十个，审批已提交'],
+    ['seats','等法务确认后再改 @小周'],
+    ['seats','@小周 @小吴 先把席位调到四十个'],
+    ['seats','@小周 客户还在等开通'],
+  ] as const
+  cases.forEach(([conversation_id,content], i) => ding.live({conversation_id,content, message_id: String(i),
+    sender_open_dingtalk_id: 'peer', create_time: now}, 'at-me'))
+  ding.live({conversation_id:'terms',content:'@小周 同名展示不证明被提及',message_id:'other',
+    sender_open_dingtalk_id:'peer',create_time:now}, 'all-group')
+  await consumer.tick()
+  const ids = journal.store.db.prepare('SELECT id FROM assessment_input ORDER BY seq').all().map(r => String(r.id))
+  expect(ids).toHaveLength(8)
+  await ding.check()
+  const page = await consumer.page(ids)
+  for (const id of ids.slice(0,7)) {
+    expect(page.get(id)?.m).toMatchObject({accountName:'小周',self:false,addressed:'mention'})
+    expect((await consumer.read(id))?.m).toEqual(page.get(id)?.m)
+  }
+  expect(page.get(ids[7]!)?.m.addressed).toBeUndefined()
+  unavailable = true
+  await expect(ding.check()).resolves.toContain('mapping unavailable')
+  expect((await consumer.read(ids[0]!))?.m).toMatchObject({self:null,addressed:'mention'})
+  expect(journal.store.tickets.list()).toHaveLength(0)
 })

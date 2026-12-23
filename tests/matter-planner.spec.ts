@@ -1,3 +1,4 @@
+import {modelInput} from './worker-driver.ts'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -220,7 +221,7 @@ it.each([
   'malformed',
   'collect-late',
   'takeover',
-  'twice-stale','receipt-first','journal-first','receipt-timeout','subscription',
+  'twice-stale','receipt-first','journal-first','receipt-timeout','subscription','confirm-accept',
 ])('collects the real in-flight rollout through the journal and executor (%s)', async (mode) => {
   const { mkdirSync, writeFileSync, appendFileSync } = await import('node:fs')
   const { DatabaseSync } = await import('node:sqlite')
@@ -299,7 +300,7 @@ it.each([
     const consumer=new MessageAssessmentConsumer(store,collection,()=>false)
     const wake=vi.fn(async()=>{})
     const inbox=new MainInbox(store,'main',wake,signal,()=> 'policy',()=>false,async()=>[])
-    const collecting = ['receipt-first','journal-first','receipt-timeout','subscription'].includes(mode)
+    const collecting = ['receipt-first','journal-first','receipt-timeout','subscription','confirm-accept'].includes(mode)
     if(collecting){
       collection.assessment=consumer
       inbox.bind(consumer,commands,{})
@@ -490,7 +491,7 @@ it.each([
       expect(sql.prepare("SELECT status,reason FROM assessment_input WHERE turn_id=?").all(turnId)).toMatchObject([{status:'ignore',reason:expect.stringContaining(ticketId)}])
       expect(wake).not.toHaveBeenCalled()
       expect(sql.prepare("SELECT id FROM matter_event WHERE value->>'$.kind'='report'").all()).toHaveLength(1)
-      if(mode!=='subscription')return
+      if(mode!=='subscription' && mode!=='confirm-accept')return
       const add=async(text:string)=>{
         const turn_id=randomUUID(),id=randomUUID(),turn_trigger='composer'
         write('event_msg',{type:'task_started',turn_id,turn_trigger})
@@ -506,13 +507,36 @@ it.each([
       const decisions:any[]=[]
       let handback=false
       inbox.workers.send=async (b,n)=>{
-        const {expected,request,delta}=JSON.parse(n)
+        modelInput(inbox,b,n)
+        const {delta}=JSON.parse(n)
         const candidate=delta.find((d:any)=>d.kind==='candidate')
-        const changes=candidate?[{op:handback?'handback':'confirm',event:candidate.event,fragment:candidate.fragment,matter}]:[]
+        const changes=candidate?[{op:handback?'handback':'confirm',event:candidate.event,fragment:candidate.fragment}]:[]
         decisions.push(await inbox.tools(b.session).find(t=>t.name==='matter_commit')!.execute({
-          request,expected,changes,commandId:randomUUID(),reason:'核对原文'},signal))
+          changes,reason:'核对原文'},signal))
+        if(mode==='confirm-accept'){
+          const tools=inbox.tools(b.session)
+          const commit=tools.find(t=>t.name==='matter_commit')!
+          const report=()=>sql.prepare("SELECT handled FROM matter_event WHERE value->>'$.kind'='report'").get()
+          expect(report()?.handled).toBeNull()
+          const read=await tools.find(t=>t.name==='matter_read')!.execute({},signal,'read') as any
+          expect(read.candidates).toEqual([])
+          inbox.workers.model(b.session,new Map(),new Set(['read']))
+          const assignment=store.tickets.get(ticketId)!.assignments.at(-1)!.id
+          decisions.push(await commit.execute({reason:'核对交付',changes:[{op:'accept',ticket:ticketId,assignment}]},signal,'accept'))
+          inbox.workers.model(b.session,new Map())
+          decisions.push(await commit.execute({reason:'验收后记录',changes:[{op:'update',progress:'已核对'}]},signal,'update'))
+          expect(report()?.handled).toBeNull()
+        }
+        inbox.workers.end(b.session,'completed')
       }
       await inbox.drainWorkers()
+      if(mode==='confirm-accept'){
+        expect(decisions,JSON.stringify(decisions)).toMatchObject([{state:'applied'},{state:'applied'},{state:'applied'}])
+        expect(store.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
+        expect(sql.prepare("SELECT id FROM matter_event WHERE handled IS NULL").all()).toEqual([])
+        expect(sends).toBe(1)
+        return
+      }
       expect(decisions).toMatchObject([{state:'applied'}])
       expect(sql.prepare(`SELECT r.value->>'$.target' owner,e.handled FROM assessment_input i
         JOIN assessment_result r ON r.input=i.id AND r.effective=1 JOIN matter_event e ON e.id=r.id WHERE i.turn_id=?`).all(repair))
@@ -617,7 +641,7 @@ it.each([
   }
 })
 
-it('holds a new-thread operation exactly once when a related operator input arrives during countdown',async()=>{
+it.each(['operator','supplement','goal'])('holds a new-thread operation once when %s changes during countdown',async mode=>{
   const {MessageAssessmentConsumer}=await import('../src/app/message-assessment.ts')
   const {workStep}=await import('../src/app/work-steps.ts')
   const {executionCurrent}=await import('../src/core/matter-decisions.ts')
@@ -637,7 +661,11 @@ it('holds a new-thread operation exactly once when a related operator input arri
   }
   input(1,'another')
   expect(executionCurrent(store.db,id)).toBe(true)
-  input(2,matter)
+  enqueueFact(store.db,matter,'timer',{kind:'timer'},0)
+  expect(executionCurrent(store.db,id)).toBe(true)
+  if(mode==='operator')input(2,matter)
+  if(mode==='supplement')enqueueFact(store.db,matter,'stop',{operatorAction:'supplement',internal:'暂停'},0)
+  if(mode==='goal')store.db.prepare("UPDATE matter SET value=json_set(value,'$.background','changed') WHERE id=?").run(matter)
   expect(executionCurrent(store.db,id)).toBe(false)
   const create=vi.fn()
   const executor=new CodexExecutor(store,new Effects(store,new HealthBoard(),()=>clock),

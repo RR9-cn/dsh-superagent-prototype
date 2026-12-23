@@ -1,9 +1,18 @@
+import { messageId } from '../src/app/delivery.ts'
+import { key } from '../src/core/ids.ts'
+import type { Batch } from '../src/app/worker-inbox.ts'
+export function modelInput(inbox: MainInbox, b: Batch, notice: string) {
+  inbox.workers.model(b.session, new Map([[messageId(key(b.request)), notice]]))
+}
 import type { MainInbox } from '../src/app/main-inbox.ts'
 import { enqueueFact } from '../src/core/matter-decisions.ts'
 
 // Deterministic transport for executor tests. Routing and progression still go through
-// both role schemas, actual leases and separate SQLite transactions.
-export async function drive(inbox: MainInbox, name: string, args: any = {}): Promise<any> {
+// both role schemas, actual delivery ids and separate SQLite transactions.
+export async function drive(inbox: MainInbox, name: string, args: any = {}, turn?: {
+  followups?: object[][]
+  interruptBeforeEnd?: boolean
+}): Promise<any> {
   const store = inbox['store'],
     db = store.db,
     signal = new AbortController().signal
@@ -72,22 +81,34 @@ export async function drive(inbox: MainInbox, name: string, args: any = {}): Pro
     if (answer) return
     guard()
     accepted()
-    const { expected, request } = JSON.parse(notice)
+    const history = db
+      .prepare('SELECT native,notice FROM worker_delivery WHERE session=? AND ended IS NULL')
+      .all(b.session)
+    inbox.workers.model(b.session, new Map(history.map((r) => [String(r.native), String(r.notice)])))
+    const expected = inbox.workers.step(b.session).expected
+    if (b.matter !== mid || (!business && !work.length)) {
+      inbox.workers.end(b.session, 'completed')
+      return
+    }
     const tool = inbox.tools(b.session).find((t) => t.name === (business && mid === b.matter ? name : 'matter_commit'))!
     try {
       const result = (await tool.execute(
         business && mid === b.matter
           ? args
           : {
-              request,
-              expected,
-              commandId: args.commandId ?? event,
               reason: args.reason ?? 'fixture',
-              changes: mid === b.matter ? work.map((c) => ({ ...c, matter: locals[c.matter] ?? c.matter })) : [],
+              changes: mid === b.matter ? work.map(({ matter, ...c }) => c) : [],
             },
         signal,
+        args.commandId ?? event,
       )) as any
-      if (b.matter === mid) answer = { result: { ...result, locals }, policy: expected.policy }
+      const followups = []
+      for (const changes of turn?.followups ?? []) {
+        inbox.workers.model(b.session, new Map())
+        followups.push(await tool.execute({reason:args.reason ?? 'fixture',changes},signal,crypto.randomUUID()))
+      }
+      answer = { result: { ...result, locals }, policy: expected.policy, followups, session:b.session }
+      if (!turn?.interruptBeforeEnd) inbox.workers.end(b.session, 'completed')
     } catch (error) {
       err = error
     }

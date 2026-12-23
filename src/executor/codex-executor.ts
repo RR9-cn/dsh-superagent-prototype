@@ -363,7 +363,7 @@ export class CodexExecutor implements Executor {
       if(db.prepare("SELECT 1 FROM matter_dispatch WHERE parent_dispatch=? AND state IN ('pending','unknown')").get(op.id))throw new PollAgain('核对原追加',checkAfter)
       if(!recordReceipt(db,op.id,ticketId,op.assignment,turn.id,turn.status))return
       this.save(ticketId,{...b,current:undefined,threadId:thread,turnId:turn.id,state:'stopped'})
-      db.prepare("INSERT OR IGNORE INTO matter_event(id,matter,value,due) VALUES(?,?,?,0)").run('receipt:'+op.id,row.matter!,JSON.stringify({operation:op.id,state:turn.status,turn:turn.id}))
+      enqueueFact(db,String(row.matter),'receipt:'+op.id,{operation:op.id,state:turn.status,turn:turn.id},0)
     })
   }
   private async supplement(

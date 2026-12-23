@@ -75,6 +75,8 @@ export class MessageAssessmentConsumer {
         scope TEXT NOT NULL, ref TEXT NOT NULL, digest TEXT NOT NULL, value TEXT NOT NULL, control INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(scope,ref)
       );
+      CREATE TABLE IF NOT EXISTS route_dispute(fragment TEXT PRIMARY KEY,event TEXT,matter TEXT,reason TEXT,resolved TEXT);
+      CREATE INDEX IF NOT EXISTS pending_route_dispute ON route_dispute(event) WHERE resolved IS NULL;
       CREATE TABLE IF NOT EXISTS assessment_result (
         id TEXT PRIMARY KEY, input TEXT NOT NULL REFERENCES assessment_input(id), batch TEXT NOT NULL,
         at INTEGER NOT NULL, policy TEXT NOT NULL, value TEXT NOT NULL, effective INTEGER NOT NULL DEFAULT 1, supersedes TEXT
@@ -461,7 +463,7 @@ export class MessageAssessmentConsumer {
       if(!access||scopeOf(access)!==row.scope)return false
       const result=this.store.db.prepare(`DELETE FROM worker_retry WHERE event IN
         (SELECT e.id FROM matter_event e JOIN assessment_result a ON e.id=a.id JOIN matter_worker w ON e.matter=w.matter
-          WHERE a.input=? AND a.id=? AND a.effective=1 AND e.handled IS NULL AND w.lease IS NULL)`).run(id,fragment)
+          WHERE a.input=? AND a.id=? AND a.effective=1 AND e.handled IS NULL)`).run(id,fragment)
       if(result.changes)await this.publish()
       return !!result.changes
     }
@@ -887,7 +889,7 @@ export class MessageAssessmentConsumer {
         new Map(await Promise.all(seqs.map(async n=>[n,await this.collection.normalizedAt(name,access,n)] as const)))
       for(const row of allowed){
         const m=messages.get(Number(row.seq))
-        if(m&&messageVersion(m)===row.version)result.set(String(row.id),{m,row,text:messageText(m)})
+        if(m&&messageVersion(m)===row.version)result.set(String(row.id),{m:this.collection.accountFacts?.(m) ?? m,row,text:messageText(m)})
       }
     }
     return result
@@ -913,7 +915,7 @@ export class MessageAssessmentConsumer {
       const check=await this.read(id,false)
       if(!check||check.row.version!==row.version)return
     }
-    return {m,text,row,reading}
+    return {m:this.collection.accountFacts?.(m) ?? m,text,row,reading}
   }
   nativeScope?:()=>string
 }

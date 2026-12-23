@@ -1,3 +1,4 @@
+import {messageId} from '../delivery.ts'
 import { foldCodexTurns,type CodexChange } from '../collection/codex-turns.ts'
 import { executionCurrent } from '../../core/matter-decisions.ts'
 import {holdDispatch,evidenceCurrent} from '../delivery-commands.ts'
@@ -16,7 +17,7 @@ import { settingsPolicy, type Settings } from '../../policy.ts'
 import { dingTalkMeta } from '../../sources/dingtalk.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import type { ThreadTurn } from '../../executor/codex-thread-log.ts'
-import { isOwnNotice, sentNotice } from '../dingtalk-notify.ts'
+import { isOwnNotice } from '../dingtalk-notify.ts'
 import { Effects } from '../effects.ts'
 import { DeliveryCommands, dispatchScope, standaloneWorkspace, approveCommand, activateSupplement } from '../delivery-commands.ts'
 
@@ -65,7 +66,7 @@ export interface ReplayHost {
   sandboxRoot: string
   sources: SourceRegistry & SourceScope
   settings: Settings
-  main?(store:Store,directory:string,effects:Effects):Promise<{inbox:MainInbox;dispose():void}>
+  main?(store:Store,directory:string,effects:Effects):Promise<{inbox:MainInbox;settle?():Promise<void>;dispose():void}>
   transport?(notice:string,tools:ReturnType<MainInbox['tools']>,signal:AbortSignal):Promise<void>
   projects(): Promise<{ path: string; label: string }[]>
   localWorkspace?: string | undefined
@@ -89,12 +90,6 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     events.push({ at: iso(clock), ...event } as ReplayEvent)
   try {
     store.saveSettings({ ...host.settings, paused: false })
-    const { selfChat, id: operator } = kase.operator
-    if (selfChat && operator) {
-      store.set(sentNotice('replay-self'), { ticketId: '', conversationId: selfChat })
-      store.triggers.save({ id: 'replay-self-writer', source: 'dingtalk', actor: { source: 'dingtalk', id: operator }, human: true, threads: [],
-        at: '2000-01-01T00:00:00.000Z', text: '(replay)', meta: { conversationId: selfChat, messageId: 'replay', senderId: operator, threadRootId: 'replay' } })
-    }
     const effects = new Effects(store, new HealthBoard(), () => clock)
     isolated=await host.main?.(store,directory,effects)
     const later: (() => void)[] = []
@@ -174,6 +169,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         changed:observations.filter(r=>r.seq>after&&r.seq<=through).map(r=>({workspace:r.scope,thread:r.record.group,turns:[r.record.detail?.turn]})),
         items:[...native.values()].filter(m=>m.ref.source===source&&m.seq>after&&m.seq<=through)}),
       readCodexTurns:async(_:unknown,workspace:string,thread:string,through:number)=>foldCodexTurns(observations.filter(r=>r.seq<=through&&r.scope===workspace&&r.record.group===thread)),
+      accountFacts:(m:NormalizedMessage)=>m.ref.source==='dingtalk' ? {...m,accountName:kase.operator.name} : m,
       normalizedAtMany:async(source:'dingtalk'|'codex',_access:unknown,seqs:number[])=>new Map([...native].filter(([seq,m])=>seqs.includes(seq)&&m.ref.source===source)),
       normalizedAt:async(_source:unknown,_access:unknown,seq:number)=>native.get(seq),
       normalizedContext:async(source:'dingtalk'|'codex',_access:unknown,conversation:string,before:number)=>[...native.values()].filter(m=>m.ref.source===source&&m.conversationId===conversation&&m.seq<before).slice(-30),
@@ -210,7 +206,10 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       guard()
       calls++
       accepted()
+      inbox.workers.model(b.session,new Map([[messageId(key(b.request)),notice]]))
       await host.transport!(notice,inbox.tools(b.session),host.signal)
+      inbox.workers.end(b.session,'completed')
+      inbox.workers.idle(b.session)
     }
     inbox.bind(assessment,planner,{now:()=>clock,turns:async(_,thread)=>turnsOf(thread),
       inspect:async(ref,mid)=>{
@@ -241,6 +240,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         }
         await assessment.tick()
         await inbox.drainWorkers()
+        await isolated?.settle?.()
         for(const m of matters.list()) for(const link of store.get(workChats(m.id))??[])
           if(!events.some(e=>e.type==='linked' && e.chat===link.threadId && e.matterId===m.id))
             log({type:'linked',chat:link.threadId,matterId:m.id})
@@ -352,7 +352,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         at:item.at,text,addressed:item.addressed,replyToMessageId:item.quotedMessageId }
       if(assessment){
         archive('dingtalk',{id:key(item.conversationId,item.messageId),kind:'message',group:item.conversationId,at:Date.parse(item.at),text,
-          direction:item.operator?'out':'in', detail:{message:item.messageId,sender:item.senderId,direct:message.addressed==='direct',
+          direction:item.self===null?undefined:item.operator?'out':kase.operator.id||item.self===false?'in':undefined, detail:{message:item.messageId,sender:item.senderId,direct:message.addressed==='direct',
             mention:message.addressed==='mention',quote:item.quotedMessageId}})
         if(item.seenLive)assessment.admit(message)
         else if(native.has(sequence))native.get(sequence)!.historical=true
@@ -362,6 +362,8 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
     const lastEnd=codex.reduce((end,t)=>t.endedAt&&Number.isFinite(Date.parse(t.endedAt))?Math.max(end,Date.parse(t.endedAt)):end,clock)
     await advance(lastEnd+TAIL_MS)
     await assessment.tick()
+    await inbox.drainWorkers()
+    await isolated?.settle?.()
     if(assessment) {
       const results=await assessment.view()
       for(const item of results.items.filter(m=>m.source==='dingtalk')) for(const result of item.results.filter(r=>r.effective)) {
@@ -398,7 +400,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       a.value->>'$.start' start,a.value->>'$.end' end,a.value->>'$.waitingFor' missing FROM change_event e
       LEFT JOIN assessment_result a ON a.input=e.id AND a.effective=1 ORDER BY e.seq,start`).all()
     const deliveries=store.db.prepare('SELECT request,attempt,queued,accepted,persisted,started,progress,ended,outcome,error FROM main_delivery ORDER BY rowid').all()
-    const workers=store.db.prepare('SELECT matter,generation,started,accepted,entered,decided,ended,error,decision,length(cast(notice AS blob)) bytes FROM worker_delivery ORDER BY rowid').all()
+    const workers=store.db.prepare('SELECT matter,generation,started,accepted,entered,visible,decided,ended,error,decision,length(cast(notice AS blob)) bytes FROM worker_delivery ORDER BY rowid').all()
     pending.push(...store.db.prepare('SELECT id,matter FROM matter_event WHERE handled IS NULL AND due<=?').all(clock))
     const diagnostics={...inbox.diagnostics,workerAttempts:workers.length,workers,pending,finals,missingFinals,outcomes,deliveries,matters:matters.list(true).length,tickets:store.tickets.list().length}
     const errors=[...transportError?[transportError]:diagnostics.failures,...pending.length?['pending changes: '+pending.length]:[],...missingFinals.length?['missing Codex finals: '+missingFinals.join(',')]:[]]

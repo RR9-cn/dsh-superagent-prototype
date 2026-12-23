@@ -23,7 +23,7 @@ function fixture(history: UserMessage[] = []) {
   ctx.reflect.provide('sessionPersistence', { open, flush })
   const delivery = new AgentDelivery(ctx)
   const signal = new AbortController()
-  const send = (id = 'request', mode: 'queue' | 'steer' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
+  const send = (id = 'request', mode: 'queue' | 'steer' | 'auto' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
   const inject = (id: string, summary: string) => delivery.send(agent, id, '{"settings_saved":"policy"}', { inject: summary }, signal.signal)
   const holds = (id: string) => delivery.holds(agent, id)
   const consume = (message: UserMessage) => {
@@ -143,4 +143,17 @@ it('tells whether the Session holds a message: one waiting in its inbox, one it 
   expect([f.inbox.nextStep.length, await f.holds('request')]).toEqual([0, true])
   const restored = fixture([f.steer.mock.calls[0]![0]])
   expect([await restored.holds('request'), await restored.holds('other')]).toEqual([true, false])
+})
+
+it('selects queue or steer at the actual send boundary and leaves queued inputs alone',async()=>{
+  const f=fixture()
+  Object.assign(f.agent,{status:'idle'})
+  await f.send('one','auto')
+  Object.assign(f.agent,{status:'running'})
+  await f.send('one','auto')
+  await f.send('two','auto')
+  expect(f.followup).toHaveBeenCalledOnce()
+  expect(f.steer).toHaveBeenCalledOnce()
+  expect(f.inbox.nextStep).toHaveLength(1)
+  expect(f.inbox.nextTurn).toHaveLength(1)
 })

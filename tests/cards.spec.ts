@@ -12,10 +12,10 @@ import { key, said, type Decision, type Thread, type Ticket, type Trigger } from
  */
 const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['Main only routes','orchestrator',['route_commit','不派工、不验收、不结案'],['matter_commit','work_commit']],
-  ['Workers own progression','worker',['matter_commit','matter_read','Codex'],['route_commit','orchestrator_report']],
+  ['Workers own progression','worker',['同轮可多次提交','matter_commit','matter_read','本轮就委托它','已有工单优先续办'],['route_commit','orchestrator_report']],
   ['Only the host verifies authority','admission',['historical material','visible evidence','executor capabilities']],
   ['Dispatch stays separate','dispatch',['every related ticket','host verifies authority','Never merge or deploy','Do not resend']],
-  ['Only planned work is dispatched','work',['doneWhen','targetRef','continue','accept','reject']],
+  ['Only planned work is dispatched','work',['doneWhen','targetRef','continue','accept','reject','让 Codex 先核实再推进']],
   ['Subscriptions are evidence only','subscriptions',['不能据此认定归属或授权']],
   ['Unknown sends cannot be repeated','handoff',['未确认投递只对账']],
   ['Workers do not send directly','replies',['不直接联系外部人员']],

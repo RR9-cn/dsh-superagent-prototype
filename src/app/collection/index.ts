@@ -284,6 +284,9 @@ export class Collection {
       .all(JSON.stringify(candidates), account, access.waterline)
     return new Set(rows.map(row => String(row.room)))
   }
+  accountFacts(message: NormalizedMessage) {
+    return message.ref.source === 'dingtalk' ? this.adapters.dingtalk?.accountFacts(message) ?? message : message
+  }
   canReadDingTalkConversation(group: string) {
     return this.accounts(true).dingtalk !== undefined && this.adapters.dingtalk?.permitsConversation(group) === true
   }

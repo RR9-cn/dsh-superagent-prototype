@@ -1,4 +1,4 @@
-import {drive} from './worker-driver.ts'
+import {drive,modelInput} from './worker-driver.ts'
 import { MainInbox } from '../src/app/main-inbox.ts'
 import { DeliveryCommands } from '../src/app/delivery-commands.ts'
 import { receiveDingTalk } from '../src/sources/dingtalk.ts'
@@ -683,7 +683,7 @@ it.each(['standalone','supply','continue'])('opens authenticated work on a verif
     expect(runtime.store.tickets.list()).toHaveLength(0)
   }
   const result=await invoke('route_commit',open)
-  expect(result).toMatchObject({result:{state:'applied'}})
+  expect(result).toMatchObject({result:{state:'applied',execution:'operations_recorded'}})
   await pending
   await runtime.idle()
   expect(runtime.store.db.prepare('SELECT kind FROM matter_decision').all()).toEqual([{kind:'open'}])
@@ -1150,6 +1150,36 @@ describe('native Main delegation', () => {
       reason:'补充证据',changes:[...(existing?[]:[create]),{op:'attach',matter,event:result.event},{op:'open',matter,evidence:[{event:result.event}],
         targetRef:workspace,goal,doneWhen:['给出原因和证据']}]}
   }
+  it('recovers an open recorded after update before turn end without scheduling a second ticket',async()=>{
+    const c=await plan(await startDirect({},'已核对',true))
+    const [attach,open]=c.changes
+    if(!open || !('matter' in open))throw Error('missing plan')
+    const {matter,...action}=open
+    const {result,followups,session}=await drive(runtime['inbox'],'route_commit',{
+      ...c,changes:[attach,{op:'update',matter,progress:'核对目标'}]
+    },{followups:[[action]],interruptBeforeEnd:true})
+    expect(result.state).toBe('applied')
+    expect(followups).toMatchObject([{state:'applied',execution:'operations_recorded'}])
+    await runtime.idle()
+    expect(runtime.store.db.prepare('SELECT 1 FROM worker_delivery WHERE session=? AND ended IS NULL').get(session)).toBeTruthy()
+    await startDirect({},'已核对',true)
+    const inbox=runtime['inbox']
+    const recovered:any[]=[]
+    inbox.workers.send=async(b,n,guard,accepted)=>{
+      guard()
+      if(b.prior)return 'resume'
+      accepted()
+      modelInput(inbox,b,n)
+      const card=JSON.parse(n)
+      if(card.recovery)recovered.push(card)
+      inbox.workers.end(b.session,'completed')
+    }
+    await inbox.drainWorkers()
+    expect(recovered[0]?.recovery.receipts).toMatchObject([{id:followups[0].operations[0].operation}])
+    expect(runtime.store.tickets.list()).toHaveLength(1)
+    expect(runtime.store.db.prepare('SELECT id FROM matter_dispatch').all()).toHaveLength(1)
+    expect(readFileSync(join(directory,'codex-direct-calls.jsonl'),'utf8').trim().split('\n')).toHaveLength(1)
+  })
   it('uses all and only the fragments assigned to the target matter',async()=>{
     const c=await plan(await startDirect({},'调查完毕',true))
     const [attach,open]=c.changes
@@ -1195,9 +1225,11 @@ describe('native Main delegation', () => {
     const ts=runtime.store.tickets.list()
     const old=ts.find(t=>t.title!==second.goal)!, current=ts.find(t=>t.title===second.goal)!, matter=old.matterId!
     expect(await editWork('stop-old',matter,[{op:'stop',ticket:old.id,assignment:old.assignments.at(-1)!.id}])).toMatchObject({state:'applied'})
-    expect(await editWork('early',matter,[{op:'close'}])).toMatchObject({state:'rejected'})
-    expect(await editWork('accept-new',matter,[{op:'accept',ticket:current.id,assignment:current.assignments.at(-1)!.id}])).toMatchObject({state:'applied'})
-    expect(await editWork('done',matter,[{op:'close'}])).toMatchObject({state:'applied'})
+    const {result,followups}=await drive(runtime['inbox'],'route_commit',{
+      commandId:'early',reason:'核对剩余交付',changes:[{op:'close',matter}]
+    },{followups:[[{op:'accept',ticket:current.id,assignment:current.assignments.at(-1)!.id}],[{op:'close'}]]})
+    expect(result.state).toBe('rejected')
+    expect(followups).toMatchObject([{state:'applied'},{state:'applied'}])
     expect(runtime.store.tickets.get(old.id)?.ended?.outcome).toBe('stopped')
   })
   it('holds a local note behind the unsent batch and cancels both on stop',async()=>{
@@ -1256,7 +1288,8 @@ describe('native Main delegation', () => {
     expect(result).toMatchObject({state:'applied',operations:[{state:'accepted'}]})
     const attempt=runtime.store.db.prepare('SELECT request,session,notice FROM worker_delivery WHERE decision=?').get(result.decisionId)!
     const worker=runtime['inbox'].tools(String(attempt.session)).find(t=>t.name==='matter_commit')!
-    const again=await worker.execute({...command,expected:JSON.parse(String(attempt.notice)).expected,request:attempt.request,changes:[{...target,matter:runtime.store.tickets.list()[0]!.matterId}]},new AbortController().signal)
+    const {matter:_,...change}=target as any
+    const again=await worker.execute({reason:command.reason,changes:[change]},new AbortController().signal,command.commandId)
     expect(again).toEqual({...result,locals:{}})
     expect((await invoke('route_commit',{...command,commandId:'duplicate'})).result.state).toBe('rejected')
     const t=runtime.store.tickets.list()[0]!
@@ -1279,12 +1312,10 @@ describe('native Main delegation', () => {
     expect(returned.assignments.at(-1)?.report?.summary).toContain('已核对样本')
     expect(!!returned.mandate.authorization).toBe(true)
     const receipt=(await invoke('operations_get',{id:result.operations[0].operation})).result
-    const event=Object.keys(command.expected.events)[0]!
-    const current=(await invoke('evidence_read',{event})).result
+    expect(receipt).not.toHaveProperty('expected')
     expect(receipt).toMatchObject({state:'completed',turn:'turn-0',matter:t.matterId,reportEvidence:{report:t.id},
-      assignment:returned.assignments.at(-1)!.id,
-      expected:{policy:command.expected.policy,events:{[event]:current.version},matters:{[t.matterId!]:receipt.revision}}})
-    expect((await invoke('route_commit',{commandId:'qa-accept',expected:receipt.expected,reason:'验收本次交付',
+      assignment:returned.assignments.at(-1)!.id})
+    expect((await invoke('route_commit',{commandId:'qa-accept',reason:'验收本次交付',
       changes:[{op:'accept',ticket:t.id,matter:t.matterId,assignment:receipt.assignment}]})).result.state).toBe('applied')
     // A completed ticket can no longer execute under the new settings, but remains readable.
     configure(workspace,'remind')
@@ -1478,7 +1509,7 @@ describe('native Main delegation', () => {
     expect(held).toMatchObject({state:'held',reason:'原执行已结束'})
     const receipt=(await invoke('operations_get',{id:root})).result
     expect(receipt).toMatchObject({operation:root,state:'completed',report:'review',summary:'已交付'})
-    expect((await invoke('route_commit',{commandId:'accept-original',reason:'核对原执行与未发材料',expected:receipt.expected,
+    expect((await invoke('route_commit',{commandId:'accept-original',reason:'核对原执行与未发材料',
       changes:[{op:'accept',ticket:t.id,matter,assignment:receipt.assignment}]})).result.state).toBe('applied')
     const duplicate=await editWork('duplicate-accept',matter,[{op:'accept',ticket:t.id,assignment:receipt.assignment}])
     expect(duplicate.operations).toMatchObject([{state:'already_decided'}])

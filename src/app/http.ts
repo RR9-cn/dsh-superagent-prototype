@@ -389,7 +389,7 @@ function routes(runtime: HttpHost): Routes {
       const {event}=z.object({event:z.string().min(1)}).strict().parse(await body())
       if(inaccessible().has(params.id))throw new RouteError(403,'来源读取权限已变化')
       const retried=!!store.db.prepare(`DELETE FROM worker_retry WHERE event=? AND EXISTS
-        (SELECT 1 FROM matter_event e JOIN matter_worker w ON e.matter=w.matter WHERE e.id=? AND e.matter=? AND e.handled IS NULL AND w.lease IS NULL)`).run(event,event,params.id).changes
+        (SELECT 1 FROM matter_event e JOIN matter_worker w ON e.matter=w.matter WHERE e.id=? AND e.matter=? AND e.handled IS NULL)`).run(event,event,params.id).changes
       if(retried)collection().assessment?.hint()
       return {retried}
     },

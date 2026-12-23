@@ -5,6 +5,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { key } from '../core/index.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import type { WorkerInbox } from './worker-inbox.ts'
 import { AgentDelivery } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -106,6 +107,33 @@ export class Sessions {
   private guard(id:string){
     if(this.host.masterId!==id||this.host.current?.()===false)throw Error('Main revoked')
   }
+  private observers:(()=>void)[]=[]
+  observeWorkers(workers:WorkerInbox){
+    this.observers.push(this.ctx.on('llm/stream',(options,next)=>{
+      if(!this.host.closing() && options.sessionId && !options.purpose && this.host.worker?.(options.sessionId)){
+        const messages=new Map<string,string>()
+        for(const m of options.messages) if(m.role==='user' && m.id && m.source?.kind==='dsh-superagent'){
+          const text=m.content.find(c=>c.type==='text')
+          if(text)messages.set(m.id,text.text)
+        }
+        workers.model(options.sessionId,messages,new Set(options.messages.flatMap(m=>m.role==='tool'&&!m.isError?[m.toolCallId]:[])))
+      }
+      return next()
+    },{prepend:true}),this.ctx.on('agent/status',({agent,status})=>{
+      if(status==='idle' && !this.host.closing() && this.host.worker?.(agent.id)) workers.idle(agent.id)
+    }))
+  }
+  // Only isolated playback waits. Idling one of the three active sessions may
+  // admit a different matter, so wait through the resulting drain as well.
+  async settleWorkers(drain?:()=>Promise<void>){
+    while(!this.host.closing()){
+      await drain?.()
+      const agents=[...this.bindings.keys()].filter(a=>this.host.worker?.(a.id) && a.status==='running')
+      if(!agents.length)break
+      await Promise.all(agents.map(a=>a.whenIdle()))
+    }
+    await this.ctx.sessionPersistence.flush()
+  }
   position(agent:Agent,request:string){return this.agentDelivery.position(agent,key(request))}
   async ensure(id: string, cwd: string, title: string,created?:()=>void): Promise<Agent> {
     const ctx = this.ctx
@@ -125,7 +153,7 @@ export class Sessions {
     return result.agent
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
-  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
+  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | 'auto' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
@@ -180,7 +208,7 @@ export class Sessions {
         execute: (args, execution) => {
           if(execution.agent!==agent || this.bindings.get(agent)!==binding || this.host.closing()) throw Error('Inactive Main')
           execution.signal.throwIfAborted()
-          return execute(schema.parse(args), execution.signal)
+          return execute(schema.parse(args), execution.signal, execution.callId)
         } }))
     }
   }
@@ -242,5 +270,5 @@ export class Sessions {
     }
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  dispose(): void { for(const off of this.observers.splice(0))off(); for (const agent of [...this.bindings.keys()]) this.release(agent) }
 }

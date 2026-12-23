@@ -22,6 +22,7 @@ import {
   LoadState,
   PageHead,
   Section,
+  SessionButton,
   StageMark,
   StatusHead,
   When,
@@ -693,7 +694,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
   )
   const main = record.tickets.find((t) => t.id === record.primary)
   const sources = record.sources ?? []
-  const events = [
+  const events: {at:string;title:string;text?:string;worker?:typeof record.workers[number]}[] = [
     ...detail.events.map((e) => ({
       at: e.at,
       id: e.kind==='message' ? e.id : undefined,
@@ -708,7 +709,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
               ? e.reason || e.step
               : e.text,
     })),
-    ...(record.workers??[]).map(w=>({id:w.id,at:w.at,title:'事项处理 · '+workerLabel(w),
+    ...(record.workers??[]).map(w=>({id:w.id,at:w.at,worker:w,title:'事项处理 · '+workerLabel(w),
       text:[w.reason,w.next&&'下一步 · '+w.next,w.attempts&&'失败次数 · '+w.attempts].filter(Boolean).join('\n')})),
     ...record.actions.map(a=>({id:String(a.id),at:String(a.at),title:'执行回执 · '+receiptLabel(a.state),
       text:[a.ticket,a.turn,a.reason].filter(Boolean).join(' · ')})),
@@ -785,6 +786,15 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
                         <b>{e.title}</b>
                         <time title={e.at}>{stamp(e.at)}</time>
                       </div>
+                      {'worker' in e && e.worker && <details>
+                        <summary>{e.worker.input} · 查看处理记录</summary>
+                        {e.worker.excerpt && <p>{e.worker.excerpt}</p>}
+                        {e.worker.ticket && <p>工单 {e.worker.ticket}</p>}
+                        {e.worker.entered && <p>送达会话 <When at={e.worker.entered} /></p>}
+                        {e.worker.visible && <p>模型读到 <When at={e.worker.visible} /></p>}
+                        {e.worker.decided && <p>处理完成 <When at={e.worker.decided} /></p>}
+                        <p>增量编号 {e.worker.id}</p>
+                      </details>}
                       <p style={{ whiteSpace: 'pre-wrap' }}>{e.text}</p>
                     </div>
                   </div>
@@ -813,13 +823,21 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
         <aside>
           <div className="box pad">
             <h2>关联会话</h2>
+            {record.worker && (
+              <div>
+                <p>DSH · 事项 Worker</p>
+                {record.worker.delivered
+                  ? <SessionButton sessionId={record.worker.sessionId} label="打开 Worker 会话" variant="outline" />
+                  : <p className="meta">已绑定，等待首次投递</p>}
+              </div>
+            )}
             {detail.chats.map((chat) => (
               <div key={chat.threadId}>
                 <p>Codex · {chat.title}</p>
                 <Codex id={chat.threadId} />
               </div>
             ))}
-            {!detail.chats.length && <p>还没有关联会话</p>}
+            {!record.worker && !detail.chats.length && <p>还没有关联会话</p>}
           </div>
           {!record.closed && (
             <div className="box pad">

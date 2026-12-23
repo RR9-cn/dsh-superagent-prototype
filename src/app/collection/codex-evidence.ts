@@ -51,6 +51,7 @@ export function putEvidence(journal: CollectionStore, partition: string, owner: 
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
   const changed=new Set<string>()
   for (const fact of facts) {
+    if (journal.beforeStart(fact.at)) continue
     const { at, ...detail } = fact
     const serialized = JSON.stringify(detail)
     const result=insert.run(partition, evidenceKey(fact), key(serialized), owner, fact.turn, workspace, file, fact.peer ?? null,

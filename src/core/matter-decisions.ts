@@ -3,13 +3,21 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Ticket } from './model.ts'
 
+// One current MainInbox owns a database. The owner schedules its kick after
+// the outer transaction commits. Duplicate inserts have no side effects.
+const consumers = new WeakMap<DatabaseSync, () => void>()
+export function onMatterFact(db: DatabaseSync, afterInsert: () => void) {
+  consumers.set(db, afterInsert)
+}
+
 export function enqueueFact(db: DatabaseSync, matter: string, id: string, ref: object, due: number) {
-  db.prepare('INSERT INTO matter_event(id,matter,value,due) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING').run(
+  const inserted = db.prepare('INSERT INTO matter_event(id,matter,value,due) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING').run(
     id,
     matter,
     JSON.stringify(ref),
     due,
   )
+  if (inserted.changes) consumers.get(db)?.()
 }
 
 export function queueDispatch(
@@ -75,7 +83,8 @@ export function directExecution(db: DatabaseSync, matter: string) {
   return db
     .prepare(
       `WITH links AS (
-    SELECT id fragment,input,0 candidate FROM assessment_result WHERE effective=1 AND value->>'$.target'=?
+    SELECT id fragment,input,0 candidate FROM assessment_result r WHERE effective=1 AND value->>'$.target'=?
+      AND NOT EXISTS (SELECT 1 FROM route_dispute WHERE fragment=r.id AND resolved IS NULL)
     UNION SELECT id,value->>'$.event',1 FROM matter_event WHERE matter=? AND handled IS NULL AND value->>'$.kind'='candidate' AND NOT EXISTS(SELECT 1 FROM assessment_result r WHERE r.id=matter_event.id))
     SELECT l.*,i.scope,i.version,i.conversation,i.turn_id,i.seq,i.added,o.workspace,o.role,o.value,o.trusted
     FROM links l JOIN assessment_input i ON i.id=l.input LEFT JOIN codex_observation o ON o.input=i.id
@@ -130,10 +139,31 @@ export function ticketExecution(db: DatabaseSync, ticket: string, assignment: st
   return { primary, additions, history, decisions }
 }
 
+// Keep the proposal's user-input boundary through countdown, retry and restart.
+// A later decision may consume the input, but cannot retroactively authorize an old plan.
+export function dispatchInputVersion(db: DatabaseSync, matter: string) {
+  const goal = db
+    .prepare("SELECT value->>'$.title' title,value->>'$.background' background FROM matter WHERE id=?")
+    .get(matter)
+  const latest = db
+    .prepare(
+      `SELECT id FROM matter_event WHERE matter=? AND (
+    value->>'$.operatorAction' IS NOT NULL OR value->>'$.kind' IN ('correction','withdrawn','confirmed','supplement')
+    OR (value->>'$.kind' IN ('attach','correct') AND coalesce(value->>'$.role','')!='assistant'))
+    ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(matter)
+  return key(JSON.stringify(goal), String(latest?.id ?? ''))
+}
+
 // Bind only external changes. The outbox, polling cursors and the Worker's own writes are not new evidence.
 export function executionVersion(db: DatabaseSync, matter: string, ticket?: string) {
   return key(
-    JSON.stringify(directExecution(db, matter).map(({ candidate, ...facts }) => facts)),
+    JSON.stringify(
+      directExecution(db, matter)
+        .filter((x) => !ticket || x.role !== 'assistant')
+        .map(({ candidate, ...facts }) => facts),
+    ),
     JSON.stringify(
       db
         .prepare(
@@ -146,6 +176,8 @@ export function executionVersion(db: DatabaseSync, matter: string, ticket?: stri
   )
 }
 export function executionCurrent(db: DatabaseSync, id: string) {
-  const row = db.prepare('SELECT matter,ticket,execution_version FROM matter_dispatch WHERE id=?').get(id)
-  return !!row && row.execution_version === executionVersion(db, String(row.matter), String(row.ticket))
+  const row = db.prepare(`SELECT d.matter,d.ticket,d.execution_version,m.value->>'$.inputVersion' inputVersion
+    FROM matter_dispatch d JOIN matter_decision m ON m.id=d.decision WHERE d.id=?`).get(id)
+  return !!row && (!row.inputVersion || row.inputVersion === dispatchInputVersion(db,String(row.matter))) &&
+    row.execution_version === executionVersion(db, String(row.matter), String(row.ticket))
 }

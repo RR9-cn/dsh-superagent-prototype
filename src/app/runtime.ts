@@ -242,7 +242,7 @@ export class Runtime extends Service implements SourceHost {
           await sessions.prompt(this.masterId,d.requestId,notice,d.mode,d.authorize,d.accepted)
         },
         this.lifetime,()=>policy().version,()=>this.paused()||this.closing(),async()=> (await codex?.projects()??[]).map(p=>({label:p.label,targetRef:p.path})))
-      inbox.workers.send=workerTransport(ctx,sessions,machine.stateDir,()=>this.masterId)
+      inbox.workers.send=workerTransport(ctx,sessions,machine.stateDir,()=>this.masterId,inbox.workers)
       effects.handle('main-card',async()=>{await inbox.publish()},{ordered:true})
       ctx.on('agent/inbox/inserted', ({agent,message}) => {
         if (agent.id === this.masterId && ctx.agents.get(agent.id) === agent) inbox.inserted(message)
@@ -368,18 +368,17 @@ export class Runtime extends Service implements SourceHost {
                 },
                 lifetime,()=>settingsPolicy(sandbox.settings(),sources).version,()=>lifetime.aborted,
                 async()=>[...new Set(kase.codex.map(c=>c.workspace))].map(targetRef=>({targetRef})))
-              evaluation.workers.send=workerTransport(ctx,isolated,cwd,()=>id)
+              evaluation.workers.send=workerTransport(ctx,isolated,cwd,()=>id,evaluation.workers)
               const unsubscribe=ctx.on('session/event',(session,event)=>{if(session.id===id)evaluation.observe(id,event);else evaluation.observeWorker(session.id,event)})
               const dispose=()=>{unsubscribe();stop.abort();isolated.dispose()}
               try{
                 const agent=await isolated.ensure(id,cwd,'SuperAgent isolated evaluation')
                 await initializeRoleModel(ctx,agent,reviewModel())
-                return {inbox:evaluation,dispose}
+                return {inbox:evaluation,dispose,settle:()=>isolated.settleWorkers(()=>evaluation.drainWorkers())}
               }catch(error){dispose();throw error}
             },
             projects:async()=>[...new Set(kase.codex.map(c=>c.workspace))].map(path=>({path,label:path})), localWorkspace: pluginCheckout() }, kase) })
         const dws = { cli: executable(direct.dingTalkCli, process.env.PATH ?? ''), profile: direct.dingTalkProfile }
-        const liveTrigger = store.db.prepare("SELECT value FROM trigger WHERE value ->> '$.meta.conversationId' = ? AND value ->> '$.meta.messageId' = ?")
         this.evals = evalApi(directory, runner, {
           history: async (conversationId, time) => {
             const data = readPilotJson(await pilotCommand(dws.cli, ['chat', '+messages-list', '--conversation-id', conversationId, '--time', time,
@@ -387,16 +386,9 @@ export class Runtime extends Service implements SourceHost {
               'DWS eval history') as { messages?: Record<string, string>[]; hasMore?: boolean; nextPage?: { time?: string } }
             return { messages: data.messages ?? [], ...(data.hasMore ? { hasMore: true } : {}), ...(data.nextPage?.time ? { nextTime: data.nextPage.time } : {}) }
           },
-          live: (conversationId, messageId) => {
-            const row = liveTrigger.get(conversationId, messageId) as { value?: string } | undefined
-            const trigger = row?.value ? JSON.parse(row.value) as { addressed?: 'mention' | 'direct'; meta?: { quotedMessageId?: string } } : undefined
-            return trigger ? { ...(trigger.addressed ? { addressed: trigger.addressed } : {}),
-              ...(trigger.meta?.quotedMessageId ? { quotedMessageId: trigger.meta.quotedMessageId } : {}) } : undefined
-          },
-          operator: () => {
-            const { operator: id, selfChat } = operatorChat(store)
-            return { id, selfChat }
-          },
+          live: (conversationId, messageId) => this.collection?.canReadDingTalkConversation(conversationId)
+            ? dingTalkCollection?.liveFacts(conversationId, messageId) : undefined,
+          operator: () => this.collection?.dingTalkAccess() ? dingTalkCollection?.verifiedAccount() ?? {} : {},
           turns: (workspace, threadId, since) => this.collection?.codexBusinessTurns(workspace,threadId,since) ?? Promise.resolve(undefined),
           codexReviews:(workspace,threadId,from,to)=>this.collection?.recordedCodexReviews(workspace,threadId,from,to)??Promise.resolve([]),
         })

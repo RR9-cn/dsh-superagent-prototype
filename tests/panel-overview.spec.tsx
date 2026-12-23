@@ -210,7 +210,7 @@ it('opens one matter from home with two linked tickets and readable evidence',as
       {id:'direct',thread:'session',turn:'repair',at,kind:'你在 Codex 推进',state:'running',text:'修复切片'},
       {id:'delegated',thread:'session',turn:'inspect',at,kind:'已委托 Codex',state:'completed',text:'核对原片'},
       {id:'accept',thread:'session',turn:'inspect',at,kind:'工单验收',state:'accept',text:'复现依据已核对',proof:'proof-v1'}
-    ],workers:[{id:'failed-1',state:'处理失败',at,attempts:3,actions:[],reason:'等待恢复会话',next:undefined}],mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
+    ],worker:{sessionId:'worker-mix',delivered:true},workers:[{id:'failed-1',input:'新消息',excerpt:'补充样本',entered:at,visible:at,decided:undefined,ticket:undefined,fragment:undefined,state:'处理失败',at,attempts:3,actions:[],reason:'等待恢复会话',next:undefined}],mine:false,sources:[{source:'DingTalk',group:'dm',reference:'m2',at,direct:true,senderName:'小李',conversationName:'李工',imageStatus:'unavailable'},
       {source:'Codex',group:'session',reference:'session',at,conversationName:'下载检查'}],primary:'0',version:1,id:'mix',title:'混剪排查',revision:1,progress:'正在查',next:'等原片',paused:false,closed:false,
       tickets:['排查上传','复核切片'].map((title,i)=>({id:String(i),title,updatedAt:at,action:undefined,stage:'working',retry:false,scope:i?undefined:{actions:['dispatch'],workspace:'/fixture',environment:'local',level:'ask',version:3,reason:'等待确认',evidence:['上传记录'],doneWhen:['提交排查报告']},summary:'已开始',question:undefined})),
       entries:[{id:'fact1',type:'fact',latest:{id:'v1',text:'机型已核实',at,sources:[]}}],
@@ -218,9 +218,14 @@ it('opens one matter from home with two linked tickets and readable evidence',as
   await mount()
   expect(text().match(/混剪排查/g)).toHaveLength(1)
   await click(find('混剪排查'))
+  await click('打开 Worker 会话')
+  expect(server.opened).toContain('worker-mix')
+  expect(text()).not.toContain('还没有关联会话')
   expect(text()).toContain('正在查')
   expect(text()).toContain('事项处理失败')
   expect(text()).toContain('等待恢复会话')
+  await click(find('新消息 · 查看处理记录','summary'))
+  for(const label of ['模型读到','送达会话','补充样本','增量编号 failed-1'])expect(text()).toContain(label)
   expect(find('重试这条进展')).toBeTruthy()
   expect(text()).toContain('钉钉群聊 · 产品讨论 · 小李')
   await click('关联信息')
@@ -241,10 +246,12 @@ it('shows an empty execution timeline without suggesting a ticket exists',async(
   server.matters=[{kind:'matter',id:'empty',title:'待核对资料',group:'waiting',at,action:'wait',next:'等资料',ticketCount:0,people:0,messages:0,chats:[]}]
   server.works.empty={kind:'matter',id:'empty',title:'待核对资料',group:'waiting',events:[],chats:[],
     matter:{at,action:'wait',progress:'',next:'等资料',background:'',reason:''},
-    aggregate:{execution:[],workers:[],mine:false,sources:[],primary:undefined,version:2,id:'empty',title:'待核对资料',revision:1,
+    aggregate:{execution:[],worker:{sessionId:'worker-empty',delivered:false},workers:[],mine:false,sources:[],primary:undefined,version:2,id:'empty',title:'待核对资料',revision:1,
       progress:'',next:'等资料',paused:false,closed:false,tickets:[],entries:[],changes:[],evidence:[],actions:[],turns:[],decisions:[]}}
   await mount()
   await click(find('待核对资料'))
+  expect(text()).toContain('已绑定，等待首次投递')
+  expect(text()).not.toContain('打开 Worker 会话')
   await click('执行与工单 0')
   expect(text()).toContain('还没有关联的 Codex 执行记录')
 })
