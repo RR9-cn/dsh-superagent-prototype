@@ -3,7 +3,7 @@
  * global DSH default.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, ModelSelectionProjectionState } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { RoleModelSchema, type RoleModel } from '../policy.ts'
@@ -14,7 +14,7 @@ import { RoleModelSchema, type RoleModel } from '../policy.ts'
 export function mainSessionModel(ctx: Context, masterId: string): RoleModel | null {
   const session = ctx.agents.get(masterId as SessionId)?.session
   if (!session) return null
-  const projected = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection')
+  const projected = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection') as ModelSelectionProjectionState | undefined
   // A temporary request route does not consume a different pending manual pick.
   let config = projected?.pending ?? projected?.lastUsed
   if (!projected) {
@@ -35,7 +35,7 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
 function configured(ctx: Context, agent: Agent) {
   const session = agent.session
   if (session.requestHeader()) return true
-  const state = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection')
+  const state = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection') as ModelSelectionProjectionState | undefined
   return state ? !!(state.pending || state.lastUsed) : session.snapshotEvents().some(e => e.type === 'model/selection')
 }
 

@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
-import { registerHttp } from '../src/app/http.ts'
+import { mateAuth, registerHttp } from '../src/app/http.ts'
 import { publishMateEndpoint } from '../src/app/mate.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
@@ -24,7 +24,7 @@ type Headers = Record<string, string | undefined>
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
   let handler: Handler = async () => {}
   const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
+  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost, "test-token")
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
@@ -79,8 +79,8 @@ it('announces the actual Mate endpoint privately and removes it on shutdown', ()
   const directory = mkdtempSync(join(tmpdir(), 'mate-endpoint-'))
   const path = join(directory, 'mate-endpoint.json')
   try {
-    const dispose = publishMateEndpoint(directory, 14567)
-    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ version: 1, port: 14567 })
+    const dispose = publishMateEndpoint(directory, 14567, 'secret')
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ version: 2, port: 14567, token: 'secret' })
     expect(statSync(path).mode & 0o777).toBe(0o600)
     dispose()
     expect(existsSync(path)).toBe(false)
@@ -288,4 +288,19 @@ it('persists exact trimmed subscription names across restarts and rejects blank 
     store.close()
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+it('keeps DSH peer authentication for the panel and scopes the rotating Mate token', () => {
+  const policy = (path: string, method = 'GET', token?: string) => mateAuth('live', {
+    transport: 'http', url: new URL('/orchestrator/api/' + path, 'http://127.0.0.1'),
+    method, headers: { 'x-mate-token': token },
+  })
+  expect(policy('mate/snapshot')).toBe('required')
+  expect(policy('mate/snapshot', 'GET', 'previous')).toBe('deny')
+  expect(policy('mate/snapshot', 'GET', 'live')).toBe('anonymous')
+  expect(policy('tickets/t/stop', 'POST', 'live')).toBe('anonymous')
+  expect(policy('tickets/t/retry', 'POST', 'live')).toBe('deny')
+  expect(policy('mate/snapshot', 'POST', 'live')).toBe('deny')
+  expect(policy('settings', 'GET', 'live')).toBe('deny')
+  expect(policy('settings')).toBe('required')
 })

@@ -1,3 +1,4 @@
+import { modelCatalog } from './catalog.ts'
 import {workerTransport} from './worker-runtime.ts'
 import { ReviewArchive } from './review-archive.ts'
 import {randomUUID} from 'node:crypto'
@@ -594,8 +595,13 @@ export class Runtime extends Service implements SourceHost {
   }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
-    this.disposers.push(registerHttp(this.ctx, this.httpHost()))
-    try { this.disposers.push(publishMateEndpoint(this.machine.stateDir, this.ctx.webServer.port)) }
+    const mateToken = randomUUID()
+    this.disposers.push(registerHttp(this.ctx, this.httpHost(), mateToken))
+    try {
+      const port = this.ctx.webServer.port
+      if (port === undefined) throw Error('DSH web server is not listening')
+      this.disposers.push(publishMateEndpoint(this.machine.stateDir, port, mateToken))
+    }
     catch (error) { this.ctx.logger.warn('Could not publish the Mate desktop endpoint: %s', String(error)) }
     this.collection.start()
 
@@ -666,7 +672,7 @@ export class Runtime extends Service implements SourceHost {
       listenerStop: () => runtime.dingTalkListener?.stop() ?? runtime.listenerStatus(),
       get setupProblem() { return setup.problem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => modelCatalog(this.ctx, this.masterId) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

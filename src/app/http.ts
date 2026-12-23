@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { MESSAGE_RESULTS, THREAD_FILTERS, TICKET_FILTERS, WORK_GROUPS, type Api, type ApiResponse, type RouteParams } from './api.ts'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from './catalog.ts'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
@@ -572,14 +572,26 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
-export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
+/** DSH 0.3 requires a Peer by default. Only the local companion's authenticated calls use its own credential. */
+export function mateAuth(token: string, request: import('@deepseek-ai/dsh-host-webserver').WebAuthRequest) {
+  const { headers, method, url, transport } = request
+  const supplied = headers instanceof Headers ? headers.get('x-mate-token') : headers['x-mate-token']
+  if (supplied === undefined || supplied === null) return 'required'
+  if (!token || supplied !== token || transport !== 'http') return 'deny'
+  const path = url.pathname
+  const allowed = method === 'GET'
+    ? /^\/orchestrator\/api\/(?:mate\/snapshot|(?:works|tickets)\/[^/]+)$/.test(path)
+    : method === 'POST' && /^\/orchestrator\/api\/(?:mate\/(?:quiet|initiative|steps\/(?:approve|hold)|matters\/dismiss|tickets\/[^/]+\/(?:accept-review|answer|wait-longer|visible-step|hold-step))|tickets\/[^/]+\/stop|matters\/[^/]+\/change)$/.test(path)
+  return allowed ? 'anonymous' : 'deny'
+}
+export function registerHttp(ctx: Context, runtime: HttpHost, mateToken: string): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
   const disposers = [
-    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
+    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: request => mateAuth(mateToken, request), handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (ctx.webServer.port === undefined || !sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))

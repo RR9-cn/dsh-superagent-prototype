@@ -210,7 +210,9 @@ With direct Codex configured, the plugin starts the DingTalk listener when the D
 
 ### Management API
 
-The panel uses a local HTTP API that agents can also call. `SETUP.md` uses it to save settings, and the service script reads `GET state`.
+DSH 0.3 requires an authenticated Peer for the panel API. A standalone request with only the management header can receive HTTP 401.
+
+Mate reads the private version 2 `mate-endpoint.json` before each request. Its `x-mate-token` rotates on plugin startup and only authorizes companion routes. Keep it out of logs. After restarting, check for HTTP 200 on the snapshot and open Mate to verify that it displays live data.
 
 Send requests to `http://127.0.0.1:<port>/orchestrator/api/` with `x-orchestrator-request: 1`. The host must be `127.0.0.1:<port>` or `localhost:<port>`. Missing headers or an `Origin` from another site receive 403.
 

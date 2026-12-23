@@ -325,6 +325,7 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
     private struct Endpoint: Decodable {
         let version: Int
         let port: Int
+        let token: String
     }
 
     private let endpointFile: URL
@@ -458,12 +459,13 @@ final class DSHClient: NSObject, URLSessionTaskDelegate {
 
     private func send<T: Decodable>(_ path: String, body: Data? = nil) async throws -> T {
         let endpoint = try decoder.decode(Endpoint.self, from: Data(contentsOf: endpointFile))
-        guard endpoint.version == 1, (1...65535).contains(endpoint.port),
+        guard endpoint.version == 2, UUID(uuidString: endpoint.token) != nil, (1...65535).contains(endpoint.port),
               let url = URL(string: "http://127.0.0.1:\(endpoint.port)/orchestrator/api/\(path)") else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
         request.setValue("1", forHTTPHeaderField: "x-orchestrator-request")
+        request.setValue(endpoint.token, forHTTPHeaderField: "x-mate-token")
         if let body {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

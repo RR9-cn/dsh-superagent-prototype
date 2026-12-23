@@ -135,12 +135,12 @@ export function mateSnapshot(store: Store, now = Date.now(), denied=new Set<stri
 }
 
 /** Announces the actual port after the web service is registered. The state-directory lock serializes owners. */
-export function publishMateEndpoint(directory: string, port: number): () => void {
+export function publishMateEndpoint(directory: string, port: number, token: string): () => void {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return () => {}
   const path = join(directory, 'mate-endpoint.json')
   const temporary = join(directory, `.mate-endpoint-${randomUUID()}`)
   try {
-    writeFileSync(temporary, JSON.stringify({ version: 1, port }), { mode: 0o600, flag: 'wx' })
+    writeFileSync(temporary, JSON.stringify({ version: 2, port, token }), { mode: 0o600, flag: 'wx' })
     renameSync(temporary, path)
   } finally {
     rmSync(temporary, { force: true })

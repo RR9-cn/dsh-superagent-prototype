@@ -3,7 +3,7 @@ import type { ChangeQuery, MessageQuery } from './collection/read.ts'
 import type { Collection } from './collection/index.ts'
 import type { CollectionFilter, CollectionSource } from './collection/store.ts'
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from './catalog.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'

@@ -126,6 +126,7 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/collection/jenkins-scope.ts` | Local Git origin discovery and Jenkins GitSCM binding |
 | `src/app/collection/jenkins-evidence.ts` | Bounded deployment evidence and conservative readiness model |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
+| `src/app/catalog.ts` | Provider and model discovery through the DSH 0.3 LLM service |
 | `src/app/mate.ts` | Read-only work and delivery snapshot for the Mate desktop companion, plus loopback endpoint discovery |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
