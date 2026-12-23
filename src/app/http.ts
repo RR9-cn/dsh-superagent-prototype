@@ -24,7 +24,6 @@ import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
-import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import type { DingTalkListenerStatus } from '../sources/dingtalk-listener.ts'
@@ -53,8 +52,6 @@ export interface HttpHost {
   readonly lifetime?: AbortSignal
   messageSenders?: ReturnType<typeof import('./dingtalk-origin.ts').messageSenders>
   dingTalkOriginLabels?(origin: DingTalkOrigin): Promise<DingTalkOriginLabels>
-  /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
-  readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
@@ -479,7 +476,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem),
-    'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
+    'GET search': ({ query }) => search(views(runtime), query.q ?? ''),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),

@@ -70,7 +70,7 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/evals/score.ts` | Scores a replay of the whole system message by message: what it did with each message, each field a confirmed label names, severe errors, the report per result, kind of message and action, draft labels from a replay, and how steady each message is over repeated replays |
 | `src/app/evals/runs.ts` | Replay runs: one at a time, each case replayed one to three times and judged in turn, saved as it goes |
 | `src/app/evals/api.ts` | The evaluation set, case building, editing and confirming labels, runs and results for the management API |
-| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
+| `src/app/notices.ts` | Main Session settings, prompts and subscription notices |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
@@ -107,8 +107,7 @@ scripts/worker-smoke 用临时 HOME 启动真实 DSH，模型输出固定，验�
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
-| `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
-| `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
+| `src/app/tools/tool.ts` | The `Tool` type, `tool` helper, and `AcknowledgementSchema` |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/collection/index.ts` | Read-only collector scheduling, checks, readback and source snapshots |
 | `src/app/collection/store.ts` | SQLite message versions, source cursors, logs and verified coverage |

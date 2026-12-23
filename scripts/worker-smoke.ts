@@ -5,6 +5,7 @@ import { messageId } from '../src/app/delivery.ts'
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import { enqueueFact } from '../src/core/matter-decisions.ts'
 import { Store } from '../src/app/store.ts'
+import { mainSessionModel, initializeRoleModel } from '../src/app/role-models.ts'
 import { Sessions } from '../src/app/sessions.ts'
 import { Prompts } from '../src/app/prompts.ts'
 import { Effects } from '../src/app/effects.ts'
@@ -139,7 +140,7 @@ export function apply(ctx: Context) {
     },
     { prepend: true },
   )
-  const send = workerTransport(ctx, sessions, root, () => id, inbox.workers)
+  const send = workerTransport(sessions, root, () => id, inbox.workers)
   let sent = 0
   inbox.workers.send = async (b, n, g, a) => {
     const card = JSON.parse(n)
@@ -171,7 +172,14 @@ export function apply(ctx: Context) {
   sessions.install()
   async function run() {
     const agent = await sessions.ensure(id, root, 'Offline Main')
+    const titles = ctx.get('sessionTitle')!
+    const projection = ctx.get('sessionProjections')!
+    assert(projection.stateOf(agent.session, 'modelSelection'))
     if (probing) {
+      if (probing === 'first') titles.rename(agent.session, 'Personal title')
+      await sessions.ensure(id, root, 'Do not replace')
+      assert.equal(titles.get(agent.session)?.title, 'Personal title')
+      assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'session/title').length, 2)
       const positions = () => Promise.all(['idle', 'tool', 'last'].map((r) => sessions.position(agent, r)))
       if (probing === 'first') {
         queue.push({ name: 'changes_list', args: {} })
@@ -215,6 +223,13 @@ export function apply(ctx: Context) {
           1,
         )
       }
+      const selection = { provider: 'offline', model: 'manual' }
+      const other = await sessions.ensure('manual-probe', root, 'Manual')
+      if (probing === 'first') other.session.append('model/selection', selection)
+      assert.deepEqual(mainSessionModel(ctx, other.id), selection)
+      await initializeRoleModel(ctx, other, () => { throw Error('must not reseed') })
+      assert.equal(other.session.snapshotEvents().filter(e => e.type === 'model/selection').length, 1)
+      await ctx.sessionPersistence.flush()
       console.log(
         'OFFLINE probe',
         probing,

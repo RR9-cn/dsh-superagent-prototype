@@ -1,6 +1,5 @@
 /** Overview view: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow. */
-import { reasonText, ticketStage, type Decision, type Thread } from '../../core/index.ts'
-import type { Health } from '../../sources/host.ts'
+import { ticketStage, type Decision, type Thread } from '../../core/index.ts'
 import type { SetupProblem } from '../../setup.ts'
 import { anyoneAllowed } from '../../policy.ts'
 import { following,primaryTickets } from '../matter-return.ts'
@@ -24,15 +23,6 @@ function unjudged(store: Store, since: string): { thread: Thread; decision: Deci
     if (store.decisions.byThread(thread.key).at(-1)?.id !== decision.id) return []
     return [{ thread, decision }]
   })
-}
-/** Reports error health when any thread has an undismissed `unavailable` eval from the last hour without a newer decision or active eval. */
-export function evalsHealth(store: Store, now = Date.now()): Health {
-  const since = new Date(now - 3_600_000).toISOString()
-  const open = unjudged(store, since)
-  if (!open.length) return { state: 'ready', detail: 'No unavailable Eval in the last hour' }
-  const latest = open[0]!.decision
-  return { state: 'error', at: latest.at, detail: `${open.length} Eval(s) unavailable in the last hour without a later judgement; `
-    + `the latest on ${latest.threadKey}: ${reasonText(latest.reason)}` }
 }
 /**
  * Builds the operator overview: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow.

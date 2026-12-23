@@ -77,6 +77,19 @@ export function recordReceipt(
     .run(state, turn, id, ticket, assignment, turn).changes
 }
 
+// Live execution and isolated replay retain the same immutable delivery version.
+export function recordResult(db: DatabaseSync, operation: string, matter: string, ticketId: string,
+  assignment: string, threadId: string, turn: string, final: string) {
+  const digest=key(final)
+  const prior=db.prepare('SELECT * FROM codex_result WHERE operation=? OR (thread=? AND turn=?)').get(operation,threadId,turn)
+  if(!prior)db.prepare('INSERT INTO codex_result VALUES(?,?,?,?,?,?,?)')
+    .run(operation,matter,ticketId,assignment,threadId,turn,digest)
+  else if(prior.digest!==digest || prior.operation!==operation || prior.matter!==matter || prior.ticket!==ticketId || prior.assignment!==assignment || prior.thread!==threadId || prior.turn!==turn){
+    db.prepare("UPDATE matter_dispatch SET receipt=json_set(coalesce(receipt,'{}'),'$.resultConflict',1),reason='结果版本冲突，请核对原会话' WHERE id=?").run(operation)
+    enqueueFact(db,matter,key(operation,digest),{kind:'conflict',operation,digest},0)
+  }
+}
+
 /** The view contains references only. Body reads must recheck scope and fragment boundaries. */
 export function directExecution(db: DatabaseSync, matter: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='assessment_result'").get()) return []

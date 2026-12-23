@@ -166,10 +166,10 @@ export class Engine {
    */
   unsubscribe(thread: string): boolean { return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, 'person')) }
   /**
-   * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
+   * A person or the matter Worker stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
    * @throws UserError when the ticket is unknown.
    */
-  stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+  stopTicket(ticketId: string, reason?: string, by: 'human' | 'worker' = 'human'): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason, by)) }
 
   /** A local operator accepts the displayed result, with an explicit reason when overriding failed automatic acceptance. */
   acceptReview(ticketId: string, updatedAtMs: number, reason?: string): void {

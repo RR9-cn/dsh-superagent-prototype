@@ -1,3 +1,4 @@
+import {workerHistory,workerStatus} from '../src/app/worker-inbox.ts'
 import {enqueueFact} from '../src/core/matter-decisions.ts'
 import { drive,modelInput } from './worker-driver.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -741,6 +742,10 @@ it.each([true, 'shared'] as const)('retries only the chosen fragment after recov
   await f.inbox.drainWorkers()
   expect(new Set(seen).size).toBe(2)
   expect(f.db.prepare('SELECT * FROM worker_retry').all()).toHaveLength(2)
+  expect(workerHistory(f.store, f.mid)[0]?.state).toBe('等待自动重试')
+  f.db.prepare('UPDATE worker_retry SET attempts=3,due=?').run(Number.MAX_SAFE_INTEGER)
+  expect(workerHistory(f.store, f.mid)[0]?.state).toBe('需手动重试')
+  expect(workerStatus(f.store, f.mid)).toContain('需手动重试')
   f.inbox.workers.send = undefined
   expect(await f.source.retry(f.e.id, String(f.rows[0]!.id))).toBe(true)
   expect(f.db.prepare('SELECT event FROM worker_retry').all()).toEqual([{ event: f.rows[1]!.id }])

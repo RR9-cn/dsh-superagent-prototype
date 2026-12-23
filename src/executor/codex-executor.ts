@@ -2,7 +2,7 @@ import {CodexWatch} from './codex-watch.ts'
 import {position, appended,hiddenAnswerProof,terminalAnswerPrecedesInput,type Snapshot} from './codex-position.ts'
 import {propose,scopeCurrent,holdDispatch,evidenceCurrent} from '../app/delivery-commands.ts'
 import { reconcileCopies } from '../app/codex-routing.ts'
-import { enqueueFact, recordReceipt, executionCurrent } from '../core/matter-decisions.ts'
+import { enqueueFact, recordResult, recordReceipt, executionCurrent } from '../core/matter-decisions.ts'
 import { workStep, vetoReason } from '../app/work-steps.ts'
 
 
@@ -905,6 +905,10 @@ export class CodexExecutor implements Executor {
         this.queue(ticketId)
         return
       }
+      if(ticket.matterId&&turn.status==='completed'&&turn.final?.trim()&&threadId){
+        recordResult(db, operation.id, ticket.matterId, ticketId, operation.assignment, threadId, turn.id, turn.final)
+        if(this.collection?.assessment?.publish)reconcileCopies(db,Date.now())
+      }
       const line = turn.final?.split('\n').find(value => value.startsWith('DSH_RESULT '))
       let result: z.infer<typeof resultSchema> | undefined
       const legacy = operation.prompt.split('\n\n').at(-1)?.startsWith('In the final answer, also give a single line beginning with DSH_RESULT ')
@@ -912,7 +916,7 @@ export class CodexExecutor implements Executor {
       const completed = turn.status === 'completed' && result?.outcome === 'completed' && result.evidence.length > 0
       const asked = !completed && turn.status === 'completed' ? parseQuestion(turn.final) : undefined
       if (asked?.question) {
-        // A question for the requester is not a result to accept: it waits for their answer.
+        // Preserve the question alongside the completed turn for Worker review.
         this.save(ticketId, { ...confirmed, turnId: turn.id, state: 'review', reviewChecked: true, acceptanceTurn: turn.id })
         engine.report(ticketId, { state: 'waiting', question: asked.question,requiresApproval:asked.requiresApproval!==false,
           summary: observedReport({ status: 'completed', final: asked.text }).summary })
@@ -920,7 +924,7 @@ export class CodexExecutor implements Executor {
       }
       const parsed = !completed && turn.status === 'completed' ? parseWaiting(turn.final) : undefined
       if (parsed?.waiting) {
-        // A wait on someone else is not a result to accept: it stays idle until a follow-up arrives or the wait falls due.
+        // Keep the waiting reminder until review or follow-up.
         this.save(ticketId, { ...confirmed, turnId: turn.id, state: 'review', reviewChecked: true, acceptanceTurn: turn.id })
         const waited = engine.report(ticketId, { state: 'waiting', question: null,
           summary: observedReport({ status: 'completed', final: parsed.text }).summary })
@@ -932,17 +936,6 @@ export class CodexExecutor implements Executor {
       this.save(ticketId, finished)
       if (unverified) db.prepare('UPDATE matter_dispatch SET reason=? WHERE id=?').run(unverified, operation.id)
       engine.report(ticketId, { ...observedReport(turn), ...(unverified ? { summary: unverified } : {}), question: null })
-      if(ticket.matterId&&turn.status==='completed'&&turn.final&&threadId){
-        const digest=key(turn.final)
-        const prior=db.prepare('SELECT * FROM codex_result WHERE operation=? OR (thread=? AND turn=?)').get(operation.id,threadId,turn.id)
-        if(!prior)db.prepare('INSERT INTO codex_result VALUES(?,?,?,?,?,?,?)')
-          .run(operation.id,ticket.matterId,ticketId,operation.assignment,threadId,turn.id,digest)
-        else if(prior.digest!==digest || prior.operation!==operation.id || prior.thread!==threadId || prior.turn!==turn.id){
-          db.prepare("UPDATE matter_dispatch SET receipt=json_set(coalesce(receipt,'{}'),'$.resultConflict',1),reason='结果版本冲突，请核对原会话' WHERE id=?").run(operation.id)
-          enqueueFact(db,ticket.matterId,key(operation.id,digest),{kind:'conflict',operation:operation.id,digest},0)
-        }
-        if(this.collection?.assessment?.publish)reconcileCopies(db,Date.now())
-      }
     })
   }
 }

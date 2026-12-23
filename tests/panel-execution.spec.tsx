@@ -27,7 +27,7 @@ it('lists Tickets and matters under Work by whom they wait on, with the Executor
   expect(text()).toContain(zh['work.matter.waiting'])
   await click(pill(zh['work.group.done']))
   expect(text()).toContain('旧工单')
-  expect(text()).toContain(zh['outcome.stopped'])
+  expect(text()).toContain(zh['outcome.humanStop'])
   expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual(['执行中 2 / 3', '排队 0'])
   // The pause is its own action: an Execution settings draft started before it still saves.
   await click(find(zh['tab.settings'], '.dt-status-head button'))
@@ -217,7 +217,7 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
   await mount()
   await click(zh['tab.execution'])
   await click(pill(zh['work.group.done']))
-  expect(all('.dt-ticket-stage').map(stage => stage.textContent)).toEqual([zh['outcome.merged'], zh['outcome.stopped']])
+  expect(all('.dt-ticket-stage').map(stage => stage.textContent)).toEqual([zh['outcome.merged'], zh['outcome.humanStop']])
   await click('已合并的工单')
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh['outcome.merged'])
   expect(text()).toContain(zh['outcome.merged'])
@@ -225,7 +225,11 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
   server.ticketDetails.t3 = { ...server.ticketDetails.t3, ended: { at: '2026-09-21T00:00:00Z', by: 'human', outcome: 'stopped',
     reason: '不需要了' } }
   await remount(en)
-  expect(all('.dt-hint').map(hint => hint.textContent).find(line => line?.includes(en['outcome.stopped']))).toMatch(/Stopped by a person: 不需要了$/)
+  expect(all('.dt-hint').map(hint => hint.textContent).find(line => line?.includes(en['outcome.humanStop']))).toMatch(/Stopped by a person: 不需要了$/)
+  server.ticketDetails.t3 = { ...server.ticketDetails.t3, ended: { at: '2026-09-21T00:00:00Z', by: 'worker', outcome: 'stopped', reason: '目标已撤回' } }
+  await remount(zh)
+  expect(text()).toContain(zh['outcome.workerStop'])
+  expect(text()).toContain('目标已撤回')
 })
 
 it('sends one stop for a double click on Confirm', async () => {

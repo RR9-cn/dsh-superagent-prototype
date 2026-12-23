@@ -195,6 +195,9 @@ function executionTimeline(store:Store,matter:Matter,children:Ticket[]){
       if(latest && report)rows.push({id:'report'+op.id,thread:rows.at(-1)!.thread,turn:String(op.turn),at:report.at,kind:'工单报告',
         state:report.state,text:preview(report.summary,400),proof:String(op.result??op.id)})
     }
+    if(t.ended?.outcome==='stopped') rows.push({id:'stop'+t.id,at:t.ended.at,thread:String(binding?.thread??''),turn:'',
+      kind:t.ended.by==='worker'?'事项助手停止工单':t.ended.by==='human'?'人工停止工单':'执行器停止工单',
+      state:'stopped',text:t.title,reason:t.ended.reason})
     for(const d of decisions){
       const external=store.db.prepare("SELECT * FROM external_result WHERE ticket=? AND decision=?").get(t.id,d.decision!)
       const origin=history.findLast(r=>r.assignment===d.assignment && r.turn && !r.parent)
@@ -325,7 +328,7 @@ export function workDetail(host: ViewHost, id: string, turns: Record<string, rea
       actions:t.mandate.authorization.actions,version:t.mandate.authorization.version,level:t.mandate.authorization.level,
       evidence:t.mandate.authorization.facts.map(f=>f.text.slice(0,140)),doneWhen:t.brief?.doneWhen,
       reason:store.db.prepare('SELECT reason FROM matter_dispatch WHERE ticket=? ORDER BY rowid DESC LIMIT 1').get(t.id)?.reason?.toString()
-    }}:{},stage:ticketStage(t).stage,action:ticketAction(t),updatedAt:t.updatedAt,question:t.attention?.question,retry:canRetry(t),summary:t.assignments.at(-1)?.report?.summary})),
+    }}:{},...(t.ended?{ended:t.ended}:{}),stage:ticketStage(t).stage,action:ticketAction(t),updatedAt:t.updatedAt,question:t.attention?.question,retry:canRetry(t),summary:t.assignments.at(-1)?.report?.summary})),
     evidence:store.db.prepare('SELECT source,version,reason,at FROM matter_evidence WHERE matter=? ORDER BY at DESC LIMIT 50').all(owner!),
     decisions:store.db.prepare(`SELECT id,kind,at,value->>'$.hold' hold,coalesce(nullif(value->>'$.hold',''),value->>'$.plan.reason') reason,
       value->>'$.plan.action.question' question FROM matter_decision WHERE matter=? ORDER BY rowid DESC LIMIT 50`).all(owner!),

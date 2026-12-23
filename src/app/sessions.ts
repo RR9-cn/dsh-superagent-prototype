@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { key } from '../core/index.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { WorkerInbox } from './worker-inbox.ts'
+import { initializeRoleModel, mainSessionModel } from './role-models.ts'
 import { AgentDelivery } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -35,11 +36,7 @@ export interface SessionsHost {
   tools(agent: Agent): Tool[]
 }
 
-/**
- * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
- * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
- */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void } }
+interface SessionBinding { disposers: (() => void)[] }
 
 /** The main Session preset defined by the bundle patch. */
 export const WORKER_PRESET='dsh-superagent-worker'
@@ -57,7 +54,7 @@ declare module '@deepseek-ai/cordis' {
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
-  /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
+  /** Decorated agents mapped to their registered disposers until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
@@ -65,6 +62,7 @@ export class Sessions {
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
+    this.observers.push(this.agentDelivery.dispose)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', async ({ text }, requestId) => {
       const id=host.masterId
@@ -76,21 +74,21 @@ export class Sessions {
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
-    ctx.on('agent/disposed', ({ agent }) => {
+    this.observers.push(ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
-    })
-    ctx.on('session/event', (session, event) => {
+    }))
+    this.observers.push(ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-    })
-    ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    }))
+    this.observers.push(ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined }))
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
-    ctx.inject(['agentPresets'], child => {
+    const presetsScope = ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const agent = ctx.agents.get(sessionId as SessionId)
         const required=this.host.worker?.(sessionId)?WORKER_PRESET:sessionId===this.host.masterId?ROUTER_PRESET:undefined
@@ -99,11 +97,11 @@ export class Sessions {
         presets.select(agent, required).catch(() => {})
       })
     })
-    ctx.on('agent/status', ({ agent, status }) => {
+    this.observers.push(() => { void presetsScope.dispose() })
+    this.observers.push(ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
-    })
+    }))
   }
-  /** Resolves or creates session `id` in workspace `cwd`, decorates it with prompts/skills/tools, and renames it to `title`. */
   private guard(id:string){
     if(this.host.masterId!==id||this.host.current?.()===false)throw Error('Main revoked')
   }
@@ -134,28 +132,38 @@ export class Sessions {
     }
     await this.ctx.sessionPersistence.flush()
   }
+  async seedModel(agent: Agent, main: () => string) {
+    const binding = this.bindings.get(agent)
+    if (!binding) throw Error('Session already released')
+    await initializeRoleModel(this.ctx, agent, () => mainSessionModel(this.ctx, main()), binding.disposers)
+  }
   position(agent:Agent,request:string){return this.agentDelivery.position(agent,key(request))}
   async ensure(id: string, cwd: string, title: string,created?:()=>void): Promise<Agent> {
     const ctx = this.ctx
+    let fresh = false
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: this.host.worker?.(id)?WORKER_PRESET:ROUTER_PRESET })
+      fresh = true
       created?.()
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
     await this.decorate(result.agent)
 
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    const titles = ctx.get('sessionTitle')
+    if (titles) {
+      if (!titles.get(result.agent.session)) titles.rename(result.agent.session, title)
+    } else if (fresh) await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
-  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | 'auto' | { inject: string }, authorize?: () => void,
+  async prompt(sessionId: string | Agent, requestId: string, text: string, mode: 'queue' | 'steer' | 'auto' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
-    const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+    const result = typeof sessionId === 'string' ? await this.ctx.sessionController.resolveAgent(sessionId as SessionId) : { agent: sessionId }
     if ('error' in result) throw result.error
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
@@ -259,16 +267,21 @@ export class Sessions {
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
   }
-  /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
+  /** Releases registrations for `agent` in reverse order (LIFO). */
   private release(agent: Agent): void {
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
-    binding.skills?.dispose()
     for (const dispose of binding.disposers.splice(0).reverse()) {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
     }
   }
-  /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for(const off of this.observers.splice(0))off(); for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  /** Rotation revokes old bindings. The transport and its observers live until shutdown. */
+  releaseBindings(): void {
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+  }
+  dispose(): void {
+    this.releaseBindings()
+    for (const off of this.observers.splice(0)) off()
+  }
 }

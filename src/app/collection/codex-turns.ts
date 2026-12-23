@@ -32,14 +32,9 @@ export function foldCodexTurns(changes: CodexChange[]): CodexTurn[] {
     if (!records.has(change.record.id)) first.set(change.record.id,change.seq)
     records.set(change.record.id, change)
   }
-  const groups = new Map<string, CodexChange[]>()
-  for (const change of records.values()) {
-    const id = change.record.detail?.turn
-    if (typeof id !== 'string' || !id) continue
-    const rows = groups.get(id) ?? []
-    rows.push(change)
-    groups.set(id, rows)
-  }
+  const valid = [...records.values()].filter((c): c is CodexChange & { record: { detail: { turn: string } } } =>
+    typeof c.record.detail?.turn === 'string' && !!c.record.detail.turn)
+  const groups = Map.groupBy(valid, c => c.record.detail.turn)
   return [...groups].map(([id, rows]): CodexTurn => {
     rows.sort((a,b) => a.record.at - b.record.at || first.get(a.record.id)! - first.get(b.record.id)!)
     const starts = rows.filter(row => row.record.kind === 'turn-started')

@@ -1,6 +1,6 @@
 import {messageId} from '../delivery.ts'
 import { foldCodexTurns,type CodexChange } from '../collection/codex-turns.ts'
-import { executionCurrent } from '../../core/matter-decisions.ts'
+import { executionCurrent, recordResult } from '../../core/matter-decisions.ts'
 import {holdDispatch,evidenceCurrent} from '../delivery-commands.ts'
 import {MainInbox} from '../main-inbox.ts'
 import type { Matter } from '../matter-memory.ts'
@@ -22,7 +22,7 @@ import { Effects } from '../effects.ts'
 import { DeliveryCommands, dispatchScope, standaloneWorkspace, approveCommand, activateSupplement } from '../delivery-commands.ts'
 
 import { selectedMatterChat } from '../work-keys.ts'
-import {parseQuestion} from '../ticket-waiting.ts'
+import {parseQuestion,parseWaiting} from '../ticket-waiting.ts'
 import { attribution, workChats } from '../attribution.ts'
 import { following, turnVersion } from '../matter-return.ts'
 import type { Collection } from '../collection/index.ts'
@@ -54,7 +54,7 @@ export type ReplayEvent = { at: string } & (
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string })
 
-export interface WorkSnapshot { matterId?:string; kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string; action?: Matter['action']; next?: string; planState?: Matter['planState'] }
+export interface WorkSnapshot { matterId?:string; kind: 'ticket' | 'matter'; id: string; title: string; messages: string[]; chats: string[]; ended?: string; endedBy?: NonNullable<Ticket['ended']>['by']; action?: Matter['action']; next?: string; planState?: Matter['planState'] }
 export interface ReplayOutcome {
   timeline?: {at:string;matterId:string;ticketId:string;question?:string;following:boolean;progress:string}[]
   events: ReplayEvent[]; works: WorkSnapshot[]; calls: number; error?: string
@@ -219,7 +219,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         const latest=link?turnsOf(ref).at(-1):undefined
         return {workspace,targetRef:ref,dispatch:dispatchScope(store,workspace,mid).result,canResume:!link||latest?.status==='completed',latest:latest&&{id:latest.id,by:latest.by,status:latest.status,version:turnVersion(latest)}}
       },
-      stop:t=>engine.stopTicket(t.id),notify:(_id,text)=>log({type:'notice',text})})
+      stop:(t,reason)=>engine.stopTicket(t.id,reason,'worker'),notify:(_id,text)=>log({type:'notice',text})})
     assessment.publish=()=>inbox.publish(true)
     await assessment!.tick()
     const recordedFinals=new Set<string>()
@@ -293,17 +293,27 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
       // DSH's own Codex chats report a finished turn once its recorded end has passed.
       for (const [ticketId, threadId] of boundChat) {
         for (const turn of codex.filter(item => item.threadId === threadId && item.by === 'dsh' && item.endedAt && Date.parse(item.endedAt) <= clock)) {
-          if (reported.has(turn.turnId) || store.tickets.get(ticketId)?.ended) continue
+          const ticket=store.tickets.get(ticketId)
+          const identity=key(threadId,turn.turnId)
+          if (reported.has(identity) || !ticket?.matterId || ticket.ended || ticket.codexTarget?.workspace!==turn.workspace) continue
           const operation=store.db.prepare("SELECT id,assignment FROM matter_dispatch WHERE ticket=? AND parent_dispatch IS NULL AND state='delivered' ORDER BY rowid LIMIT 1").get(ticketId)
           if(!operation)continue
           const access=sourceAccess('codex')
           const subscription={scope:key('codex',access.connection,access.principal,access.generation),thread:threadId,after:access.waterline,at:clock}
-          store.db.prepare("UPDATE matter_dispatch SET state='completed',turn=?,receipt=? WHERE id=?")
-            .run(turn.turnId,JSON.stringify({subscription}),operation.id!)
+          const completed=turn.status==='completed'
+          store.db.prepare("UPDATE matter_dispatch SET state=?,turn=?,receipt=? WHERE id=?")
+            .run(completed?'completed':'failed',turn.turnId,JSON.stringify({subscription}),operation.id!)
           store.db.prepare('INSERT OR REPLACE INTO codex_ticket_binding VALUES(?,?)').run(ticketId,JSON.stringify({workspace:turn.workspace,threadId,turnId:turn.turnId}))
-          reported.add(turn.turnId)
+          reported.add(identity)
+          if (!completed) {
+            engine.report(ticketId,{state:'failed',summary:turn.status,question:null})
+            continue
+          }
+          if(turn.final?.trim()) recordResult(store.db,String(operation.id),ticket.matterId,ticketId,String(operation.assignment),threadId,turn.turnId,turn.final)
+          const wait=parseWaiting(turn.final,clock)
           const asked=parseQuestion(turn.final)
           const report:WorkerReport=asked.question?{state:'waiting',question:asked.question,requiresApproval:asked.requiresApproval!==false,summary:asked.text}
+            : wait.waiting?{state:'waiting',question:null,summary:wait.text}
             : { state: 'review', question: null, summary: (turn.final ?? 'Codex 本轮结束。').slice(0, 1500) }
           try { engine.report(ticketId, report) } catch (error) { log({ type: 'error', message: String(error).slice(0, 300) }) }
         }
@@ -386,7 +396,7 @@ export async function replayCase(host: ReplayHost, kase: EvalCase): Promise<Repl
         messages: [ticket.origin.triggerId, ...ticket.origin.triggerIds, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])]
           .flatMap(id => (meta => meta ? [meta.messageId] : [])(dingTalkMeta(store.triggers.get(id)?.meta))).concat(attributed(ticket.id)),
         chats: [...new Set([...(boundChat.get(ticket.id) ? [boundChat.get(ticket.id)!] : []), ...picked(ticket.id)])],
-        ...(ticket.ended ? { ended: ticket.ended.outcome } : {}) })),
+        ...(ticket.ended ? { ended: ticket.ended.outcome, endedBy:ticket.ended.by } : {}) })),
       ...matters.list(true).map(matter => ({ kind: 'matter' as const, id: matter.id, title: matter.title,
         messages: [...new Set([...matter.sources.filter(source => source.source === 'DingTalk').map(source => source.reference), ...attributed(matter.id), ...filed(matter.id)])],
         chats: picked(matter.id),

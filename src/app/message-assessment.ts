@@ -1,3 +1,4 @@
+import { composerOpening, type CollectedRecord } from './collection/store.ts'
 import { indexInput, observeInputs, reconcileCopies, routeMessage } from './codex-routing.ts'
 import type { ThreadTurn } from '../executor/codex-thread-log.ts'
 import { turnVersion } from './matter-return.ts'
@@ -128,6 +129,25 @@ export class MessageAssessmentConsumer {
     if (!latest || latest.by === 'other' || latest.status !== 'completed' || !latest.endedAt ||
         latest.endedAt > Date.parse(at) || !await this.ownsTurn(link.threadId, latest.id, matter)) return
     return { workspace: link.workspace, threadId: link.threadId, operatorTurn: { id: latest.id, version: turnVersion(latest) } }
+  }
+
+  // Existing bound conversations deliberately have no discovery-time author inference.
+  // Recheck the assigned full opening input under current access, without changing trusted or sentBy.
+  async takeoverOpening(fragment: string, matter: string, workspace: string, thread: string, turn: ThreadTurn) {
+    if (!turn.text || turn.by !== 'operator' || turn.status !== 'completed') return
+    const evidence = await this.evidence(fragment)
+    if (!evidence || evidence.matter !== matter || evidence.text !== turn.text) return
+    const db = this.store.db
+    const row = db.prepare(`SELECT c.account,c.value FROM assessment_result r JOIN assessment_input i ON i.id=r.input
+      JOIN collection_record c ON c.seq=i.seq AND c.id=i.ref AND c.source=i.source
+      WHERE r.id=? AND r.effective=1 AND r.value->>'$.target'=? AND r.value->>'$.start'=0 AND r.value->>'$.end'=?
+      AND i.source='codex' AND i.status='done' AND i.version=? AND i.conversation=? AND i.turn_id=? AND c.scope=?`)
+      .get(fragment,matter,evidence.text.length,evidence.version,thread,turn.id,workspace)
+    if (!row) return
+    const record = JSON.parse(String(row.value)) as CollectedRecord
+    if (record.group !== thread || record.detail?.turn !== turn.id || record.text !== turn.text ||
+        !composerOpening(db,String(row.account),workspace,record)) return
+    return { fragment, version:evidence.version }
   }
 
   async ownsTurn(thread:string, turn:string, matter:string) {

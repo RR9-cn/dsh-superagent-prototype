@@ -12,7 +12,7 @@ export interface WorkerSnapshot {
 export interface WorkerStep extends WorkerSnapshot {
   pendingVersions: Map<string, WorkerSnapshot>
   decisions: Map<string, string>
-  failures: Map<string, { error: string; inputs: string[] }>
+  failures: Map<string, { error: string; inputs: string[]; wait: boolean }>
   requests: string[]
   events: Batch['events']
 }
@@ -209,7 +209,7 @@ export class WorkerInbox {
     this.check(session)
     if (this.steps.get(session) !== step) throw Error('模型步骤已变化')
   }
-  failed(session: string, error: string, action = 'commit', refs: string[] = []) {
+  failed(session: string, error: string, action = 'commit', refs: string[] = [], wait = false) {
     const { events, failures } = this.step(session)
     const matched = events.filter((e) => {
       const x = JSON.parse(e.value)
@@ -219,7 +219,7 @@ export class WorkerInbox {
     const inputs = (matched.length ? matched : events.filter((e) => JSON.parse(e.value).kind !== 'candidate')).map(
       (e) => e.id,
     )
-    failures.set(action, { error, inputs })
+    failures.set(action, { error, inputs, wait: wait && !!matched.length })
   }
   resolved(session: string, action: string) {
     this.steps.get(session)?.failures.delete(action)
@@ -306,8 +306,12 @@ export class WorkerInbox {
     const db = this.store.db
     const step = this.steps.get(session)
     if (!step) return
+    const waiting = new Set<string>()
     const failed = new Map<string, string>()
-    for (const failure of step.failures.values()) for (const id of failure.inputs) failed.set(id, failure.error)
+    for (const failure of step.failures.values()) for (const id of failure.inputs) {
+      failed.set(id, failure.error)
+      if (failure.wait) waiting.add(id)
+    }
     this.store.atomic(() => {
       const binding = this.binding(session)
       if (!binding) return
@@ -325,13 +329,13 @@ export class WorkerInbox {
           : code === 'MALFORMED_RESPONSE'
             ? malformedResponse
             : '会话中断 · ' + reason
-        this.retry(request, error, true)
+        this.retry(request, error, true, completed ? waiting : undefined)
       }
     })
     this.steps.delete(session)
     this.reads.delete(session)
   }
-  private retry(request: string, error: string, entered = false) {
+  private retry(request: string, error: string, entered = false, waiting?: Set<string>) {
     const db = this.store.db
     this.sent.delete(request)
     if (
@@ -346,7 +350,7 @@ export class WorkerInbox {
     for (const row of db.prepare('SELECT id FROM matter_event WHERE lease=? AND handled IS NULL').all(request))
       db.prepare(
         `INSERT INTO worker_retry VALUES(?,1,?,?) ON CONFLICT(event) DO UPDATE SET attempts=attempts+1,error=excluded.error,due=CASE WHEN attempts>=2 THEN 9007199254740991 ELSE excluded.due END`,
-      ).run(row.id!, error, this.now() + 30000)
+      ).run(row.id!, error, waiting?.has(String(row.id)) ? null : this.now() + 30000)
   }
   // Once idle, recheck both DSH queues and persisted history before deciding
   // whether to resume, or resend the exact same payload under its original ID.
@@ -363,15 +367,18 @@ export class WorkerInbox {
     const db = this.store.db,
       now = this.now()
     return this.store.atomic(() => {
+      // NULL retry due waits for fresh evidence on this matter. A manual retry deletes only its own row.
       const rows = db
         .prepare(
           `SELECT w.matter,w.session,w.generation,e.id,e.value,d.request,d.notice,d.ended,d.snapshot,d.entered,d.visible,d.error
         FROM matter_worker w JOIN matter_event e ON e.matter=w.matter JOIN matter m ON m.id=w.matter
         LEFT JOIN worker_retry r ON r.event=e.id LEFT JOIN worker_delivery d ON d.request=e.lease AND d.session=w.session AND d.generation=w.generation
-        WHERE e.handled IS NULL AND e.due<=? AND coalesce(r.due,0)<=? AND NOT coalesce(m.value->>'$.paused',0)
+        WHERE e.handled IS NULL AND e.due<=? AND (r.event IS NULL OR r.due<=? OR
+          (r.due IS NULL AND EXISTS(SELECT 1 FROM matter_event n WHERE n.matter=e.matter
+            AND n.handled IS NULL AND n.lease IS NULL AND n.due<=?))) AND NOT coalesce(m.value->>'$.paused',0)
         ORDER BY e.rowid`,
         )
-        .all(now, now)
+        .all(now, now, now)
       for (const session of this.active) if (!this.binding(session)) this.active.delete(session)
       const occupied = new Set(this.active)
       const batches = new Map<string, Batch>()
@@ -521,6 +528,10 @@ export function currentWorker(store: Store, matter: string) {
   return row?.session ? { sessionId: String(row.session), delivered: !!row.delivered } : undefined
 }
 
+function retryState(due: unknown) {
+  return due == null ? '等待新进展' : Number(due) === Number.MAX_SAFE_INTEGER ? '需手动重试' : '等待自动重试'
+}
+
 export function workerHistory(store: Store, matter?: string, event?: string) {
   const db = store.db
   // Unary + removes TEXT affinity so SQLite can probe the JSON expression index.
@@ -530,7 +541,7 @@ export function workerHistory(store: Store, matter?: string, event?: string) {
       `SELECT e.id,e.handled,e.due,e.value->>'$.kind' kind,e.value->>'$.operatorAction' operatorAction,
     e.value->>'$.fragment' fragment,e.value->>'$.ticket' ticket,d.request,d.started,d.accepted,d.visible,d.error,
     CASE WHEN e.handled=d.decision OR c.id IS NOT NULL OR e.handled LIKE 'no-change:%' THEN e.handled END decision,
-    d.entered,coalesce(json_extract(d.snapshot,'$.outcomes.' || json_quote(e.id)),d.decided) decided,c.proposal->>'$.reason' reason,c.proposal->'$.changes' changes,r.attempts
+    d.entered,coalesce(json_extract(d.snapshot,'$.outcomes.' || json_quote(e.id)),d.decided) decided,c.proposal->>'$.reason' reason,c.proposal->'$.changes' changes,r.attempts,r.due retryDue
     FROM matter_event e LEFT JOIN worker_delivery d ON d.request=e.lease
     LEFT JOIN worker_retry r ON r.event=e.id LEFT JOIN command_receipt c ON json_extract(c.result,'$.decisionId')=+e.handled
     WHERE (e.handled IS NOT NULL OR e.due<=?) ${matter === undefined ? '' : 'AND e.matter=?'} ${event === undefined ? '' : 'AND e.id=?'}
@@ -570,7 +581,7 @@ export function workerHistory(store: Store, matter?: string, event?: string) {
           : row.handled
             ? '已失效'
             : row.error
-              ? '处理失败'
+              ? retryState(row.retryDue)
               : row.visible
                 ? '处理中'
                 : row.entered
@@ -591,9 +602,9 @@ export function workerStatus(store: Pick<Store, 'db'>, matter: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='worker_delivery'").get()) return
   const row = db
     .prepare(
-      `SELECT d.error,d.entered FROM matter_event e LEFT JOIN worker_delivery d ON d.request=e.lease
-    WHERE e.matter=? AND e.handled IS NULL AND e.due<=? ORDER BY d.error IS NOT NULL DESC LIMIT 1`,
+      `SELECT d.error,d.entered,r.due retryDue FROM matter_event e LEFT JOIN worker_delivery d ON d.request=e.lease LEFT JOIN worker_retry r ON r.event=e.id
+    WHERE e.matter=? AND e.handled IS NULL AND e.due<=? ORDER BY d.error IS NOT NULL DESC,r.due DESC LIMIT 1`,
     )
     .get(matter, Date.now())
-  return !row ? undefined : row.error ? '事项处理失败，可在面板重试' : row.entered ? '正在核对新进展' : '等待处理新进展'
+  return !row ? undefined : row.error ? retryState(row.retryDue) : row.entered ? '正在核对新进展' : '等待处理新进展'
 }

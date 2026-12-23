@@ -32,7 +32,7 @@ import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, type EngineForSettings, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { settingsPolicy } from '../policy.ts'
-import { initializeRoleModel, mainSessionModel } from './role-models.ts'
+import { mainSessionModel } from './role-models.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import { executable, type Deployment, type Machine } from '../deployment.ts'
@@ -45,7 +45,6 @@ import { DingTalkListener, type DingTalkListenerStatus } from '../sources/dingta
 import { DINGTALK, dingTalkKind, dingTalkRequesterConfirmation, receiveDingTalk, type DingTalkIntake, type DingTalkIntakeResult } from '../sources/dingtalk.ts'
 import { family, KV } from '../kv.ts'
 import { Store } from './store.ts'
-import { TextCache } from './cache.ts'
 import { CodexConnection } from './codex-connection.ts'
 import { Effects, PollAgain } from './effects.ts'
 import { pilotCommand } from '../infra/pilot-cli.ts'
@@ -141,7 +140,6 @@ export class Runtime extends Service implements SourceHost {
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   masterId: string
-  private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
   private releaseLock?: () => Promise<void>
@@ -242,7 +240,7 @@ export class Runtime extends Service implements SourceHost {
           await sessions.prompt(this.masterId,d.requestId,notice,d.mode,d.authorize,d.accepted)
         },
         this.lifetime,()=>policy().version,()=>this.paused()||this.closing(),async()=> (await codex?.projects()??[]).map(p=>({label:p.label,targetRef:p.path})))
-      inbox.workers.send=workerTransport(ctx,sessions,machine.stateDir,()=>this.masterId,inbox.workers)
+      inbox.workers.send=workerTransport(sessions,machine.stateDir,()=>this.masterId,inbox.workers)
       effects.handle('main-card',async()=>{await inbox.publish()},{ordered:true})
       ctx.on('agent/inbox/inserted', ({agent,message}) => {
         if (agent.id === this.masterId && ctx.agents.get(agent.id) === agent) inbox.inserted(message)
@@ -368,12 +366,12 @@ export class Runtime extends Service implements SourceHost {
                 },
                 lifetime,()=>settingsPolicy(sandbox.settings(),sources).version,()=>lifetime.aborted,
                 async()=>[...new Set(kase.codex.map(c=>c.workspace))].map(targetRef=>({targetRef})))
-              evaluation.workers.send=workerTransport(ctx,isolated,cwd,()=>id,evaluation.workers)
+              evaluation.workers.send=workerTransport(isolated,cwd,()=>id,evaluation.workers)
               const unsubscribe=ctx.on('session/event',(session,event)=>{if(session.id===id)evaluation.observe(id,event);else evaluation.observeWorker(session.id,event)})
               const dispose=()=>{unsubscribe();stop.abort();isolated.dispose()}
               try{
                 const agent=await isolated.ensure(id,cwd,'SuperAgent isolated evaluation')
-                await initializeRoleModel(ctx,agent,reviewModel())
+                await isolated.seedModel(agent,()=>this.masterId)
                 return {inbox:evaluation,dispose,settle:()=>isolated.settleWorkers(()=>evaluation.drainWorkers())}
               }catch(error){dispose();throw error}
             },
@@ -459,7 +457,7 @@ export class Runtime extends Service implements SourceHost {
             JSON.stringify([...(direct?.workspaces??[])].sort()),await assessment.fingerprint()),
           rotate:async id=>{
             ctx.agents.get(this.masterId as SessionId)?.cancel({kind:'user'},{keepInbox:false})
-            sessions.dispose()
+            sessions.releaseBindings()
             this.masterId=id
             store.set(KV.runtime.masterId,id)
             await sessions.ensure(id,machine.stateDir,'dsh-superagent orchestrator',()=>inbox.sessionReady(true))
@@ -489,9 +487,10 @@ export class Runtime extends Service implements SourceHost {
               Date.parse(ticket.createdAt)-60000,ticket.id)
             const turn=turns?.find(t=>t.id===turnId)
             if (!valid() || !turn || turn.by!=='dsh' || turn.status!=='completed') return
-            return {turn:turn.id,latest:turns?.at(-1)?.id===turn.id,checks:acceptanceEvidence(turn.items)}
+            return {turn:turn.id,latest:turns?.at(-1)?.id===turn.id,checks:acceptanceEvidence(turn.items).map(check=>({...check,
+              output:check.output.length>240?check.output.slice(0,120)+' […] '+check.output.slice(-120):check.output}))}
           },
-          stop:t=>engine.stopTicket(t.id,'Worker stopped delivery')})
+          stop:(t,reason)=>engine.stopTicket(t.id,reason,'worker')})
         assessment.publish=async()=>{
           if(this.paused())inbox.ledger.pause(true)
           if(!effects.pending('main-card','changes'))effects.enqueue('main-card','changes',{})
@@ -651,8 +650,8 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, get masterId(){return runtime.masterId}, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, setup, passes } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, get masterId(){return runtime.masterId}, ready,
       approved:id=>{
         const ticket=store.tickets.get(id),assignment=ticket?.assignments.at(-1)
         if(ticket && assignment)executor.start(ticket,assignment)

@@ -257,28 +257,7 @@ export class CollectionStore {
     const db = this.store.db
     if (db.prepare(`SELECT 1 FROM codex_ticket_binding WHERE value ->> '$.threadId'=? AND value ->> '$.workspace'=?`)
       .get(record.group, scope)) return false
-    const rows = db.prepare(`SELECT value FROM collection_record WHERE source='codex' AND account=?
-      AND value ->> '$.group'=? AND value ->> '$.detail.turn'=? AND scope=? ORDER BY seq`)
-      .all(account, record.group, String(turn), scope)
-    let start: string | undefined
-    let found = false
-    for (const row of rows) {
-      const item = JSON.parse(String(row.value)) as CollectedRecord
-      const d = item.detail
-      if (item.work || d?.rolloutIdentity !== rolloutIdentity || d.principal !== principal) return false
-      if (item.kind === 'turn-started' || item.id === record.id) {
-        if (item.partial || d.origin !== 'operator' || d.initiatedBy !== 'operator' || d.identityConflict ||
-          d.conflict || d.quoteConflict || d.sentBy || item.at > record.at) return false
-        if (item.kind === 'turn-started') {
-          if (start && start !== item.id) return false
-          start = item.id
-        } else {
-          if (!start || d.nativeId !== nativeId || item.text !== record.text || item.at !== record.at) return false
-          found = true
-        }
-      } else if (!found || (item.kind === 'user-message' && (item.at <= record.at || d.nativeId === nativeId))) return false
-    }
-    return found
+    return composerOpening(db, account, scope, record)
   }
   /** task_complete can repeat a response_item. Match only inside the same verified rollout and turn. */
   hasAssistantBody(account: string, record: CollectedRecord, seq: number) {
@@ -443,4 +422,32 @@ export class CollectionStore {
       { seq: number; source: CollectionSource; at: number; kind: string; detail: string }[]
     return { items, total }
   }
+}
+
+/** Recheck every recorded revision. This proves only the opening message, never dispatch authority. */
+export function composerOpening(db: Store['db'], account: string, scope: string, record: CollectedRecord) {
+  const { turn, nativeId, rolloutIdentity, principal } = record.detail ?? {}
+  if (record.kind !== 'user-message' || !record.group || !turn || !record.id || !rolloutIdentity || !principal || record.work) return false
+  const rows = db.prepare(`SELECT value FROM collection_record WHERE source='codex' AND account=?
+    AND value ->> '$.group'=? AND value ->> '$.detail.turn'=? AND scope=? ORDER BY seq`)
+    .all(account, record.group, String(turn), scope)
+  let start: string | undefined
+  let found = false
+  for (const row of rows) {
+    const item = JSON.parse(String(row.value)) as CollectedRecord
+    const d = item.detail
+    if (item.work || d?.rolloutIdentity !== rolloutIdentity || d.principal !== principal) return false
+    if (item.kind === 'turn-started' || item.id === record.id) {
+      if (item.partial || d.origin !== 'operator' || d.initiatedBy !== 'operator' || d.identityConflict ||
+        d.conflict || d.quoteConflict || d.sentBy || item.at > record.at) return false
+      if (item.kind === 'turn-started') {
+        if (start && start !== item.id) return false
+        start = item.id
+      } else {
+        if (!start || d.nativeId !== nativeId || item.text !== record.text || item.at !== record.at) return false
+        found = true
+      }
+    } else if (!found || (item.kind === 'user-message' && (item.at <= record.at || (nativeId && d.nativeId === nativeId)))) return false
+  }
+  return found
 }

@@ -178,6 +178,17 @@ export function dingTalkNotices(host: {
       effects.enqueue('dingtalk-notify', id, { ticketId: ticket.id, kind, key })
     }
   }
+  async function recordDelivery(id: string, taskId: string, source: { ticketId: string } | { workId: string; text: string }) {
+    const status = sendStatus.safeParse(await dws(['chat', '+messages-query-send-status', '--open-task-id', taskId],
+      'DWS notice status')).data
+    if (!status) throw new Later('Waiting for DingTalk to deliver the notice.', 3000)
+    const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
+    store.atomic(() => {
+      store.set(receipt(id), { state: 'sent', messageId, conversationId })
+      store.set(sentNotice(messageId), { ...('ticketId' in source ? source : { ticketId: '', workId: source.workId }), conversationId, at: new Date().toISOString() })
+    })
+    host.collected?.({ conversationId, messageId, ...('ticketId' in source ? { work: source.ticketId } : { work: source.workId, text: source.text }), at: Date.now() })
+  }
   effects.handle('dingtalk-notify', async ({ ticketId, kind, key }, id) => {
     const previous = store.get(receipt(id))
     if (previous?.state === 'sent' || previous?.state === 'skipped') return
@@ -213,15 +224,7 @@ export function dingTalkNotices(host: {
       }
       store.set(receipt(id), { state: 'sending', taskId })
     }
-    const status = sendStatus.safeParse(await dws(['chat', '+messages-query-send-status', '--open-task-id', taskId],
-      'DWS notice status')).data
-    if (!status) throw new Later('Waiting for DingTalk to deliver the notice.', 3000)
-    const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
-    store.atomic(() => {
-      store.set(receipt(id), { state: 'sent', messageId, conversationId })
-      store.set(sentNotice(messageId), { ticketId, conversationId, at: new Date().toISOString() })
-    })
-    host.collected?.({ conversationId, messageId, work: ticketId, at: Date.now() })
+    await recordDelivery(id, taskId, { ticketId })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   // A message about a piece of work rather than a ticket's notice chain, such as a step it is about to take in a matter's chat.
   effects.handle('dingtalk-say', async ({ text, workId }, id) => {
@@ -240,15 +243,7 @@ export function dingTalkNotices(host: {
       taskId = sent.result.result.openTaskId
       store.set(receipt(id), { state: 'sending', taskId })
     }
-    const status = sendStatus.safeParse(await dws(['chat', '+messages-query-send-status', '--open-task-id', taskId],
-      'DWS notice status')).data
-    if (!status) throw new Later('Waiting for DingTalk to deliver the notice.', 3000)
-    const { openConversationId: conversationId, openMessageId: messageId } = status.messageRef
-    store.atomic(() => {
-      store.set(receipt(id), { state: 'sent', messageId, conversationId })
-      store.set(sentNotice(messageId), { ticketId: '', conversationId, at: new Date().toISOString(), workId })
-    })
-    host.collected?.({ conversationId, messageId, work: workId, at: Date.now(), text })
+    await recordDelivery(id, taskId, { workId, text })
   }, { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   const say = (id: string, text: string, workId: string) => {
     if (!operator || store.get(receipt(id)) || effects.pending('dingtalk-say', id)) return

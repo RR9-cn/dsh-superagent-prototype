@@ -30,8 +30,9 @@ function deliveryId(message: UserMessage): string | undefined {
  */
 export class AgentDelivery {
   private readonly seen = new WeakMap<Session, Seen>()
+  readonly dispose: () => void
   constructor(private readonly ctx: Context) {
-    ctx.on('session/event', (session, event) => {
+    this.dispose = ctx.on('session/event', (session, event) => {
       if (event.type !== 'user/message') return
       const id = deliveryId(event.data)
       if (id) this.seen.get(session)?.ids.add(id)
@@ -65,8 +66,7 @@ export class AgentDelivery {
     return seen.ids.has(id)?'seen' as const:'missing' as const
   }
   async holds(agent: Agent, requestId: string): Promise<boolean> {
-    const id = messageId(requestId)
-    return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
+    return (await this.position(agent, requestId)) !== 'missing'
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | 'auto' | { inject: string }, signal: AbortSignal, authorize?: () => void,

@@ -14,14 +14,13 @@ import { RoleModelSchema, type RoleModel } from '../policy.ts'
 export function mainSessionModel(ctx: Context, masterId: string): RoleModel | null {
   const session = ctx.agents.get(masterId as SessionId)?.session
   if (!session) return null
-  const events = session.snapshotEvents()
-  let config: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } | undefined
-  for (let index = events.length - 1; index >= 0 && !config; index--) {
-    const event = events[index]!
-    if (event.type === 'model/selection') config = event.data as ModelSelection
-    else if (event.type === 'request/header') config = session.requestHeader()?.config
+  const projected = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection')
+  // A temporary request route does not consume a different pending manual pick.
+  let config = projected?.pending ?? projected?.lastUsed
+  if (!projected) {
+    const last = session.snapshotEvents().findLast(e => e.type === 'model/selection' || e.type === 'request/header')
+    config = last?.type === 'model/selection' ? last.data : session.requestHeader()?.config
   }
-  config ??= session.requestHeader()?.config
   return RoleModelSchema.safeParse({ provider: config?.provider, model: config?.model,
     ...(config?.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}) }).data ?? null
 }
@@ -33,16 +32,25 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
 }
 
-/** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
+function configured(ctx: Context, agent: Agent) {
+  const session = agent.session
+  if (session.requestHeader()) return true
+  const state = ctx.get?.('sessionProjections')?.stateOf(session, 'modelSelection')
+  return state ? !!(state.pending || state.lastUsed) : session.snapshotEvents().some(e => e.type === 'model/selection')
+}
+
+/** Seed only an unconfigured Session. Recheck after provider resolution for concurrent manual picks or deliveries. */
+export async function initializeRoleModel(ctx: Context, agent: Agent, source: RoleModel | null | (() => RoleModel | null), disposers?: (() => void)[]): Promise<void> {
+  if (!source || configured(ctx, agent)) return
+  const model = typeof source === 'function' ? source() : source
   if (!model) return
-  if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
   const selected = await resolveRoleModel(ctx, model)
+  if (configured(ctx, agent)) return
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)
   let initial = true
   let assembled: ModelSelection | undefined
-  agent.ctx.effect(() => {
+  const release = agent.ctx.effect(() => {
     const disposers = [
       agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
         const selection = initial ? selected : undefined
@@ -62,5 +70,6 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     ]
     return () => disposers.forEach(dispose => dispose())
   })
+  disposers?.push(release)
   await ctx.sessionPersistence.flush()
 }

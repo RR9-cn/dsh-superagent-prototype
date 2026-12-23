@@ -30,7 +30,7 @@ function fixture(history: UserMessage[] = []) {
     inbox.nextStep.splice(0); inbox.nextTurn.splice(0)
     ctx.emit('session/event', agent.session, event(message))
   }
-  return { agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
+  return { delivery, agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
 }
 
 it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, deduplicating pending and consumed messages', async mode => {
@@ -156,4 +156,12 @@ it('selects queue or steer at the actual send boundary and leaves queued inputs 
   expect(f.steer).toHaveBeenCalledOnce()
   expect(f.inbox.nextStep).toHaveLength(1)
   expect(f.inbox.nextTurn).toHaveLength(1)
+})
+
+it('stops consuming live session events after replay disposal', async () => {
+  const f = fixture()
+  await f.send('late')
+  f.delivery.dispose()
+  f.consume(f.inbox.nextStep[0]!)
+  expect(await f.holds('late')).toBe(false)
 })

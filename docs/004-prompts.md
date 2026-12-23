@@ -39,7 +39,7 @@ On an explicit human request, the main Session can also save overrides with `orc
 
 An override records which built-in text it was based on. Upgrades preserve the team's text. If the default changes, the panel marks the part **Default updated** and shows the difference beside the team's text. The team can keep its text, use the new default or edit it. Parts without overrides automatically follow new defaults.
 
-The main Session can read affected part names in `orchestrator_read prompts`, under `default_changed`.
+Check changed defaults in prompt settings. The main Session receives a revision notice.
 
 ## Assembly and precedence
 

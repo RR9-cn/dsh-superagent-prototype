@@ -6,9 +6,14 @@ import type { DotState, IconName, TagTone } from './controls.tsx'
 
 export interface Mark { label: string; tone: TagTone; dot: DotState; icon: IconName }
 
+export function outcomeLabel(t: T, ended: TicketSummary['ended']) {
+  if (ended?.outcome === 'stopped' && ended.by !== 'executor') return t(ended.by === 'worker' ? 'outcome.workerStop' : 'outcome.humanStop')
+  return valueLabel(t, 'outcome', ended?.outcome)
+}
+
 export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ended'>): Mark {
   switch (ticket.stage) {
-    case 'ended': return { label: valueLabel(t, 'outcome', ticket.ended?.outcome), tone: 'neutral', dot: 'idle', icon: 'stop' }
+    case 'ended': return { label: outcomeLabel(t, ticket.ended), tone: 'neutral', dot: 'idle', icon: 'stop' }
     case 'person': {
       const action = ticket.action
       const failed = action === 'failed' || action === 'acceptance_failed'

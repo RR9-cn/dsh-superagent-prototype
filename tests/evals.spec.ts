@@ -236,3 +236,35 @@ it('replays a wrong ordinary assignment through Worker handback, Main correction
   expect(result.works.find(w => w.title === disable)?.messages).toEqual(['disable', 'reminder'])
   expect(result.diagnostics?.tickets).toBe(0)
 })
+
+it.each(['accept','stop','failed'] as const)('replays the actual Worker terminal path %s',async mode=>{
+  const {controls}=await import('./fixtures/attribution-1404.ts')
+  const kase=controls[0]!
+  const message=kase.signals.find((s):s is DingTalkSignal=>s.kind==='dingtalk')!
+  const at=(seconds:number)=>new Date(Date.parse(message.at)+seconds*1000).toISOString()
+  const decisions:any[]=[]
+  const replay=await replayCase(host({
+    settings:SettingsSchema.parse({executor:{autonomy:{version:1,ceiling:'direct',rules:[]}}}),
+    projects:async()=>[{path:'/work/a',label:'a'}],
+    transport:async(notice,tools,signal)=>{
+      const card=JSON.parse(notice)
+      if (!card.delta) {
+        const {policy,events:[e]}=card
+        await tools.find(t=>t.name==='route_commit')!.execute({commandId:'route',reason:'original',expected:{policy,events:{[e.id]:e.version}},
+          changes:[{op:'create',local:'one',title:'核查差异'},{op:'attach',event:e.id,matter:'one'}]},signal)
+        return
+      }
+      const ticket=card.tickets?.[0]
+      if(ticket && !ticket.report)return
+      const change=ticket?{op:mode==='stop'?'stop':'accept',ticket:ticket.ticket,assignment:ticket.assignment}
+        :{op:'open',targetRef:'/work/a',goal:'核查差异',doneWhen:['列出差异'],evidence:[{event:card.delta[0].event}]}
+      decisions.push(await tools.find(t=>t.name==='matter_commit')!.execute({reason:'核对差异表',changes:[change]},signal))
+    }
+  }),{...kase,signals:[{...message,seenLive:true},{kind:'codex',role:'dsh',by:'dsh',workspace:'/work/a',threadId:'chat',turnId:'one',
+    at:at(90),endedAt:at(120),tools:1,status:mode==='failed'?'failed':'completed',final:'差异表见附录。\nDSH_QUESTION {"requiresApproval":false,"question":"还要导出吗？"}'}]})
+  expect(decisions,JSON.stringify({decisions,works:replay.works,error:replay.error})).toMatchObject([{state:'applied'},{state:mode==='failed'?'rejected':'applied'}])
+  const ticket=replay.works.find(w=>w.kind==='ticket')
+  if(mode==='failed')expect(ticket?.ended).toBeUndefined()
+  else expect(ticket).toMatchObject(mode==='stop'?{ended:'stopped',endedBy:'worker'}:{ended:'completed',endedBy:'executor'})
+  expect(replay.works.find(w=>w.kind==='matter')?.ended).toBeUndefined()
+})

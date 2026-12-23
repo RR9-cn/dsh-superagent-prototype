@@ -79,3 +79,35 @@ it('reads the model selected on the main Session, a selection after its latest r
   events.push({ type: 'request/header', data: {} })
   expect(mainSessionModel(ctx, 'main')).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' })
 })
+
+it('uses native pending selection over a temporary route and skips Main on restored Workers', async () => {
+  const { ctx, agent, resolve } = await fixture()
+  const manual = { provider: 'manual', model: 'two' }
+  const temporary = { provider: 'other', model: 'temp' }
+  const state = { pending: manual as typeof manual | null, lastUsed: temporary }
+  ctx.reflect.provide('agents', new Map([['main', agent]]))
+  vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(state)
+  const scan = vi.spyOn(agent.session, 'snapshotEvents')
+  expect(mainSessionModel(ctx, 'main')).toEqual(manual)
+  const source = vi.fn(() => manual)
+  await initializeRoleModel(ctx, agent, source)
+  state.pending = null
+  expect(mainSessionModel(ctx, 'main')).toEqual(temporary)
+  await initializeRoleModel(ctx, agent, source)
+  expect(scan).not.toHaveBeenCalled()
+  expect(source).not.toHaveBeenCalled()
+  expect(resolve).not.toHaveBeenCalled()
+})
+
+it('does not install duplicate hooks or override a concurrent manual pick', async () => {
+  const { ctx, agent, flush } = await fixture()
+  const seed = { provider: 'worker', model: 'one' }
+  const first = initializeRoleModel(ctx, agent, seed)
+  agent.session.append('model/selection', { provider: 'manual', model: 'two' })
+  await first
+  expect(flush).not.toHaveBeenCalled()
+  const other = await fixture()
+  await Promise.all([1,2].map(() => initializeRoleModel(other.ctx, other.agent, seed)))
+  expect(other.flush).toHaveBeenCalledOnce()
+  expect(other.agent.session.snapshotEvents().filter(e => e.type === 'model/selection')).toHaveLength(1)
+})

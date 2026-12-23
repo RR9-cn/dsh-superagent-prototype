@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { explicitlyEnded, latestAssignment, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -110,7 +110,7 @@ export class Tickets extends EnginePart {
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
-    if (current.ended?.by === 'human') throw new UserError('ticketStopped')
+    if (explicitlyEnded(current)) throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
   }
@@ -157,11 +157,11 @@ export class Tickets extends EnginePart {
     return true
   }
   /**
-   * Stops a ticket on behalf of a human, ending any active assignments.
+   * Stops a ticket on behalf of a human or matter Worker, ending any active assignments.
    * @throws UserError when the ticket is unknown.
    */
-  stop(ticketId: string, reason?: string): Ticket {
-    this.end(ticketId, 'human', 'stopped', this.now(), reason)
+  stop(ticketId: string, reason?: string, by: 'human' | 'worker' = 'human'): Ticket {
+    this.end(ticketId, by, 'stopped', this.now(), reason)
     return this.require(ticketId)
   }
   /** Check the authenticated actor and the original mandate before applying a source-specific confirmation. */
@@ -287,7 +287,7 @@ export class Tickets extends EnginePart {
    */
   wake(ticketId: string, confirmedResultReply = false): void {
     const ticket = this.repo.tickets.get(ticketId)
-    if (!ticket || liveTicket(ticket) || (ticket.ended?.by === 'human' && !(confirmedResultReply && ticket.ended.outcome === 'completed'))
+    if (!ticket || liveTicket(ticket) || (explicitlyEnded(ticket) && !(confirmedResultReply && ticket.ended?.outcome === 'completed'))
       || !ticket.undelivered.length) return
     const policy = this.policy()
     if (policy.paused) return

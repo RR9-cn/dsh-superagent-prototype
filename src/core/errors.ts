@@ -16,7 +16,7 @@ export const USER_ERRORS = {
   evalFinished: ['refused', 'Eval {eval} has finished or a later eval replaced it; decide the trigger\'s current eval'],
   notAdmissible: ['refused', 'Trigger is not admissible: {reason}'],
   notExplicit: ['refused', 'A verified matter mandate is required.'],
-  ticketStopped: ['refused', 'A person stopped this ticket.'],
+  ticketStopped: ['refused', 'This ticket was explicitly stopped.'],
   mandateRevoked: ['refused', 'The current policy revoked this mandate.'],
   notRetryable: ['refused', 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed'],
   sourceThread: ['refused', 'This is the thread the ticket started on; it stays subscribed'],

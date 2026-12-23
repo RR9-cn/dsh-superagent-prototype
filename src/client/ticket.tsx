@@ -2,7 +2,7 @@
 import { useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
-import { decisionMark, reportDot, ticketMark } from './marks.ts'
+import { decisionMark, outcomeLabel, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
@@ -117,7 +117,7 @@ export function TicketPage({ id, children }: { id: string; children?: ReactNode 
   const acceptanceFailed = data.stage === 'person' && data.action === 'acceptance_failed'
   const opening = data.threads.find(thread => thread.url)
   const ended = data.ended && (() => {
-    const outcome = valueLabel(t, 'outcome', data.ended.outcome), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
+    const outcome = outcomeLabel(t, data.ended), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
       t('lang'))
     return reason ? t('endedAt', { time, outcome, reason }) : t('endedAtShort', { time, outcome })
   })()

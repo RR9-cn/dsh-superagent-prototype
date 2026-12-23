@@ -964,6 +964,16 @@ describe('worker reports', () => {
   })
 })
 describe('outcomes', () => {
+  it('keeps a Worker stop explicit on attach and later human inputs', () => {
+    const h = harness()
+    const id = accepted(h).ticketId!
+    h.engine.stopTicket(id, 'superseded', 'worker')
+    h.engine.receive(trigger('2'))
+    h.pump()
+    expect(followupOwners(trigger('2'), h.repo)).not.toContain(id)
+    expect(() => h.engine.attach(id, '2')).toThrow(new UserError('ticketStopped'))
+    expect(h.repo.tickets.get(id)?.ended).toMatchObject({ by: 'worker', outcome: 'stopped', reason: 'superseded' })
+  })
   it('records how a ticket ended', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

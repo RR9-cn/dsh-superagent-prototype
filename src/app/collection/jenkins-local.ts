@@ -132,20 +132,13 @@ export class LocalJenkinsCollection {
 
   private async candidates(now: number, force: boolean) {
     if (!force && this.scanned !== undefined && now - this.scanned < 2 * minute) return this.jobs
-    const grouped = new Map<string, LocalJenkinsRepository[]>()
     let repositories: LocalJenkinsRepository[]
     try { repositories = await this.discover() } catch {
       this.visible.clear()
       throw new CollectionPermissionError('Jenkins local repository scope could not be verified')
     }
-    for (const repo of repositories) {
-      if (!companyScm(repo.scm)) continue
-      const job = repo.scm.split('/').at(-1)!
-      if (!validJob(job)) continue
-      const items = grouped.get(job) ?? []
-      items.push(repo)
-      grouped.set(job, items)
-    }
+    const jobOf = (repo: LocalJenkinsRepository) => repo.scm.split('/').at(-1)!
+    const grouped = Map.groupBy(repositories.filter(repo => companyScm(repo.scm) && validJob(jobOf(repo))), jobOf)
     this.jobs = [...grouped].map(([job, repositories]) => ({
       job, repositories, seeded: verifiedJobs.includes(job),
     })).sort((a, b) => Number(b.seeded) - Number(a.seeded) || a.job.localeCompare(b.job)).slice(0, 50)

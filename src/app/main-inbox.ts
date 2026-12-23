@@ -36,6 +36,8 @@ const nativePrompt = z
   })
   .strict()
 
+/** A fixed execution fact can be reconsidered when new evidence arrives. */
+class AwaitEvidence extends Error {}
 const hash = (v: unknown) =>
   createHash('sha256')
     .update(
@@ -144,7 +146,7 @@ const command = z
             .object({
               op: z.enum(['stop', 'accept', 'reject']),
               ...ticket,
-              external: z.object({ thread: text, turn: text, version: text }).strict().optional(),
+              resultRef: text.optional().describe('仅验收接管成果时复制 operator_result 返回的 resultRef。省略即核验本次原派工。'),
             })
             .strict(),
           z
@@ -230,7 +232,7 @@ type Options = {
   inspect?: (ref: string, matter?: string) => Promise<unknown>
   denied?: () => Set<string>
   now?: () => number
-  stop?: (ticket: Ticket) => void
+  stop?: (ticket: Ticket, reason: string) => void
   ownerNotice?: (matter: string, text: string) => string | undefined
   feishu?: (matter: string, text: string, id: string, current: () => boolean) => Promise<string>
   notify?: (id: string, text: string, matter: string) => void
@@ -1217,7 +1219,40 @@ export class MainInbox {
       missing: final ? '仅有归属正文，工单验收需另核原生验证依据' : '缺少已归属的完整终态正文',
     }
   }
-  private async externalProof(mid: string, id: string, selected?: { thread: string; turn: string }) {
+  private async takeover(mid: string, ticket: string, fragment: string) {
+    const ref = directExecution(this.store.db, mid).find(x => x.fragment === fragment && !x.candidate)
+    if (!ref) throw Error('接管片段未归属或已变化，请补读 matter_read')
+    const proof = await this.externalProof(mid, ticket, ref)
+    // This is a selector, never authority. Rebuild the proof at commit, including its native version.
+    return { ...proof, resultRef: hash([mid, ticket, fragment, proof]) + '.' + fragment }
+  }
+  private async takeoverSummaries(t: Ticket, direct: ReturnType<typeof directExecution>, original: string) {
+    const db = this.store.db
+    const workspace = t.codexTarget?.workspace
+    const thread = db.prepare("SELECT value->>'$.threadId' thread FROM codex_ticket_binding WHERE ticket=? AND value->>'$.turnId'=?")
+      .get(t.id, original)?.thread
+    if (!t.matterId || t.ended || !workspace || !thread || !this.options.turns) return []
+    const candidates = direct.filter(x => !x.candidate && x.workspace === workspace && x.thread === thread &&
+      x.turn !== original && x.role === 'assistant' && x.status === 'completed' && x.final)
+    if (!candidates.length) return []
+    const allowed = () => {
+      const policy = this.delivery.host.policy()
+      return policy.version === t.mandate.policyVersion && policy.revalidate(t.mandate) && scopeCurrent(this.store, t)
+    }
+    if (!allowed()) return []
+    // Share one authorized native snapshot across previews. operator_result and commit always reread.
+    const turns = await this.options.turns(workspace, String(thread), t.id).catch(() => undefined)
+    if (!turns) return []
+    const summaries = []
+    for (const ref of new Map(candidates.map(x => [x.turn, x])).values()) {
+      const proof = await this.externalProof(t.matterId, t.id, ref, turns).catch(() => undefined)
+      if (proof && proof.original === original && proof.originalThread === thread)
+        summaries.push({fragment: proof.fragment, turn: proof.turn, at: proof.at,
+          summary: proof.final.length > 640 ? proof.final.slice(0, 420) + '\n[…]\n' + proof.final.slice(-200) : proof.final})
+    }
+    return allowed() ? summaries.sort((a,b) => a.at - b.at).slice(-3) : []
+  }
+  private async externalProof(mid: string, id: string, selected: { thread: string; turn: string }, snapshot?: readonly ThreadTurn[]) {
     const db = this.store.db,
       t = this.store.tickets.get(id)
     if (!t || t.ended || t.matterId !== mid || !t.codexTarget || !this.options.turns) throw Error('ticket unavailable')
@@ -1226,17 +1261,17 @@ export class MainInbox {
       .prepare(
         `SELECT b.value->>'$.threadId' thread,d.turn FROM codex_ticket_binding b JOIN matter_dispatch d
       ON b.ticket=d.ticket AND b.value->>'$.turnId'=d.turn WHERE d.ticket=? AND d.assignment=? AND d.matter=?
-      AND d.parent_dispatch IS NULL AND b.value->>'$.current' IS NULL AND b.value->>'$.workspace'=? ORDER BY d.rowid DESC LIMIT 1`,
+      AND d.parent_dispatch IS NULL AND d.state='completed' AND b.value->>'$.current' IS NULL AND b.value->>'$.workspace'=? ORDER BY d.rowid DESC LIMIT 1`,
       )
       .get(id, assignment!, mid, t.codexTarget.workspace)
     if (!bound?.thread || !bound.turn || ticketExecution(db, id, assignment ?? '').primary?.turn !== bound.turn)
       throw Error('no bound dispatch')
-    const thread = selected?.thread ?? String(bound.thread)
-    const turns = await this.options.turns(t.codexTarget.workspace, String(bound.thread), id)
+    const thread = selected.thread
+    const turns = snapshot ?? await this.options.turns(t.codexTarget.workspace, String(bound.thread), id)
     const original = turns?.find((x) => x.id === bound.turn)
     let evidenceTicket = id
-    let last = selected ? turns?.find((x) => x.id === selected.turn) : turns?.at(-1)
-    if (thread !== bound.thread && selected) {
+    let last = turns?.find((x) => x.id === selected.turn)
+    if (thread !== bound.thread) {
       const related = directExecution(db, mid).filter(
         (x) =>
           !x.candidate && x.thread === thread && x.workspace === t.codexTarget!.workspace && x.turn === selected.turn,
@@ -1262,6 +1297,9 @@ export class MainInbox {
     if (
       !last ||
       !original?.endedAt ||
+      original.status !== 'completed' ||
+      original.by !== 'dsh' ||
+      last.id === original.id ||
       last.startedAt < original.endedAt ||
       last.by !== 'operator' ||
       last.status !== 'completed' ||
@@ -1275,7 +1313,7 @@ export class MainInbox {
     const associated = directExecution(db, mid).filter(
       (x) => !x.candidate && x.thread === thread && x.turn === last.id && x.workspace === t.codexTarget!.workspace,
     )
-    const complete = associated.some(
+    const complete = associated.find(
       (x) =>
         x.role === 'assistant' &&
         x.status === 'completed' &&
@@ -1287,9 +1325,19 @@ export class MainInbox {
           )
           .get(x.fragment, last!.final!.length, x.final),
     )
-    if (!associated.some((x) => x.role === 'user' && x.trusted && x.status === 'completed') || !complete)
-      throw Error('本人输入或终态正文尚未核实')
+    if (!complete) throw Error('终态正文尚未核实')
+    const users = associated.filter(x => x.role === 'user')
+    let opening
+    if (!users.some(x => x.trusted && x.status === 'completed')) {
+      const input = users.length === 1 && users[0]
+      if (thread === bound.thread && input && !input.trusted && input.position === 0 && input.status === 'unknown' &&
+          input.gaps?.length === 1 && input.gaps[0] === 'unverified-input' && input.final === key(last.final))
+        opening = await this.source.takeoverOpening(input.fragment, mid, t.codexTarget.workspace, thread, last)
+      if (!opening) throw Error('本人输入尚未核实，请核对该轮首条输入和完整归属')
+    }
     return {
+      opening,
+      fragment: complete.fragment,
       thread,
       turn: last.id,
       version: turnVersion(last),
@@ -1497,7 +1545,7 @@ export class MainInbox {
                 goal: ticket.brief?.goal,
                 doneWhen: ticket.brief?.doneWhen,
                 assignment: last?.id,
-                report: incremental ? last?.report?.state : last?.report,
+                report: incremental && view.primary?.state !== 'completed' ? last?.report?.state : last?.report,
                 attention: ticket.attention,
                 delivery: view.primary,
                 additions: view.additions,
@@ -1882,18 +1930,21 @@ export class MainInbox {
               !t.ended && this.options.deliveryEvidence
                 ? await this.options.deliveryEvidence(t, String(row.turn)).catch(() => undefined)
                 : undefined
-            if (this.revision(matter) !== revision)
+            const takeovers = await this.takeoverSummaries(t, receipt.direct, String(row.turn))
+            if (this.revision(matter) !== revision || !this.visible(matter))
               return { matter, operation: id, stale: true, remedy: '重新读取 operations_get' }
             return {
+              goal: t.brief?.goal,
+              doneWhen: t.brief?.doneWhen,
+              takeovers,
+              guidance: '先按 doneWhen 核对原报告与后续接管成果，达标用 accept，未达标再判断续办。接管用 ticket 和 fragment 查 operator_result 全文及 resultRef。新增范围单独判断。',
               ...receipt,
+              direct: receipt.direct.map(({ fragment, thread, turn, role, status, candidate }) =>
+                ({ fragment, thread, turn, role, status, candidate })),
               reportEvidence: { report: t.id },
               report: last.report.state,
               summary: last.report.summary,
-              goal: t.brief?.goal,
-              doneWhen: t.brief?.doneWhen,
               evidence,
-              guidance:
-                '核对目标与实际结果。若读取只是准备步骤，使用本次 assignment 直接 revise 继续原单，不要提前 accept。',
             }
           }
           return (
@@ -1918,16 +1969,15 @@ export class MainInbox {
         tool({
           name: 'operator_result',
           description:
-            '仅核对 Codex 接管结果。无工单时必须引用 direct 中的 fragment、thread、turn、version。普通消息用 fragment_read。工单核验传 ticket，可指定 thread、turn，验收引用返回版本。',
+            '原派工查 operations_get。接管传 ticket 和 direct 中的 fragment，验收复制 resultRef。无工单传 fragment、thread、turn、version。',
           schema: z.union([
-            z.object({ ticket: text, thread: text, turn: text }).strict(),
-            z.object({ ticket: text }).strict(),
+            z.object({ ticket: text, fragment: text }).strict(),
             z.object({ fragment: text, thread: text, turn: text, version: text }).strict(),
           ]),
           execute: async (a) =>
-            'fragment' in a
-              ? this.directProof(mid, a.fragment, a.thread, a.turn, a.version)
-              : this.externalProof(mid, a.ticket, 'thread' in a ? a : undefined),
+            'ticket' in a
+              ? this.takeover(mid, a.ticket, a.fragment)
+              : this.directProof(mid, a.fragment, a.thread, a.turn, a.version),
         }),
         tool({
           name: 'fragment_read',
@@ -1985,7 +2035,7 @@ export class MainInbox {
         tool({
           name: 'matter_commit',
           description:
-            '每次提交一组原子动作。同轮可以继续补读和提交。已记录不等于已送达，委托 Codex 需明确 open 或续办。证据使用 fragments 的 event。confirm 只接受 candidates 列表中的引用，空列表无需确认。订阅换题或已归属片段明确误归时，单独 handback，注明冲突和 event、fragment，等待 Main 重判。',
+            'accept 按 doneWhen 核验原派工，接管才传 resultRef。等待或补充问题由你判断，必须审批需等答复。失败先补读，不重复提交或用 stop 代验收。stop 仅表示明确终止。每次提交一组原子动作。同轮可以继续补读和提交。已记录不等于已送达，委托 Codex 需明确 open 或续办。证据使用 fragments 的 event。confirm 只接受 candidates 列表中的引用，空列表无需确认。订阅换题或已归属片段明确误归时，单独 handback，注明冲突和 event、fragment，等待 Main 重判。',
           schema: advance,
           execute: async (args, signal, callId) => {
             const proposal = advance.parse(args)
@@ -2021,7 +2071,7 @@ export class MainInbox {
                 a.op === 'update' ? [Object.keys(a).sort(), a.clear] : undefined,
                 a.op === 'cancel' ? a.operation : undefined,
               ])
-              if (result.state === 'rejected') this.workers.failed(id, String(result.reason), action, refs)
+              if (result.state === 'rejected') this.workers.failed(id, String(result.reason), action, refs, a.op === 'accept' && result.retry === 'on_change')
               if (result.state === 'applied') this.workers.resolved(id, action)
             }
             return result
@@ -2386,15 +2436,19 @@ export class MainInbox {
       for (const [id, input] of inputs)
         if ((await this.source.read(id))?.row.version !== input.row.version) throw Error('evidence changed')
       for (const a of c.changes)
-        if (a.op === 'accept' && a.external && !store.tickets.get(a.ticket)?.ended) {
-          const proof = await this.externalProof(a.matter, a.ticket, a.external)
-          if (
-            proof.thread !== a.external.thread ||
-            proof.turn !== a.external.turn ||
-            proof.version !== a.external.version ||
-            proof.assignment !== a.assignment
-          )
-            throw Error('stale operator result')
+        if ('resultRef' in a && a.resultRef) {
+          if (a.op !== 'accept') throw Error('仅验收可引用接管成果')
+          if (store.tickets.get(a.ticket)?.ended) {
+            // A replay may acknowledge only the exact proof already accepted, never create a new decision.
+            const prior = db.prepare(`SELECT proof FROM external_result WHERE ticket=? AND assignment=?
+              AND proof->>'$.resultRef'=?`).get(a.ticket, a.assignment, a.resultRef)
+            if (!prior) throw Error('stale ticket')
+            proofs.set(a, JSON.parse(String(prior.proof)))
+            continue
+          }
+          const proof = await this.takeover(a.matter, a.ticket, a.resultRef.slice(a.resultRef.indexOf('.') + 1))
+          if (proof.resultRef !== a.resultRef || proof.assignment !== a.assignment)
+            throw Error('接管结果已变化，请重新核对 operator_result')
           proofs.set(a, proof)
         }
       return store.atomic(() => {
@@ -2848,7 +2902,7 @@ export class MainInbox {
             if (!t || !last || t.matterId !== mid || last.id !== a.assignment) throw Error('stale ticket')
             if (a.op === 'stop') {
               if (t.ended || !this.options.stop) throw Error('stop unavailable')
-              this.options.stop(t)
+              this.options.stop(t, c.reason)
               continue
             }
             if (
@@ -2861,18 +2915,18 @@ export class MainInbox {
             )
               throw Error('unresolved delivery')
             const currentExecution = ticketExecution(db, t.id, last.id).primary
-            const proofVersion = a.external?.version
+            const proof = proofs.get(a)
             const resultVersion = hash([
               last.id,
               t.brief,
               currentExecution?.id,
               currentExecution?.turn,
               currentExecution?.result,
-              a.external?.thread,
-              a.external?.turn,
-              proofVersion,
+              proof?.thread,
+              proof?.turn,
+              proof?.version,
             ])
-            if (currentExecution?.conflict) throw Error('结果版本冲突，请核对原会话')
+            if (currentExecution?.conflict) throw new AwaitEvidence('结果版本冲突，请核对原会话')
             const existing = db
               .prepare('SELECT decision,outcome FROM result_decision WHERE ticket=? AND assignment=? AND version=?')
               .get(t.id, last.id, resultVersion)
@@ -2895,20 +2949,20 @@ export class MainInbox {
             if (a.op === 'accept') {
               const receipt = currentExecution
               const policy = this.delivery.host.policy()
-              if (
-                (!proofs.has(a) &&
-                  (last.report?.state !== 'review' ||
-                    !last.report.summary.trim() ||
-                    receipt?.state !== 'completed' ||
-                    !receipt.turn ||
-                    t.attention)) ||
-                t.attention?.requiresApproval ||
-                policy.version !== t.mandate.policyVersion ||
-                !policy.revalidate(t.mandate) ||
-                !scopeCurrent(store, t)
-              )
-                throw Error('missing current completed delivery')
-              const proof = proofs.get(a)
+              if (t.attention?.requiresApproval) throw new AwaitEvidence('仍需本人审批，等待明确答复后再核对')
+              if (policy.version !== t.mandate.policyVersion || !policy.revalidate(t.mandate) || !scopeCurrent(store, t))
+                throw Error('授权或范围已变化，请重新核对当前计划')
+              if (receipt?.state !== 'completed' || !receipt.turn)
+                throw new AwaitEvidence('当前指派缺少完成回执，请等待执行回流')
+              if (!proof) {
+                if (!last.report?.summary.trim()) throw new AwaitEvidence('缺少交付正文，请补读原执行')
+                const verified = db.prepare(`SELECT 1 FROM codex_ticket_binding b JOIN codex_result r ON r.ticket=b.ticket
+                  WHERE b.ticket=? AND r.matter=? AND r.assignment=? AND r.operation=? AND r.turn=? AND r.digest=?
+                  AND b.value->>'$.workspace'=? AND b.value->>'$.current' IS NULL
+                  AND b.value->>'$.threadId'=r.thread AND b.value->>'$.turnId'=r.turn`)
+                  .get(t.id,mid,last.id,receipt.id!,receipt.turn,receipt.result ?? null,t.codexTarget?.workspace ?? null)
+                if (!verified) throw new AwaitEvidence('原执行绑定或结果版本缺失，请核对原会话，不能用停止代替验收')
+              }
               if (proof) {
                 const binding = db.prepare('SELECT value FROM codex_ticket_binding WHERE ticket=?').get(t.id)
                 const current = binding && JSON.parse(String(binding.value))
@@ -3041,7 +3095,7 @@ export class MainInbox {
       signal.throwIfAborted()
       if (epoch !== this.epoch) throw Error('expired lease')
       this.check()
-      return receipt() ?? save({ state: 'rejected', reason: String(error) })
+      return receipt() ?? save({ state: 'rejected', reason: String(error), ...(error instanceof AwaitEvidence ? { retry: 'on_change' } : {}) })
     }
   }
 }

@@ -706,7 +706,7 @@ function UnifiedMessages() {
                       <strong>事项处理 · {workerLabel(r.worker)}</strong>
                       {r.worker.reason&&<p>{r.worker.reason}</p>}
                       {r.worker.next&&<p>下一步 · {r.worker.next}</p>}
-                      {r.worker.state==='处理失败'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
+                      {r.worker.state==='需手动重试'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
                     </div>}
                     <blockquote>{selected.text.slice(r.fragment.start, r.fragment.end)}</blockquote>
                     {r.fragment.waitingFor && <p className="dt-hint">待补 {r.fragment.waitingFor}</p>}
@@ -788,7 +788,7 @@ function UnifiedMessages() {
                       <strong>事项处理 · {workerLabel(r.worker)}</strong>
                       {r.worker.reason&&<p>{r.worker.reason}</p>}
                       {r.worker.next&&<p>下一步 · {r.worker.next}</p>}
-                      {r.worker.state==='处理失败'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
+                      {r.worker.state==='需手动重试'&&<Button variant="outline" disabled={retry.busy} onClick={()=>void retry.run(selected.id,r.id)}>重试事项处理</Button>}
                     </div>}
                   </li>
                 ))}

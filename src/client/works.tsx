@@ -1,3 +1,4 @@
+import { outcomeLabel } from './marks.ts'
 /**
  * Work: every Ticket and every matter in one list grouped by whom it waits on, a step counting down with its hold, and one
  * piece of work's course (messages and what DSH did with them, follow-up judgments, steps, reports and Codex turns).
@@ -747,7 +748,7 @@ function MatterDetail({ detail, record, reload }: { detail: Detail; record: Aggr
       <div className="columns">
         <div>
           <div className="summary box">
-            {record.workers.filter(w=>w.state==='处理失败').map(w=><div className="field" key={w.id}>
+            {record.workers.filter(w=>w.state==='需手动重试').map(w=><div className="field" key={w.id}>
               <b>事项处理失败</b><p>{w.reason}</p>
               <Button variant="outline" onClick={async()=>{await call('POST matters/:id/retry-worker',{id:record.id,body:{event:w.id}});await reload()}}>重试这条进展</Button>
             </div>)}
@@ -936,7 +937,7 @@ function ExecutionTimeline({record}:{record:Aggregate}){
   </Section>
 }
 function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () => Promise<unknown>; tab: number }) {
-  const { navigate, call } = usePanel()
+  const { navigate, call, t } = usePanel()
   return (
     <>
       {tab === 1 && (
@@ -990,7 +991,7 @@ function MatterRecord({ record, reload, tab }: { record: Aggregate; reload: () =
                           acceptance_failed: '验收未通过',
                           queued: '排队中',
                         }[child.action]
-                      : stages[child.stage]}
+                      : child.ended ? outcomeLabel(t,child.ended) : stages[child.stage]}
                   </Tag>
                   <button className="dt-open" onClick={() => navigate({ page: 'execution', id: child.id })}>
                     {child.title}
